@@ -236,6 +236,7 @@ DFW_API char* dfw_get_state_json(DfwHandle* handle) {
         root["trusted"] = Json(s.trusted);
         root["connected"] = Json(s.connected);
         root["discoveryReady"] = Json(s.discoveryReady);
+        root["tailscaleAddress"] = Json(s.tailscaleAddress);
         root["pairingWindowOpen"] = Json(s.pairingWindowOpen);
         root["pairingListenPort"] = Json(static_cast<std::int64_t>(s.pairingListenPort));
         root["mainListenPort"] = Json(static_cast<std::int64_t>(s.mainListenPort));
@@ -276,6 +277,8 @@ DFW_API char* dfw_get_state_json(DfwHandle* handle) {
         root["clipboardFilesEnabled"] = Json(s.clipboardFilesEnabled);
         root["clipboardNoticeRevision"] = Json(static_cast<std::int64_t>(s.clipboardNoticeRevision));
         root["clipboardNotice"] = Json(s.clipboardNotice);
+        root["pendingClipboardId"] = Json(static_cast<std::int64_t>(s.pendingClipboardId));
+        root["pendingClipboardLabel"] = Json(s.pendingClipboardLabel);
         root["fileShelfEnabled"] = Json(s.fileShelfEnabled);
         root["clipboardEnabled"] = Json(s.clipboardEnabled);
         root["inputAllowed"] = Json(s.inputAllowed);
@@ -453,6 +456,11 @@ DFW_API void dfw_refresh_discovery(DfwHandle* handle) {
     handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::refreshDiscovery});
 }
 
+DFW_API void dfw_probe_tailscale(DfwHandle* handle, const char* host_utf8) {
+    if (!handle || !handle->engine || !host_utf8) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::probeTailscale, .host = host_utf8});
+}
+
 DFW_API void dfw_pair_discovered(DfwHandle* handle, const char* device_key_utf8) {
     if (!handle || !handle->engine || !device_key_utf8 || !*device_key_utf8) return;
     handle->engine->post(EngineCommand{
@@ -555,6 +563,14 @@ DFW_API void dfw_log_event(DfwHandle* handle, const char* category, const char* 
     if (!code(category) || !code(event_name)) return;
     try { handle->engine->postDiagnostic(category, event_name, failed ? "ERROR" : "INFO"); }
     catch (...) { /* Logging must not interrupt the UI action. */ }
+}
+
+DFW_API void dfw_download_clipboard(DfwHandle* handle, std::uint64_t pending_id) {
+    if (!handle || !handle->engine || pending_id == 0) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::downloadClipboard,
+        .pendingClipboardId = pending_id,
+    });
 }
 
 DFW_API void dfw_set_clipboard_sync(DfwHandle* handle, int enabled) {

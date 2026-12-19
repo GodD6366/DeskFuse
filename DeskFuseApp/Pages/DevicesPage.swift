@@ -1003,7 +1003,8 @@ private struct PeerDetailView: View {
                 .compactMap { $0 }
                 .filter { !$0.isEmpty }
                 .joined(separator: " · ")
-            let source = session.manualAddress != nil ? "手动地址 · \(transport)" : "局域网 · \(transport)"
+            let route = session.isTailscaleRoute ? "Tailscale" : (session.manualAddress != nil ? "手动地址" : "局域网")
+            let source = "\(route) · \(transport)"
             let measuredRTT = activeIface.flatMap { probedByName[$0]?.rttMilliseconds } ?? session.controlRoundTripMilliseconds
             items.append(RouteRowItem(
                 id: "active",
@@ -1653,8 +1654,100 @@ private struct UnmanagedPeerDetailView: View {
 
 // MARK: - 添加设备
 
+private struct TailscaleDiscoveryCard: View {
+    @ObservedObject var model: DevicesModel
+    @State private var host = ""
+    @State private var localAddresses: [String] = []
+    @State private var lookup: UUID?
+    @State private var result: DiscoveredDevice?
+    @State private var warning: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DFSpace.m) {
+            Text("两台电脑都登录 Tailscale 并允许互访。输入对端的 Tailscale IPv4，无需填写端口。")
+                .font(DFType.detail).dfSecondaryText()
+            HStack(spacing: DFSpace.s) {
+                Text(localAddresses.isEmpty ? "未检测到 Tailscale 地址，请检查登录状态。" : "本机隧道地址")
+                    .font(DFType.caption).dfSecondaryText()
+                ForEach(localAddresses, id: \.self) { address in
+                    Text(address).font(DFType.monoStrong).textSelection(.enabled)
+                    Button("复制") { DeskFuseSupport.copy(address) }
+                        .buttonStyle(.df(.plain, compact: true))
+                }
+                Spacer()
+                Button("刷新") { localAddresses = NativeNetworkInterface.tailscaleAddresses() }
+                    .buttonStyle(.df(.plain, compact: true))
+            }
+            HStack(spacing: DFSpace.s) {
+                TextField("对端 Tailscale IPv4，例如 100.80.0.2", text: $host)
+                    .textFieldStyle(.roundedBorder)
+                    .onChange(of: host) { _, _ in
+                        lookup = nil
+                        result = nil
+                        warning = nil
+                    }
+                Button(lookup == nil ? "查找" : "查找中…") { lookup = UUID() }
+                    .buttonStyle(.df(.secondary, compact: true))
+                    .disabled(lookup != nil || !model.identityReady)
+            }
+            if let warning {
+                Text(warning).font(DFType.detail).foregroundStyle(DFPalette.warning)
+            } else if let device = result {
+                let peer = model.peers.first { $0.deviceID == device.advertisedIdentity }
+                let session = peer.flatMap { model.session(for: $0) }
+                HStack(spacing: DFSpace.s) {
+                    Text(peer?.name ?? device.name).font(DFType.bodyMedium).lineLimit(1)
+                    Spacer()
+                    if session?.mainActive == true {
+                        Text("已连接，可前往「远程控制」").font(DFType.detail).dfSecondaryText()
+                    } else {
+                        if let session {
+                            Text(session.mainStatus).font(DFType.caption).dfSecondaryText()
+                        }
+                        Button(peer == nil ? "添加" : "连接") {
+                            Task { await model.connectTailscale(device) }
+                        }
+                        .buttonStyle(.dfPrimary)
+                        .disabled(!model.canInitiatePairing || session?.busy == true)
+                    }
+                }
+                if let error = session?.mainError {
+                    Text(error).font(DFType.detail).foregroundStyle(DFPalette.warning)
+                }
+            }
+        }
+        .padding(DFSpace.l)
+        .frame(maxWidth: .infinity, minHeight: 200, alignment: .topLeading)
+        .dfCard()
+        .onAppear { localAddresses = NativeNetworkInterface.tailscaleAddresses() }
+        .task(id: lookup) {
+            guard let token = lookup, let identity = model.identity else { return }
+            defer { if lookup == token { lookup = nil } }
+            result = nil
+            warning = nil
+            localAddresses = NativeNetworkInterface.tailscaleAddresses()
+            let address = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard LanDiscoveryNetworking.isTailscaleIPv4(address), !localAddresses.contains(address) else {
+                warning = "请输入另一台电脑的 Tailscale IPv4（100.64.0.0 至 100.127.255.255）。"
+                return
+            }
+            guard !localAddresses.isEmpty else {
+                warning = "请先在本机连接 Tailscale，再重新查找。"
+                return
+            }
+            let device = await NativeLanScanner.findTailscaleDevice(local: identity.deviceID, host: address)
+            guard !Task.isCancelled, lookup == token else { return }
+            result = device
+            if device == nil {
+                warning = "没有收到回应。请确认对端已打开 DeskFuse，两端能通过 Tailscale 互访，并允许 UDP 47652。"
+            }
+        }
+    }
+}
+
 struct AddDeviceSheet: View {
     @ObservedObject var model: DevicesModel
+    @State private var useTailscale = false
     @State private var repairing: TrustedPeer?
     @State private var confirmedRepair: TrustedPeer?
     @Environment(\.dismiss) private var dismiss
@@ -1666,7 +1759,7 @@ struct AddDeviceSheet: View {
             HStack {
                 VStack(alignment: .leading, spacing: DFSpace.xs) {
                     Text("添加电脑").font(DFType.pageTitle)
-                    Text("在另一台 Mac 上打开 DeskFuse 即可发现。加入同一网络后，已配对的电脑会自动互联，无需逐一配对。")
+                    Text("在另一台电脑上打开 DeskFuse。同一局域网内可自动发现，跨网络可使用 Tailscale。")
                         .font(DFType.detail).dfSecondaryText()
                 }
                 Spacer()
@@ -1723,7 +1816,15 @@ struct AddDeviceSheet: View {
                 }
             }
 
-            nearbyCard
+            DFSegmented(
+                options: [(value: false, title: "附近设备"), (value: true, title: "Tailscale 跨网连接")],
+                selection: $useTailscale
+            )
+            if useTailscale {
+                TailscaleDiscoveryCard(model: model)
+            } else {
+                nearbyCard
+            }
 
             DFDisclosure("无法发现时，手动输入地址", icon: .sliders) {
                 VStack(alignment: .leading, spacing: DFSpace.s) {
@@ -1841,8 +1942,8 @@ struct AddDeviceSheet: View {
         VStack(alignment: .leading, spacing: DFSpace.m) {
             if addableNearby.isEmpty {
                 let searching = model.discovering && !model.discoveryReady && model.discoveryError == nil
-                DFEmptyState(icon: .wifi, title: searching ? "正在搜索附近的 Mac…" : "还没有发现电脑",
-                             message: "确保两台 Mac 连接到同一局域网，并都打开了 DeskFuse。",
+                DFEmptyState(icon: .wifi, title: searching ? "正在搜索附近的电脑…" : "还没有发现电脑",
+                             message: "确保两台电脑连接到同一局域网，并都打开了 DeskFuse。",
                              actionTitle: searching ? nil : "重新扫描",
                              action: { Task { await model.startDiscovery(restart: true) } })
                     .frame(minHeight: 180)

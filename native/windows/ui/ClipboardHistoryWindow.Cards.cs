@@ -394,6 +394,8 @@ internal sealed partial class ClipboardHistoryWindow
     {
         int onlinePeers = ClipboardPanelFormatting.SyncPeerCount(_state);
 
+        DockDownloadClipboard.Visibility = _state.PendingClipboardId == 0 ? Visibility.Collapsed : Visibility.Visible;
+        ToolTipService.SetToolTip(DockDownloadClipboard, _state.PendingClipboardLabel);
         // Vertical footer left
         ColumnFooterLeft.Children.Clear();
         if (!string.IsNullOrEmpty(_errorMessage))
@@ -416,6 +418,18 @@ internal sealed partial class ClipboardHistoryWindow
                 Background = DFTheme.Brush("DFWarningSoftBrush"),
                 Child = errContent,
             });
+        }
+        else if (_state.PendingClipboardId != 0)
+        {
+            var download = new Button
+            {
+                Content = "下载并复制", Style = DFTheme.Style("DFGlassPillButton"),
+                Height = 30, MinHeight = 30, Padding = new Thickness(10, 0, 10, 0),
+            };
+            var pendingId = _state.PendingClipboardId;
+            download.Click += (_, _) => _engine.DownloadClipboard(pendingId);
+            ToolTipService.SetToolTip(download, _state.PendingClipboardLabel);
+            ColumnFooterLeft.Children.Add(download);
         }
         else
         {

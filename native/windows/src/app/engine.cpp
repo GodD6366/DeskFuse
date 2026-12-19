@@ -229,6 +229,10 @@ std::string peerRemoteAddress(const TlsLink& tls, const std::string& fallbackHos
 
 }  // namespace
 
+bool isTailscaleIPv4(const std::string& host) {
+    return isTailscaleRange(parseIPv4LiteralHostOrder(host).value_or(0));
+}
+
 PeerLinkLocality classifyPeerLinkLocality(const std::string& remoteHost,
                                           const std::vector<LocalIPv4Interface>& localInterfaces) {
     const auto ipOpt = parseIPv4LiteralHostOrder(remoteHost);
@@ -249,7 +253,7 @@ PeerLinkLocality classifyPeerLinkLocality(const std::string& remoteHost,
     if (first == 169u && second == 254u) return PeerLinkLocality::thunderboltDirect;
 
     // CGNAT (100.64.0.0/10, e.g. Tailscale) or proxy/VPN fake-IP TUN (198.18.0.0/15).
-    if ((peerIp & 0xFFC00000u) == 0x64400000u || (peerIp & 0xFFFE0000u) == 0xC6120000u) {
+    if (isTailscaleRange(peerIp) || (peerIp & 0xFFFE0000u) == 0xC6120000u) {
         return PeerLinkLocality::remoteTunnel;
     }
 
@@ -653,15 +657,15 @@ void Engine::run() {
             const auto now = nowMs();
             if (identity_) {
                 if (config_.trusted && !manuallyDisconnected_.contains(config_.peer) && !mainActive_ && !mainLink_ &&
-                    phase_ != EnginePhase::pairing && !initialLink_ && !pinnedLink_) {
+                    !initialLink_ && !pinnedLink_) {
                     for (const auto& d : devices) {
                         if (now > d.lastSeenMs + 1000) continue;
+                        if (phase_ == EnginePhase::pairing &&
+                            (!pairingListener_.isOpen() || !isTailscaleIPv4(d.host))) continue;
                         if (d.purpose == DiscoveryPurpose::main && d.deviceId == config_.peer &&
                             d.intendedPeer.has_value() && *d.intendedPeer == identity_->deviceId &&
                             !d.host.empty() && d.tcpPort > 0) {
-                            const bool shouldDial =
-                                !mainListener_.isOpen() ||
-                                shouldDialMeshPeer(identity_->deviceId, config_.peer);
+                            const bool shouldDial = shouldDialDiscovered(d, mainListener_.isOpen());
                             if (shouldDial && now >= lastAutoConnectDiscoveredAt_ + 1000) {
                                 lastAutoConnectDiscoveredAt_ = now;
                                 stopMainListener();
@@ -682,9 +686,7 @@ void Engine::run() {
                     auto& session = meshSessions_[d.deviceId];
                     session.peerId = d.deviceId;
                     if (session.active || session.link) continue;
-                    const bool shouldDial =
-                        !session.listener.isOpen() ||
-                        shouldDialMeshPeer(identity_->deviceId, d.deviceId);
+                    const bool shouldDial = shouldDialDiscovered(d, session.listener.isOpen());
                     if (shouldDial && now >= session.lastDialAttemptAt + 1000) {
                         session.lastDialAttemptAt = now;
                         session.listener.close();
@@ -699,7 +701,7 @@ void Engine::run() {
         [this](const DeviceId& sender, const std::string& host) {
             handleKnownPeerSeenOnLan(sender, host);
         });
-    localAddresses_ = discovery_.localInterfaces();
+    localAddresses_ = discovery_.localInterfaces(&tailscaleAddress_);
     lastInterfacePoll_ = nowMs();
     syncPeerLinkContext();
     syncDiscoveryAdvertisements();
@@ -882,10 +884,15 @@ void Engine::handleCommand(const EngineCommand& command) {
             announceClipboardFiles();
             saveConfig();
             break;
+        case EngineCommand::Kind::downloadClipboard:
+            downloadClipboard(command.pendingClipboardId);
+            break;
         case EngineCommand::Kind::setClipboard:
             config_.clipboardEnabled = command.enabled;
             announceClipboardFiles();
             if (!command.enabled) {
+                clearPendingClipboard();
+                for (auto& [_, session] : meshSessions_) session.incomingClip.reset();
                 incomingClip_.reset();
                 outgoingClip_.reset();
                 lastOfferedHash_.clear();
@@ -1355,13 +1362,20 @@ void Engine::handleCommand(const EngineCommand& command) {
         }
         case EngineCommand::Kind::refreshDiscovery:
             discovery_.triggerScan(nowMs());
-            localAddresses_ = discovery_.localInterfaces();
+            localAddresses_ = discovery_.localInterfaces(&tailscaleAddress_);
             lastInterfacePoll_ = nowMs();
+            break;
+        case EngineCommand::Kind::probeTailscale:
+            if (!tailscaleAddress_.empty() && command.host != tailscaleAddress_ &&
+                isValidHintIPv4(command.host) && isTailscaleIPv4(command.host)) {
+                discovery_.findTailscaleHost(command.host, nowMs());
+            }
             break;
         case EngineCommand::Kind::pairDiscovered:
             pairDiscovered(command.auxText);
             break;
         case EngineCommand::Kind::startPairingWindow:
+            discovery_.findTailscaleHost({}, nowMs());
             beginAcceptingPairing(120000);
             break;
         case EngineCommand::Kind::stopPairingWindow:
@@ -1390,6 +1404,13 @@ void Engine::handleCommand(const EngineCommand& command) {
             manuallyDisconnected_.erase(*target);
             if (!config_.trusted || *target != config_.peer) {
                 switchPrimaryPeer(*target);
+            }
+            if (command.port == 0 && isValidHintIPv4(command.host) && isTailscaleIPv4(command.host)) {
+                if (pairingListener_.isOpen() && !initialLink_) stopPairingWindow("tailscale-connect");
+                if (const auto* peer = trustStore_.findTrusted(*target)) {
+                    probeTailscalePeer(*peer, command.host, nowMs(), true);
+                }
+                break;
             }
             if (!command.host.empty()) config_.host = command.host;
             if (command.port > 0) config_.mainPort = command.port;
@@ -1565,6 +1586,7 @@ void Engine::beginAcceptingPairing(std::uint64_t durationMs) {
 }
 
 void Engine::stopPairingWindow(const std::string& reason) {
+    discovery_.findTailscaleHost({}, nowMs());
     discovery_.cancelWakeup();
     if (pairingAsAcceptor_ && !pairCommitted_ && !pairingContext_.empty()) {
         PairingMessage cancel;
@@ -1650,7 +1672,7 @@ void Engine::pairDiscovered(const std::string& fingerprint) {
     if (!identity_ || fingerprint.empty()) return;
     const DiscoveredDevice* target = nullptr;
     for (const auto& d : discoveredDevices_) {
-        if (d.fingerprint == fingerprint &&
+        if ((d.id == fingerprint || (d.fingerprint == fingerprint && !isTailscaleIPv4(d.host))) &&
             (d.purpose == DiscoveryPurpose::pairing || d.purpose == DiscoveryPurpose::presence)) {
             target = &d;
             break;
@@ -2013,6 +2035,9 @@ void Engine::loadConfig() {
             if (parseDeviceId(item.find("introducedBy"), intro)) rec.introducedBy = intro;
             if (auto rev = item.find("revoked"); rev && rev->isBool()) rec.revoked = rev->asBool();
             if (auto h = item.find("host"); h && h->isString()) rec.host = h->asString();
+            if (auto h = item.find("tailscaleHost"); h && h->isString() && isValidHintIPv4(h->asString()) &&
+                isTailscaleIPv4(h->asString())) rec.tailscaleHost = h->asString();
+            if (auto dial = item.find("lastDialed"); dial && dial->isBool()) rec.lastDialed = dial->asBool();
             if (auto p = item.find("mainPort"); p && p->isNumber() && p->asInt() > 0 && p->asInt() <= 65535)
                 rec.mainPort = static_cast<std::uint16_t>(p->asInt());
             if (auto cb = item.find("clipboardEnabled"); cb && cb->isBool())
@@ -2155,6 +2180,8 @@ void Engine::saveConfig() {
             }
             if (rec.revoked) obj["revoked"] = Json(true);
             obj["host"] = Json(rec.host);
+            if (!rec.tailscaleHost.empty()) obj["tailscaleHost"] = Json(rec.tailscaleHost);
+            if (rec.lastDialed) obj["lastDialed"] = Json(*rec.lastDialed);
             obj["mainPort"] = Json(static_cast<std::int64_t>(rec.mainPort));
             obj["clipboardEnabled"] = Json(rec.clipboardEnabled);
             obj["clipboardFilesEnabled"] = Json(rec.clipboardFilesEnabled);
@@ -3616,6 +3643,10 @@ void Engine::activateMain() {
     primaryLastSentMembership_.clear();
     if (mainLink_ && !mainLink_->host.empty()) {
         config_.host = mainLink_->host;
+        if (auto* rec = trustStore_.findTrustedMutable(config_.peer)) {
+            rec->lastDialed = mainLink_->mux.isInitiator();
+            if (!tailscaleAddress_.empty() && isTailscaleIPv4(mainLink_->host)) rec->tailscaleHost = mainLink_->host;
+        }
         std::vector<std::string> hints = {mainLink_->host};
         hints.insert(hints.end(), primaryHintAddresses_.begin(), primaryHintAddresses_.end());
         primaryHintAddresses_ = sanitizeHintAddresses(hints);
@@ -4227,6 +4258,81 @@ void Engine::clipboardNotice(std::string message) {
     ++snapshot_.clipboardNoticeRevision;
 }
 
+void Engine::clearPendingClipboard() {
+    if (!pendingClipboard_) return;
+    if (!pendingClipboard_->clip && clipboardFiles_.phase() == FileTransferPhase::offered &&
+        clipboardFiles_.snapshot().offerId == pendingClipboard_->offer) {
+        clipboardFiles_.decline();
+    }
+    pendingClipboard_.reset();
+    snapshotDirty_ = true;
+}
+
+bool Engine::pendingClipboardValid(std::uint64_t now) {
+    if (!pendingClipboard_ || !config_.clipboardEnabled) return false;
+    const auto& pending = *pendingClipboard_;
+    if (pending.serial != platform_.clipboardSerial()) return false;
+    if (pending.clip && now >= pending.clip->deadline) return false;
+    if (pending.peer == config_.peer) {
+        if (!mainActive_ || !mainLink_ || pending.binding != mainBinding_) return false;
+        return pending.clip.has_value() ||
+            (clipboardFilesAllowed() && clipboardFiles_.phase() == FileTransferPhase::offered &&
+             clipboardFiles_.snapshot().offerId == pending.offer);
+    }
+    const auto it = meshSessions_.find(pending.peer);
+    return pending.clip && it != meshSessions_.end() && it->second.active && it->second.link &&
+           it->second.binding == pending.binding;
+}
+
+bool Engine::deferClipboard(IncomingClip& job, const Link& link, const Binding& binding, std::size_t total) {
+    clearPendingClipboard();
+    const auto& reps = job.offer.representations;
+    if (tailscaleAddress_.empty() || std::none_of(reps.begin(), reps.end(), [](const auto& rep) {
+            return !rep.hasInline && rep.type != "public.utf8-plain-text";
+        }) || !isTailscaleIPv4(peerRemoteAddress(link.tls, link.host))) return false;
+
+    // Without a paste hook, leave the local clipboard intact until the user
+    // requests the payload. Only verified inline text is immediately usable.
+    if (!job.downloaded.empty()) {
+        if (!platform_.writeClipboardIfUnchanged(job.downloaded, job.baseLocalSerial)) {
+            clipboardNotice("剪贴板已变化或被占用，请在对端重新复制");
+            return true;
+        }
+        job.baseLocalSerial = clipboardSerialSeen_ = clipboardAppliedSerial_ = platform_.clipboardSerial();
+    }
+    job.onDemand = true;
+    const bool image = std::any_of(reps.begin(), reps.end(), [](const auto& rep) {
+        return rep.type == "public.png" || rep.type == "public.tiff";
+    });
+    const auto label = job.sourceName + (image ? " · 图片 · " : " · 富文本 · ") + formatByteSizeMiB(total);
+    pendingClipboard_ = PendingClipboard{++nextClipboardId_, label, job.offer.source, binding,
+                                         job.offer.entryId, job.baseLocalSerial, std::move(job)};
+    clipboardNotice("收到跨网剪贴板引用，可在剪贴板页或悬浮窗下载并复制");
+    return true;
+}
+
+void Engine::downloadClipboard(std::uint64_t id) {
+    if (!pendingClipboard_ || pendingClipboard_->id != id) return;
+    if (!pendingClipboardValid(nowMs())) {
+        clearPendingClipboard();
+        clipboardNotice("这条剪贴板内容已失效，请在对端重新复制");
+        return;
+    }
+    auto pending = std::move(*pendingClipboard_);
+    pendingClipboard_.reset();
+    clipboardNotice("正在从对端下载剪贴板内容…");
+    if (!pending.clip) {
+        acceptClipboardFiles(clipboardFiles_.snapshot());
+    } else if (pending.peer == config_.peer) {
+        incomingClip_ = std::move(pending.clip);
+        startClipboardDownload(*incomingClip_);
+    } else {
+        auto& session = meshSessions_.at(pending.peer);
+        session.incomingClip = std::move(pending.clip);
+        startMeshClipboardDownload(session, *session.incomingClip);
+    }
+}
+
 bool Engine::clipboardFilesAllowed() const {
     return config_.clipboardEnabled && config_.clipboardFilesEnabled && peerClipboardFiles_ &&
            transferLinkNegotiated() && (mainCapabilities_ & capClipboardFiles) && (mainCapabilities_ & capClipboard);
@@ -4272,14 +4378,28 @@ bool Engine::handleClipboardFiles(const Bytes& payload) {
     if (!clipboardFilesAllowed()) return true;
     // Do not let a previous, unrequested copy block the other direction for five minutes.
     if (clipboardFiles_.snapshot().phase == FileTransferPhase::waitingForPeer) cancelClipboardFiles();
+    if (pendingClipboard_ && !pendingClipboard_->clip) clearPendingClipboard();
     // Reuse the transfer manifest validator, never publish remote paths directly.
     auto offer = payload;
     offer[8] = 1;
     clipboardFiles_.onControl(std::move(offer));
     const auto state = clipboardFiles_.snapshot();
     if (state.phase != FileTransferPhase::offered) return true;
+    clearPendingClipboard();
+    clipboardFilesSerial_ = platform_.clipboardSerial();
+    if (mainLink_ && !tailscaleAddress_.empty() && isTailscaleIPv4(peerRemoteAddress(mainLink_->tls, mainLink_->host))) {
+        const auto label = config_.peerName + " · 文件 · " + formatByteSizeMiB(state.totalBytes);
+        pendingClipboard_ = PendingClipboard{++nextClipboardId_, label, config_.peer, mainBinding_,
+                                             state.offerId, clipboardFilesSerial_, std::nullopt};
+        clipboardNotice("跨网文件可在剪贴板页或悬浮窗下载并复制");
+    } else {
+        acceptClipboardFiles(state);
+    }
+    return true;
+}
+
+void Engine::acceptClipboardFiles(const FileTransferSnapshot& state) {
     try {
-        clipboardFilesSerial_ = platform_.clipboardSerial();
         const auto cache = toPath(directory_) / "ClipboardFiles";
         std::filesystem::create_directories(cache);
         constexpr std::uintmax_t limit = 1024ULL * 1024 * 1024;
@@ -4312,7 +4432,6 @@ bool Engine::handleClipboardFiles(const Bytes& payload) {
         clipboardFiles_.decline();
         clipboardNotice("未能接收复制的文件，请检查文件大小及缓存空间，或改用文件传输。");
     }
-    return true;
 }
 
 void Engine::tickClipboardFiles(std::uint64_t now) {
@@ -4346,6 +4465,7 @@ void Engine::tickClipboardFiles(std::uint64_t now) {
 void Engine::clipboardTick(std::uint64_t now) {
     if (clipboardPollAt_ != 0 && now >= clipboardPollAt_ && now - clipboardPollAt_ < 200) return;
     clipboardPollAt_ = now;
+    if (pendingClipboard_ && !pendingClipboardValid(now)) clearPendingClipboard();
     const bool clipboardChanged = platform_.clipboardMayHaveChanged();
     if (now < clipboardSuppressedUntil_) {
         if (clipboardChanged) clipboardSerialSeen_ = platform_.clipboardSerial();
@@ -4726,6 +4846,8 @@ void Engine::receiveClipboard(const ClipboardMessage& message) {
             for (const auto& representation : offer.representations) {
                 if (representation.hasInline) job.downloaded[representation.type] = representation.inlineBytes;
             }
+            incomingClip_.reset();
+            if (mainLink_ && deferClipboard(job, *mainLink_, mainBinding_, total)) break;
             incomingClip_ = std::move(job);
             appendLog("收到对端剪贴板，开始下载");
             startClipboardDownload(*incomingClip_);
@@ -4825,6 +4947,8 @@ void Engine::receiveClipboard(const ClipboardMessage& message) {
             if (incomingClip_ && message.requestId == incomingClip_->requestId) incomingClip_.reset();
             break;
         case ClipboardKind::withdraw:
+            if (pendingClipboard_ && pendingClipboard_->clip && pendingClipboard_->binding == mainBinding_ &&
+                pendingClipboard_->offer == message.offerId) clearPendingClipboard();
             if (incomingClip_ && incomingClip_->offer.entryId == message.offerId) incomingClip_.reset();
             if (outgoingClip_ && outgoingClip_->offer.entryId == message.offerId) {
                 outgoingClip_.reset();
@@ -4877,7 +5001,7 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
     try {
         const auto incomingFp = fingerprintClipboard(job.downloaded);
         const auto echoDecision = echoGuard_.evaluateRemoteApply(incomingFp, nowMs());
-        if (echoDecision.ignore) {
+        if (echoDecision.ignore && !job.onDemand) {
             if (echoDecision.loopTripped) {
                 appendLog("检测到远端图片剪贴板循环，已自动阻断重复同步");
             }
@@ -4900,15 +5024,19 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
         }
         job.persisted = recordedId.has_value();
         const auto currentSerial = platform_.clipboardSerial();
-        if (job.baseLocalSerial != 0 && currentSerial != job.baseLocalSerial &&
-            currentSerial != clipboardAppliedSerial_) {
+        if (currentSerial != job.baseLocalSerial &&
+            (job.onDemand || pendingClipboard_ || (job.baseLocalSerial != 0 && currentSerial != clipboardAppliedSerial_))) {
+            if (job.onDemand) clipboardNotice(recordedId ? "已保留你新复制的内容，下载结果可在历史中取用" : "剪贴板已变化，未覆盖本机内容");
             appendLog(std::string("远端剪贴板传输完成。你刚复制的内容已保留。") +
                       (recordedId ? "这份内容可在剪贴板历史中取用。"
                                   : "无法保存到剪贴板历史，请让对方重新复制。"),
                       recordedId ? "INFO" : "ERROR", "clipboard");
             return;
         }
-        if (platform_.writeClipboard(job.downloaded)) {
+        const bool copied = job.onDemand
+            ? platform_.writeClipboardIfUnchanged(job.downloaded, job.baseLocalSerial)
+            : platform_.writeClipboard(job.downloaded);
+        if (copied) {
             currentHistorySerial_ = platform_.clipboardSerial();
             currentHistoryId_ = recordedId.value_or("");
             ClipboardFingerprint readBackFp;
@@ -4927,6 +5055,7 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
             clipboardSerialSeen_ = clipboardAppliedSerial_;
             resetClipboardRetry();
             clipboardSuppressedUntil_ = nowMs() + 1000;
+            if (job.onDemand) clipboardNotice("已下载到剪贴板，可以粘贴");
             appendLog("已应用到本机剪贴板: " + joinTypes(job.downloaded) +
                       (recordedId ? "" : "（无法保存到剪贴板历史）"),
                       recordedId ? "INFO" : "ERROR", "clipboard");
@@ -5001,7 +5130,7 @@ void Engine::tick(std::uint64_t now) {
     }
     if (now >= lastInterfacePoll_ + 800) {
         lastInterfacePoll_ = now;
-        auto current = discovery_.localInterfaces();
+        auto current = discovery_.localInterfaces(&tailscaleAddress_);
         if (!sameLanInterfaces(localAddresses_, current)) {
             appendLog("网络接口变化，刷新发现并重置重试计时", "INFO", "network");
             localAddresses_ = std::move(current);
@@ -5020,7 +5149,12 @@ void Engine::tick(std::uint64_t now) {
     if (!autoConnectAttempted_ && config_.trusted && !manuallyDisconnected_.contains(config_.peer) && now >= autoConnectAt_) {
         autoConnectAttempted_ = true;
         if (phase_ == EnginePhase::idle && !mainLink_ && !mainActive_) {
-            if (identity_ && !shouldDialMeshPeer(identity_->deviceId, config_.peer) &&
+            if (isTailscaleIPv4(config_.host)) {
+                // Never dial a cached dynamic port over the tunnel.
+                if (const auto* peer = trustStore_.findTrusted(config_.peer)) {
+                    probeTailscalePeer(*peer, config_.host, now);
+                }
+            } else if (identity_ && !shouldDialMeshPeer(identity_->deviceId, config_.peer) &&
                 (config_.host.empty() || config_.mainPort == 0)) {
                 beginWaitForMain();
             } else if (!config_.host.empty() && config_.mainPort != 0) {
@@ -5038,6 +5172,14 @@ void Engine::tick(std::uint64_t now) {
         ensureAllMeshSessions();
     }
     tickMeshSessions(now);
+    if (autoConnectAttempted_ && !tailscaleAddress_.empty() && now >= nextTailscaleProbe_) {
+        nextTailscaleProbe_ = now + 5000;
+        for (const auto& [id, peer] : trustStore_.peers()) {
+            if (peer.isTrusted() && !peer.tailscaleHost.empty() && !manuallyDisconnected_.contains(id)) {
+                probeTailscalePeer(peer, peer.tailscaleHost, now);
+            }
+        }
+    }
     if ((pairingListener_.isOpen() || pinnedListener_.isOpen() || initialLink_ || pinnedLink_) &&
         !pairCommitted_ && pairDeadline_ > 0 && now >= pairDeadline_) {
         stopPairingWindow("expired");
@@ -5770,6 +5912,7 @@ bool Engine::hasSnapshotChanges() {
         snapshot_.transfer.totalBytes != xfer.totalBytes ||
         snapshot_.transferHistory.size() != transferHistory_.size() ||
         snapshot_.localDisplays.size() != localDisplays_.size() ||
+        snapshot_.tailscaleAddress != tailscaleAddress_ ||
         snapshot_.localAddresses.size() != localAddresses_.size() ||
         snapshot_.log.size() != log_.size()) {
         return true;
@@ -5797,7 +5940,7 @@ void Engine::updateSnapshot() {
     std::vector<DiscoveredDevice> nearby;
     for (const auto& d : discoveredDevices_) {
         if (d.purpose != DiscoveryPurpose::pairing && d.purpose != DiscoveryPurpose::presence) continue;
-        if (trustStore_.findTrusted(d.deviceId) != nullptr) continue;
+        if (!isTailscaleIPv4(d.host) && trustStore_.findTrusted(d.deviceId) != nullptr) continue;
         nearby.push_back(d);
     }
 
@@ -5887,6 +6030,7 @@ void Engine::updateSnapshot() {
     snapshot_.pendingPairRequest = pendingPairRequest_;
     snapshot_.nearbyDevices = std::move(nearby);
     snapshot_.localAddresses = localAddresses_;
+    snapshot_.tailscaleAddress = tailscaleAddress_;
     snapshot_.remoteViewAvailable = supportsRemoteView();
     snapshot_.transferAvailable = supportsTransfer();
     snapshot_.pingRttMs = mainActive_ ? pingRttMs_ : -1;
@@ -5903,6 +6047,8 @@ void Engine::updateSnapshot() {
     snapshot_.peerName = config_.peerName;
     snapshot_.peerFingerprint = config_.trusted ? deviceIdFingerprint(config_.peer) : "";
     snapshot_.clipboardEnabled = config_.clipboardEnabled;
+    snapshot_.pendingClipboardId = pendingClipboard_ ? pendingClipboard_->id : 0;
+    snapshot_.pendingClipboardLabel = pendingClipboard_ ? pendingClipboard_->label : "";
     snapshot_.inputAllowed = roleMachine_.shouldAllowIncomingControl(
         mainActive_, (mainCapabilities_ & capInputEnvironment) != 0);
     snapshot_.canControl = mainActive_ && (mainCapabilities_ & capInput) != 0 &&
@@ -6034,6 +6180,8 @@ void Engine::receiveMeshClipboard(MeshPeerSession& session, const ClipboardMessa
             for (const auto& r : offer.representations) {
                 if (r.hasInline) job.downloaded[r.type] = r.inlineBytes;
             }
+            session.incomingClip.reset();
+            if (deferClipboard(job, *session.link, session.binding, total)) break;
             session.incomingClip = std::move(job);
             startMeshClipboardDownload(session, *session.incomingClip);
             break;
@@ -6127,6 +6275,8 @@ void Engine::receiveMeshClipboard(MeshPeerSession& session, const ClipboardMessa
                 session.incomingClip.reset();
             break;
         case ClipboardKind::withdraw:
+            if (pendingClipboard_ && pendingClipboard_->clip && pendingClipboard_->binding == session.binding &&
+                pendingClipboard_->offer == message.offerId) clearPendingClipboard();
             if (session.incomingClip && session.incomingClip->offer.entryId == message.offerId)
                 session.incomingClip.reset();
             if (session.outgoingClip && session.outgoingClip->offer.entryId == message.offerId) {
@@ -6623,6 +6773,8 @@ std::vector<std::string> Engine::knownHintsForPeer(const DeviceId& peerId) const
     for (const auto& d : discoveredDevices_) {
         if (d.deviceId == peerId && !d.host.empty()) raw.push_back(d.host);
     }
+    // Tailnet addresses are private reconnect hints, not mesh referrals.
+    std::erase_if(raw, isTailscaleIPv4);
     return sanitizeHintAddresses(raw);
 }
 
@@ -6699,6 +6851,7 @@ void Engine::handleNetworkMembershipMessage(const DeviceId& sender,
     for (const auto& member : msg.members) {
         if (!trustStore_.findTrusted(member.deviceId)) continue;
         auto sanitized = sanitizeHintAddresses(member.hintAddresses);
+        std::erase_if(sanitized, isTailscaleIPv4);
         if (!sanitized.empty()) {
             hintsByPeer[member.deviceId] = sanitized;
             for (const auto& host : sanitized) {
@@ -6826,7 +6979,7 @@ void Engine::ensureAllMeshSessions() {
     for (const auto& rec : trustStore_.trustedPeersSorted()) {
         if (config_.trusted && rec.deviceId == config_.peer) continue;
         std::vector<std::string> hints;
-        if (!rec.host.empty()) hints.push_back(rec.host);
+        if (!rec.host.empty() && !isTailscaleIPv4(rec.host)) hints.push_back(rec.host);
         ensureMeshSession(rec.deviceId, hints);
     }
 }
@@ -7091,6 +7244,8 @@ void Engine::activateMeshSession(MeshPeerSession& session) {
         session.hintAddresses = sanitizeHintAddresses(merged);
         if (auto* rec = trustStore_.findTrustedMutable(session.peerId)) {
             rec->host = session.link->host;
+            rec->lastDialed = session.link->mux.isInitiator();
+            if (!tailscaleAddress_.empty() && isTailscaleIPv4(rec->host)) rec->tailscaleHost = rec->host;
             saveConfig();
         }
     }
@@ -7196,10 +7351,44 @@ void Engine::tickMeshSessions(std::uint64_t now) {
     }
 }
 
+bool Engine::shouldDialTailscale(const TrustedPeerRecord& peer) const {
+    // Direct pairing chooses a direction independently of mesh election.
+    // Before lastDialed was persisted, only the original dialer held a peer port.
+    return peer.lastDialed.value_or(peer.isNetworkIntroduced()
+        ? shouldDialMeshPeer(identity_->deviceId, peer.deviceId) : peer.mainPort != 0);
+}
+
+bool Engine::shouldDialDiscovered(const DiscoveredDevice& device, bool listening) const {
+    if (!isTailscaleIPv4(device.host)) return !listening || shouldDialMeshPeer(identity_->deviceId, device.deviceId);
+    const auto* peer = trustStore_.findTrusted(device.deviceId);
+    return !tailscaleAddress_.empty() && peer && (!listening || shouldDialTailscale(*peer));
+}
+
+void Engine::probeTailscalePeer(const TrustedPeerRecord& peer, const std::string& host, std::uint64_t now, bool force) {
+    if (!identity_ || tailscaleAddress_.empty() || host == tailscaleAddress_ ||
+        (phase_ == EnginePhase::pairing && !pairingListener_.isOpen()) || peer.deviceId == directPairingPeer()) return;
+    if (config_.trusted && peer.deviceId == config_.peer) {
+        if (mainLink_ || mainActive_) return;
+        if (!mainListener_.isOpen() && !shouldDialTailscale(peer)) beginWaitForMain();
+    } else {
+        auto& session = meshSessions_[peer.deviceId];
+        session.peerId = peer.deviceId;
+        if (session.link || session.active) return;
+        if (!session.listener.isOpen() && !shouldDialTailscale(peer)) beginMeshListen(session);
+    }
+    // A listener also probes: it wakes the other end to request our current port.
+    discovery_.probeHost(host, now, force);
+}
+
 void Engine::handleKnownPeerSeenOnLan(const DeviceId& sender, const std::string& host) {
-    if (!identity_ || !trustStore_.findTrusted(sender) || manuallyDisconnected_.contains(sender) ||
+    const auto* peer = trustStore_.findTrusted(sender);
+    if (!identity_ || !peer || manuallyDisconnected_.contains(sender) ||
         !isValidHintIPv4(host)) return;
     const auto now = nowMs();
+    if (isTailscaleIPv4(host)) {
+        probeTailscalePeer(*peer, host, now);
+        return;
+    }
     if (config_.trusted && sender == config_.peer) {
         std::vector<std::string> merged = {host};
         merged.insert(merged.end(), primaryHintAddresses_.begin(), primaryHintAddresses_.end());

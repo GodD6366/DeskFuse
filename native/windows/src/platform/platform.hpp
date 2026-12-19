@@ -98,6 +98,10 @@ class Platform {
     virtual bool clipboardContainsFiles() { return false; }
     virtual bool writeClipboardFiles(const std::vector<std::filesystem::path>&, std::uint64_t) { return false; }
     virtual bool writeClipboard(const std::map<std::string, Bytes>& formats) = 0;
+    // Recheck the generation while holding the native clipboard lock.
+    virtual bool writeClipboardIfUnchanged(const std::map<std::string, Bytes>& formats, std::uint64_t serial) {
+        return clipboardSerial() == serial && writeClipboard(formats);
+    }
     virtual Bytes imagePixelHash(const Bytes& imageBytes, ImageShiftSignature* = nullptr) {
         (void)imageBytes;
         return {};

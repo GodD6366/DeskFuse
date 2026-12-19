@@ -1190,12 +1190,16 @@ class Win32Platform final : public Platform {
     }
 
     bool writeClipboard(const std::map<std::string, Bytes>& formats) override {
-        return publishClipboard(formats, nullptr, 0);
+        return publishClipboard(formats, nullptr, std::nullopt);
     }
 
-    bool publishClipboard(const std::map<std::string, Bytes>& formats, const Bytes* drop, std::uint64_t serial) {
+    bool writeClipboardIfUnchanged(const std::map<std::string, Bytes>& formats, std::uint64_t serial) override {
+        return !formats.empty() && publishClipboard(formats, nullptr, serial);
+    }
+
+    bool publishClipboard(const std::map<std::string, Bytes>& formats, const Bytes* drop, std::optional<std::uint64_t> serial) {
         if (!openClipboard()) return false;
-        if (drop && clipboardSerial() != serial) { CloseClipboard(); return false; }
+        if (serial && clipboardSerial() != *serial) { CloseClipboard(); return false; }
         if (!EmptyClipboard()) {
             CloseClipboard();
             return false;

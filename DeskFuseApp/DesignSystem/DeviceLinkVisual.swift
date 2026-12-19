@@ -4,11 +4,13 @@ enum DeviceLinkMedium: Hashable, Sendable {
     case thunderbolt
     case wired
     case wifi
+    case tailscale
     case offline
 
     static func resolve(kind: String?, interfaceName: String? = nil, active: Bool) -> DeviceLinkMedium {
         guard active else { return .offline }
         if let kind {
+            if kind == "Tailscale" { return .tailscale }
             if kind.contains("雷电") || kind.localizedCaseInsensitiveContains("thunderbolt") {
                 return .thunderbolt
             }
@@ -27,6 +29,7 @@ enum DeviceLinkMedium: Hashable, Sendable {
         case .thunderbolt: "雷电"
         case .wired: "有线"
         case .wifi: "Wi-Fi"
+        case .tailscale: "Tailscale"
         case .offline: "离线"
         }
     }
@@ -36,6 +39,7 @@ enum DeviceLinkMedium: Hashable, Sendable {
         case .thunderbolt: .zap
         case .wired: .cable
         case .wifi: .wifi
+        case .tailscale: .link
         case .offline: .unlink
         }
     }
@@ -224,7 +228,7 @@ struct DeviceLinkCanvasView: View {
                 let progress = CGFloat((phase * 0.44).truncatingRemainder(dividingBy: 1.0))
                 drawPulse(along: segment, t: progress, tint: tint, in: &context)
             }
-        case .wifi:
+        case .wifi, .tailscale:
             let dashPhase = reduceMotion ? 0 : CGFloat(-phase * 20)
             let sheath = tint.opacity(scheme == .dark ? 0.16 : 0.10)
             context.stroke(linkPath, with: .color(sheath), style: StrokeStyle(lineWidth: 4.4 * weight, lineCap: .round))

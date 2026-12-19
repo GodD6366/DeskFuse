@@ -134,6 +134,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
 
     private void WireEvents()
     {
+        DockDownloadClipboard.Click += (_, _) => _engine.DownloadClipboard(_state.PendingClipboardId);
         AppWindow.Closing += (_, args) =>
         {
             if (_closing) return;

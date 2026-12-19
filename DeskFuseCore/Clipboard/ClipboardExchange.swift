@@ -9,9 +9,12 @@ public struct IncomingClipboardItem: Equatable, Sendable {
     public let expired: Bool
     public let byteCount: Int
     public let receivedBytes: Int
+    public let hasNonText: Bool
+    public let inlineText: String?
 
     public init(offerID: UUID, historyID: UUID, title: String, locallyAvailable: Bool,
-                requiresBulk: Bool, expired: Bool, byteCount: Int, receivedBytes: Int = 0) {
+                requiresBulk: Bool, expired: Bool, byteCount: Int, receivedBytes: Int = 0,
+                hasNonText: Bool = false, inlineText: String? = nil) {
         self.offerID = offerID
         self.historyID = historyID
         self.title = title
@@ -20,6 +23,8 @@ public struct IncomingClipboardItem: Equatable, Sendable {
         self.expired = expired
         self.byteCount = byteCount
         self.receivedBytes = receivedBytes
+        self.hasNonText = hasNonText
+        self.inlineText = inlineText
     }
 }
 public enum ClipboardExchangeEffect: Sendable {
@@ -148,7 +153,9 @@ public actor ClipboardExchange {
             return IncomingClipboardItem(offerID: id, historyID: entry.historyID, title: title, locallyAvailable: entry.available,
                                          requiresBulk: total > ClipboardWireMessage.maximumMainBlobBytes,
                                          expired: !entry.available && instant() >= entry.deadline,
-                                         byteCount: total, receivedBytes: received)
+                                         byteCount: total, receivedBytes: received,
+                                         hasNonText: entry.offer.representations.contains { $0.type != "public.utf8-plain-text" },
+                                         inlineText: text)
         }
     }
     public func share(_ historyID: UUID) async throws -> [ClipboardExchangeEffect] {

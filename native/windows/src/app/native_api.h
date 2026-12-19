@@ -39,6 +39,7 @@ DFW_API void dfw_connect(DfwHandle* handle, const char* host_utf8, std::uint16_t
 DFW_API void dfw_disconnect(DfwHandle* handle);
 DFW_API void dfw_forget_pairing(DfwHandle* handle);
 DFW_API void dfw_refresh_discovery(DfwHandle* handle);
+DFW_API void dfw_probe_tailscale(DfwHandle* handle, const char* host_utf8);
 DFW_API void dfw_pair_discovered(DfwHandle* handle, const char* device_key_utf8);
 DFW_API void dfw_start_pairing_window(DfwHandle* handle);
 DFW_API void dfw_stop_pairing_window(DfwHandle* handle);
@@ -59,6 +60,7 @@ DFW_API void dfw_wait_for_peer_connection(DfwHandle* handle, const char* device_
 DFW_API void dfw_set_file_shelf_enabled(DfwHandle* handle, int enabled);
 // UI diagnostics accept short event codes only. Never pass display text or user content.
 DFW_API void dfw_log_event(DfwHandle* handle, const char* category, const char* event_name, int failed);
+DFW_API void dfw_download_clipboard(DfwHandle* handle, std::uint64_t pending_id);
 DFW_API void dfw_set_clipboard_sync(DfwHandle* handle, int enabled);
 DFW_API void dfw_set_input_allowed(DfwHandle* handle, int enabled);
 DFW_API void dfw_toggle_control_mac(DfwHandle* handle);

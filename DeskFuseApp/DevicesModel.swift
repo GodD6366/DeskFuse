@@ -602,7 +602,7 @@ final class DevicesModel: ObservableObject {
                 self?.handleRemotePairRequest(sender: sender, remoteHost: host, remotePort: port)
             }
             beacon.onPeerSeen = { [weak self] sender, host in
-                self?.discovery?.probeHost(host)
+                if !LanDiscoveryNetworking.isTailscaleIPv4(host) { self?.discovery?.probeHost(host) }
                 self?.handleKnownPeerSeenOnLan(sender, host: host)
             }
             if beacon.start() {
@@ -728,7 +728,10 @@ final class DevicesModel: ObservableObject {
         browser.onFailure = { _ in failed = true }
         browser.start()
         defer { browser.stop() }
-        let probes = NetworkMeshPlanner.sanitizeHintAddresses(hintHosts + (meshHintAddressesByPeer[peerID] ?? []))
+        let probes = NetworkMeshPlanner.sanitizeHintAddresses(hintHosts + (meshHintAddressesByPeer[peerID] ?? [])).filter {
+            !LanDiscoveryNetworking.isTailscaleIPv4($0) ||
+                (selectedNetworkInterface.isEmpty && !NativeNetworkInterface.tailscaleAddresses().isEmpty)
+        }
         for host in probes { browser.probeHost(host, force: true) }
         var revision = networkRevision
         let start = ContinuousClock.now
@@ -833,6 +836,33 @@ final class DevicesModel: ObservableObject {
                 ? discoveredDevices.first(where: { $0.advertisedIdentity == device.advertisedIdentity && $0.isDiscoverableForPairing })
                 : nil)
         guard let current = matched else { return }
+        await connectLocatedDevice(current)
+    }
+
+    func connectTailscale(_ device: DiscoveredDevice) async {
+        guard canInitiatePairing, let host = device.discoveryHost,
+              LanDiscoveryNetworking.isTailscaleIPv4(host) else { return }
+        guard selectedNetworkInterface.isEmpty else {
+            error = "已限定本机网卡。请先在设备的「链路」中改为自动，再用 Tailscale 连接。"
+            return
+        }
+        guard !NativeNetworkInterface.tailscaleAddresses().isEmpty else {
+            error = "请连接 Tailscale 后重新查找对端。"
+            return
+        }
+        error = nil
+        connectionError = nil
+        if let peer = peers.first(where: { $0.deviceID == device.advertisedIdentity }) {
+            guard let session = session(for: peer) ?? createSession(peer) else { return }
+            await session.connectTailscale(device)
+        } else if device.isDiscoverableForPairing {
+            await connectLocatedDevice(device)
+        } else {
+            error = "本机没有这台电脑的配对记录，请在对端开启配对后重试。"
+        }
+    }
+
+    private func connectLocatedDevice(_ current: DiscoveredDevice) async {
         guard canInitiatePairing else { return }
         if hasAttempt { await stopPairing() }
         switch current.purpose {
@@ -1269,6 +1299,8 @@ final class DevicesModel: ObservableObject {
                 hintsByDevice[session.peer.deviceID] = known
             }
         }
+        // Tailnet addresses are local reconnect hints, not invitations to other peers.
+        hintsByDevice = hintsByDevice.mapValues { $0.filter { !LanDiscoveryNetworking.isTailscaleIPv4($0) } }
         for session in sessions where session.networkMembershipAvailable {
             let message = NetworkMeshPlanner.outboundMessage(
                 from: peers,
@@ -1331,6 +1363,7 @@ final class DevicesModel: ObservableObject {
         let trustedIDs = Set(peers.map(\.deviceID))
         for member in message.members where trustedIDs.contains(member.deviceID) {
             let sanitized = NetworkMeshPlanner.sanitizeHintAddresses(member.hintAddresses)
+                .filter { !LanDiscoveryNetworking.isTailscaleIPv4($0) }
             if !sanitized.isEmpty {
                 meshHintAddressesByPeer[member.deviceID] = sanitized
             }

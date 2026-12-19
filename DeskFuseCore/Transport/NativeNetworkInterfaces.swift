@@ -54,6 +54,15 @@ public struct NativeNetworkInterface: Identifiable, Equatable, Sendable {
         }
         return result.sorted { ($0.interface, $0.address) < ($1.interface, $1.address) }
     }
+
+    /// Display candidates only. Tunnel interfaces stay out of LAN broadcast and sweep lists.
+    public static func tailscaleAddresses() -> [String] {
+        ipv4Addresses().compactMap { candidate in
+            guard candidate.interface.hasPrefix("utun"),
+                  LanDiscoveryNetworking.isTailscaleIPv4(candidate.address) else { return nil }
+            return candidate.address
+        }
+    }
 }
 
 /// An exact, immutable interface constraint, not merely a source address or a
@@ -103,6 +112,7 @@ public final class NativeNetworkInterfaces {
     private var lastSupplementalCandidates: [SupplementalCandidate] = []
     // Keep the published snapshot separate: refreshing a probe already mutates the scan cache.
     private var publishedCandidates: [SupplementalCandidate] = []
+    private var publishedTailscaleAddresses: [String] = []
     private var supplementalWatchTask: Task<Void, Never>?
     private let queue = DispatchQueue(label: "cc.godd.deskfuse.v2.interface-inventory")
     public init() {}
@@ -169,6 +179,7 @@ public final class NativeNetworkInterfaces {
         supplementalWatchTask?.cancel(); supplementalWatchTask = nil
         lastSupplementalCandidates.removeAll()
         publishedCandidates.removeAll()
+        publishedTailscaleAddresses.removeAll()
         swiftMonitor?.cancel(); swiftMonitor = nil
         if let rawMonitor { nw_path_monitor_cancel(rawMonitor); self.rawMonitor = nil }
         cancelProbes()
@@ -473,9 +484,12 @@ public final class NativeNetworkInterfaces {
 
     func publishIfChanged(_ values: [NativeNetworkInterface], candidates: [SupplementalCandidate]) {
         // DHCP and Wi-Fi roaming can replace the address without changing the NWInterface.
-        guard interfaces != values || publishedCandidates != candidates else { return }
+        let tailscaleAddresses = NativeNetworkInterface.tailscaleAddresses()
+        guard interfaces != values || publishedCandidates != candidates ||
+              publishedTailscaleAddresses != tailscaleAddresses else { return }
         interfaces = values
         publishedCandidates = candidates
+        publishedTailscaleAddresses = tailscaleAddresses
         onInterfaces(values)
     }
 }
