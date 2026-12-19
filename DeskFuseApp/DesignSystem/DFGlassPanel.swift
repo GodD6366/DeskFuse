@@ -716,6 +716,8 @@ struct DFGlassSearchField: View {
     @Binding var text: String
     var shortcut: String? = "⌘ F"
     var height: CGFloat = 34
+    /// 非空时页面首次出现和每次请求变化都会聚焦搜索框。
+    var focusRequest: Bool? = nil
     @FocusState private var focused: Bool
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -766,6 +768,9 @@ struct DFGlassSearchField: View {
         )
         .contentShape(Capsule())
         .onTapGesture { focused = true }
+        .onChange(of: focusRequest, initial: true) { _, request in
+            if request != nil { focused = true }
+        }
         .animation(reduceMotion ? nil : DFMotion.snappy, value: focused)
     }
 }

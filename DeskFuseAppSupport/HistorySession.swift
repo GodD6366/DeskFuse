@@ -71,6 +71,8 @@ public struct HistoryDetail: Sendable {
     public let prepared: PreparedClipboard
     public let text: String?
     public let thumbnail: Data?
+    /// 源图片像素尺寸，独立于预览缩略图的降采样上限。
+    public let imagePixels: (width: Int, height: Int)?
     public let recognized: HistoryRecognizedText?
     public let textTruncated: Bool
     public let previewMessage: String?
@@ -632,11 +634,13 @@ public actor HistorySession {
         let text = textBytes.map { String(decoding: $0.prefix(1_048_576), as: UTF8.self) }
         let image = materialized.bytes["public.png"] ?? materialized.bytes["public.tiff"]
         var thumbnail: Data?
+        var imagePixels: (width: Int, height: Int)?
         if let image, let source = CGImageSourceCreateWithData(image as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
            let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
            let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
            let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
            width > 0, height > 0, width <= 32_768, height <= 32_768, width <= 40_000_000 / height {
+            imagePixels = (width, height)
             let options = [kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: 1024,
                            kCGImageSourceShouldCacheImmediately: true, kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary
             if let scaled = CGImageSourceCreateThumbnailAtIndex(source, 0, options) {
@@ -647,7 +651,8 @@ public actor HistorySession {
                 }
             }
         }
-        return HistoryDetail(historyID: id, prepared: prepared, text: text, thumbnail: thumbnail, recognized: try await store.recognizedText(id),
+        return HistoryDetail(historyID: id, prepared: prepared, text: text, thumbnail: thumbnail,
+                             imagePixels: imagePixels, recognized: try await store.recognizedText(id),
                              textTruncated: (textBytes?.count ?? 0) > 1_048_576, previewMessage: image != nil && thumbnail == nil ? "图片暂时无法预览，原始内容仍可复制。" : nil)
     }
 
