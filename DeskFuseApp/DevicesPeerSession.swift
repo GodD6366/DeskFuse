@@ -250,7 +250,9 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
 
     var fileSendUnavailableReason: String? {
         guard mainActive else { return reconnecting ? "正在重新连接" : "设备未连接" }
-        if isLockScreenConnection { return "请先解锁设备" }
+        if isLockScreenConnection {
+            return coordinator?.connectionBlocksAreEmpty == true ? "请先将鼠标移回主控端，重新连接后再发送" : "请先解锁设备"
+        }
         if runtime?.transfers == nil { return "本机文件缓存不可用" }
         if transfer == nil { return "本机文件通道尚未就绪，请重新连接" }
         if main?.fileTransferAvailable != true { return "文件传输未协商成功，请检查对端并重连" }
@@ -849,17 +851,31 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         stopBusinessOwners()
     }
 
-    func resumeReconnectIfArmed() {
+    func environmentResumed() {
+        // Preserve the live receiver across unlock, without upgrading the input-only binding.
+        if isLockScreenConnection, coordinator?.receiveOwner === self,
+           let target = inputTarget, let leaseID = target.lease?.id {
+            recoveryMessage = "键鼠仍由主控端控制。移回主控端后将按原设置恢复连接。"
+            target.onLeaseReleased = { [weak self, weak target] releasedID in
+                guard let self, let target, self.inputTarget === target, releasedID == leaseID,
+                      !self.stopping, self.coordinator?.connectionBlocksAreEmpty == true,
+                      self.isLockScreenConnection, !self.inputLeaseActive else { return }
+                self.finishEnvironmentResume()
+            }
+            return
+        }
+        finishEnvironmentResume()
+    }
+
+    private func finishEnvironmentResume() {
+        if isLockScreenConnection { suspend() }
+        recoveryMessage = automaticReconnect && reconnectArmed
+            ? "正在恢复连接。剪贴板会按原设置同步。"
+            : "请重新连接。剪贴板会按原设置同步。"
         guard automaticReconnect, reconnectArmed, reconnectPlan != nil, !hasMainAttempt,
               coordinator?.connectionBlocksAreEmpty == true else { return }
         restartReconnectWindow()
         scheduleReconnect(reason: "transport:environment-resumed", immediate: true)
-    }
-
-    func environmentResumed() {
-        recoveryMessage = automaticReconnect && reconnectArmed
-            ? "正在恢复连接。剪贴板会按原设置同步。"
-            : "请重新连接。剪贴板会按原设置同步。"
     }
 
     private func stateChanged() {
