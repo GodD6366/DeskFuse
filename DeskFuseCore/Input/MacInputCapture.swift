@@ -134,13 +134,20 @@ public final class MacCaptureBuffer: Sendable {
         }
     }
 
+    func stopWheel() {
+        wheel.withLock { $0 = MacWheelGlide() }
+    }
+
     func flushWheel(now: TimeInterval, deadlineClock: UInt64) {
-        let delta = wheel.withLock { glide -> MotionTotals? in
-            guard glide.isActive else { return nil }
-            guard MacWheelGlide.isEnabled else { glide = MacWheelGlide(); return nil }
-            return glide.frame(now: now)
+        let frame = wheel.withLock { glide -> (active: Bool, delta: MotionTotals?) in
+            guard glide.isActive else { return (false, nil) }
+            guard MacWheelGlide.isEnabled else { glide = MacWheelGlide(); return (false, nil) }
+            return (true, glide.frame(now: now))
         }
-        if let delta { append(.motion(delta), now: deadlineClock) }
+        guard frame.active else { return }
+        // The filter can emit an empty first frame. It still counts for lease expiry.
+        if let delta = frame.delta { append(.motion(delta), now: deadlineClock) }
+        else if !check(now: deadlineClock) { stopWheel() }
     }
 
     private let onReady: @Sendable () -> Void
@@ -537,6 +544,7 @@ private final class MacTapContext {
             // acceleration curve, so preserve the source pointer movement.
             input = .motion(.init(dx: event.getDoubleValueField(.mouseEventDeltaX), dy: event.getDoubleValueField(.mouseEventDeltaY)))
         case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp:
+            if type == .leftMouseDown && !synthetic { buffer.stopWheel() }
             let button = UInt8(clamping: event.getIntegerValueField(.mouseEventButtonNumber))
             input = .button(button, down: type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown)
         case .scrollWheel:
