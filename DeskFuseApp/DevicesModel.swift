@@ -528,18 +528,11 @@ final class DevicesModel: ObservableObject {
                 self.decidedPairingContext = nil
             }
         } else if wasBlocked {
-            if sessions.contains(where: \.isLockScreenConnection) {
-                stopInput()
-                for session in sessions where session.isLockScreenConnection { session.suspend() }
-            }
             interfaceInventory.refresh()
             wifiEnvironmentObserver?.refreshNow()
             startPresenceAdvertising()
             if !restoredConnections { Task { await restoreRememberedConnections() } }
-            for session in sessions {
-                session.environmentResumed()
-                session.resumeReconnectIfArmed()
-            }
+            for session in sessions { session.environmentResumed() }
         }
     }
 
@@ -1641,6 +1634,8 @@ final class DevicesModel: ObservableObject {
     /// Called by the input target right before it grants a remote lease.
     func admitInputReceive(_ session: DevicesPeerSession) -> Bool {
         guard !canConfigureInputLayout else { return false }
+        // After unlock only the existing lease may finish on the restricted binding.
+        guard !session.isLockScreenConnection || !connectionBlocks.isEmpty else { return false }
         guard shouldAllowIncomingInput(from: session) else { return false }
         if receiveOwner === session { return true }
         guard receiveOwner == nil, controlSession == nil, !startingInput, inputCleanup == nil,
