@@ -33,6 +33,35 @@ struct MacWheelGlideTests {
         #expect(x == -59)
     }
 
+    @Test(arguments: [60, 120])
+    func steadyTicksKeepPixelStepsEvenAcrossRefreshes(hz: Int) throws {
+        let event = try tick()
+        var glide = MacWheelGlide()
+        var steps = [Double]()
+        // Ten detents per second. Ignore the first second of startup.
+        for i in 0..<(2 * hz) {
+            if i.isMultiple(of: hz / 10) {
+                try #require(glide.add(event, reversed: false, now: Double(i) / Double(hz)) == true)
+            }
+            let step = glide.frame(now: Double(i + 1) / Double(hz))?.scrollY ?? 0
+            if i >= hz { steps.append(step) }
+        }
+        let average = 600.0 / Double(hz)
+        #expect(abs(steps.reduce(0, +) - 600) <= 1)
+        #expect(steps.min()! >= average - 1)
+        #expect(steps.max()! <= average + 1)
+    }
+
+    @Test func delayedCallbackDoesNotDumpTheGlideInOneFrame() throws {
+        var glide = MacWheelGlide()
+        let event = try tick()
+        try #require(glide.add(event, reversed: false, now: 0) == true)
+        let delayed = glide.frame(now: 0.15)
+        let step = try #require(delayed)
+        #expect(step.scrollY <= 15)
+        #expect(glide.isActive)
+    }
+
     @Test func captureMatchesLocalReversalAndStopsOnPhaseDisableOrExpiry() throws {
         let previous = (MacWheelGlide.isEnabled, MacScrollReversal.isEnabled)
         defer { MacWheelGlide.isEnabled = previous.0; MacScrollReversal.isEnabled = previous.1 }

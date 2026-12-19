@@ -43,7 +43,10 @@ package struct MacWheelGlide: Sendable {
     /// can be delivered. A blank frame during the tail does not end the glide.
     package mutating func frame(now: TimeInterval) -> MotionTotals? {
         guard let previous = lastFrame else { return nil }
-        guard let delta = smoother.frame(elapsed: now - previous) else {
+        // A late callback must not turn an entire queued glide into one jump.
+        // Keep the remaining distance for subsequent frames.
+        let elapsed = min(now - previous, 1.0 / 30)
+        guard let delta = smoother.frame(elapsed: elapsed) else {
             self = Self()
             return nil
         }
