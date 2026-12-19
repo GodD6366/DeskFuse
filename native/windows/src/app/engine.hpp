@@ -127,6 +127,7 @@ struct EngineSnapshot {
     std::int64_t pingRttMs = -1;
     std::uint32_t mainCapabilities = 0;
     std::uint64_t historyRevision = 0;
+    std::string toggledFavoriteId;
     std::vector<DisplayDescriptor> localDisplays;
     std::vector<DisplayDescriptor> peerDisplays;
     Json shelf;

@@ -207,7 +207,7 @@ bool publish(const std::filesystem::path& temporary, const std::filesystem::path
 
 struct FileTransfer::Impl {
     explicit Impl(FileTransferCallbacks value)
-        : callbacks(std::move(value)), sourceBuf(kIoBufferBytes), outputBuf(kIoBufferBytes) {}
+        : callbacks(std::move(value)), outputBuf(kIoBufferBytes) {}
     ~Impl() { clear(); }
     FileTransferCallbacks callbacks;
     std::optional<Binding> binding;
@@ -215,16 +215,22 @@ struct FileTransfer::Impl {
     std::optional<File> file;
     std::optional<Uuid> shelfItem;
     // Buffers declared before fstreams so fstreams close/destroy before buffers.
-    std::vector<char> sourceBuf;
+    struct Source {
+        std::vector<char> buffer;
+        std::ifstream stream;
+        std::size_t index = 0;
+        Uuid request{};
+        std::uint64_t offset = 0;
+    };
+    // macOS 同时拉取两个文件，每个请求保留自己的句柄和读取位置。
+    std::array<Source, 2> sources;
+    std::size_t nextSource = 0;
     std::vector<char> outputBuf;
-    std::ifstream source;
     std::ofstream output;
     std::filesystem::path temporary, destination;
     bool downloads = false;
     Digest digest{nullptr, EVP_MD_CTX_free};
     std::uint64_t activity = 0, nextExpectedChunk = 0, nextPullChunk = 0, hashed = 0;
-    std::uint64_t sourceOffset = 0;
-    bool sourceOffsetValid = false;
     std::uint32_t stream = 0;
     Uuid request{};
     // 协商 transferLink 后（传输开始时确定）文件消息整条走 Bulk 连接，不开主连接数据流。
@@ -238,11 +244,58 @@ struct FileTransfer::Impl {
     std::size_t fileIndex = 0;
     // Each manifest root may have a different local parent. Never put those paths on the wire.
     std::map<std::string, std::filesystem::path> sourceParents;
+    struct Scan {
+        std::vector<std::filesystem::path> roots;
+        std::size_t nextRoot = 0;
+        std::filesystem::path parent;
+        std::filesystem::recursive_directory_iterator child;
+    };
+    std::optional<Scan> scan;
     bool clipboard = false;
     std::map<Uuid, std::size_t> serving;
 
-    void openSource(std::size_t index) {
-        source.close(); source.clear();
+    // 每次准备只枚举一批，保留迭代器，下一轮网络轮询后继续。
+    bool scanSources() {
+        const auto started = nowMs();
+        const std::filesystem::recursive_directory_iterator end;
+        for (int pass = 0; pass < 32; ++pass) {
+            const bool root = scan->child == end;
+            const auto& path = root ? scan->roots[scan->nextRoot++] : scan->child->path();
+            if (root) {
+                if (!path.has_filename() || path.filename() == "." || path.filename() == "..")
+                    throw WireError("请选择具体的文件或文件夹");
+                scan->parent = path.parent_path();
+            }
+            const auto type = std::filesystem::symlink_status(path);
+#ifdef _WIN32
+            if (GetFileAttributesW(path.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) throw WireError("不支持链接文件");
+#endif
+            const bool directory = is_directory(type);
+            if ((!is_regular_file(type) && !directory) || file->entries.size() >= 4096)
+                throw WireError("只支持普通文件和最多 4096 项的文件夹");
+            const auto relative = path.lexically_relative(scan->parent).generic_u8string();
+            file->entries.push_back({{relative.begin(), relative.end()}, directory, directory ? 0 : std::filesystem::file_size(path)});
+            if (root) {
+                if (!sourceParents.emplace(file->entries.back().name, scan->parent).second)
+                    throw WireError("所选项目重名，请分开发送");
+                if (directory) scan->child = std::filesystem::recursive_directory_iterator(path);
+            } else {
+                ++scan->child;
+            }
+            if (scan->child == end && scan->nextRoot == scan->roots.size()) {
+                scan.reset();
+                file->validate();
+                state.totalBytes = file->size;
+                return true;
+            }
+            if (nowMs() - started >= 2) break;
+        }
+        return false;
+    }
+
+    void openSource(Source& source, std::size_t index, const Uuid& id) {
+        if (source.stream.is_open()) source.stream.close();
+        source.stream.clear();
         const auto& name = file->entries[index].name;
         auto path = sourceParents.at(name.substr(0, name.find('/')));
         for (const auto& part : portablePath(file->entries[index].name)) {
@@ -254,9 +307,28 @@ struct FileTransfer::Impl {
             if (std::filesystem::is_symlink(std::filesystem::symlink_status(path))) throw WireError("不支持链接文件");
 #endif
         }
-        source.open(path, std::ios::binary);
-        if (!source || !std::filesystem::is_regular_file(path)) throw WireError("无法读取源文件");
-        fileIndex = index; sourceOffsetValid = false;
+        if (source.buffer.empty()) {
+            source.buffer.resize(kIoBufferBytes);
+            source.stream.rdbuf()->pubsetbuf(source.buffer.data(), static_cast<std::streamsize>(source.buffer.size()));
+        }
+        source.stream.open(path, std::ios::binary);
+        if (!source.stream || !std::filesystem::is_regular_file(path)) throw WireError("无法读取源文件");
+        if (std::filesystem::file_size(path) != file->entries[index].size) throw WireError("文件已更改，请重新选择");
+        source.index = index; source.request = id; source.offset = 0;
+    }
+    Source& sourceFor(const Pull& pull) {
+        for (auto& source : sources) {
+            if (source.stream.is_open() && source.index == pull.file && source.request == pull.request) return source;
+        }
+        auto it = std::ranges::find_if(sources, [](const auto& source) { return !source.stream.is_open(); });
+        auto& source = it == sources.end() ? sources[nextSource++ % sources.size()] : *it;
+        openSource(source, pull.file, pull.request);
+        return source;
+    }
+    void closeSources(std::optional<Uuid> id = {}) {
+        for (auto& source : sources) {
+            if (source.stream.is_open() && (!id || source.request == *id)) source.stream.close();
+        }
     }
     std::map<std::uint64_t, Bytes> outOfOrderChunks;
 
@@ -270,7 +342,7 @@ struct FileTransfer::Impl {
     std::uint64_t window() const { return file && file->chunk == transferChunkSmall ? kPullWindowSmall : kPullWindowLarge; }
 
     void clear() {
-        source.close(); output.close(); source.clear(); output.clear(); digest.reset();
+        scan.reset(); closeSources(); output.close(); output.clear(); digest.reset();
         if (!temporary.empty()) {
             std::error_code ignored;
             std::filesystem::remove_all(temporary, ignored);
@@ -281,7 +353,6 @@ struct FileTransfer::Impl {
         linkMode = false; requestActive = false;
         pulls.clear(); serving.clear(); fileIndex = 0; sourceParents.clear(); clipboard = false; outOfOrderChunks.clear();
         nextExpectedChunk = nextPullChunk = hashed = 0;
-        sourceOffset = 0; sourceOffsetValid = false;
     }
 
     void report(const char* event, const char* level = "INFO") const {
@@ -410,24 +481,20 @@ struct FileTransfer::Impl {
             body.reserve(9 + 16 + 8 + length);
             append(body, pull.request);
             storeLE64(body, index);
-            if (fileIndex != pull.file || !source.is_open()) openSource(pull.file);
+            auto& source = sourceFor(pull);
             const auto offset = body.size();
             body.resize(offset + length);
             const auto targetOffset = index * file->chunk;
-            if (!sourceOffsetValid || sourceOffset != targetOffset) {
-                source.seekg(static_cast<std::streamoff>(targetOffset));
-                sourceOffset = targetOffset;
-                sourceOffsetValid = true;
+            if (source.offset != targetOffset) {
+                source.stream.seekg(static_cast<std::streamoff>(targetOffset));
+                source.offset = targetOffset;
             }
             if (length) {
-                source.read(reinterpret_cast<char*>(body.data() + offset),
-                            static_cast<std::streamsize>(length));
-                sourceOffset += length;
+                source.stream.read(reinterpret_cast<char*>(body.data() + offset),
+                                   static_cast<std::streamsize>(length));
+                source.offset += length;
             }
-            if (!source) {
-                sourceOffsetValid = false;
-                throw WireError("无法读取文件或文件已更改");
-            }
+            if (!source.stream) throw WireError("无法读取文件或文件已更改");
             if (!write(body)) break;
             pulls.pop_front();
             activity = now;
@@ -453,7 +520,7 @@ struct FileTransfer::Impl {
             if (serving.size() >= 16 && !serving.contains(remoteRequest)) throw WireError("文件读取请求过多");
             serving[remoteRequest] = index;
             request = remoteRequest; requestActive = true;
-        } else if (!stream) { request = remoteRequest; openSource(index); openStream(1); }
+        } else if (!stream) { request = remoteRequest; fileIndex = index; openStream(1); }
         if (pulls.size() >= 64) throw WireError("文件请求过多");
         pulls.push_back({index, chunk, remoteRequest}); state.phase = FileTransferPhase::sending; activity = nowMs();
         pumpPulls(activity);
@@ -466,7 +533,7 @@ struct FileTransfer::Impl {
         if (tag == 1 && state.outgoing) { handlePull(reader, false); return; }
         const auto reply = reader.uuid();
         if (state.outgoing && linkMode && (tag == 3 || tag == 4)) {
-            reader.end(); serving.erase(reply);
+            reader.end(); serving.erase(reply); closeSources(reply);
             std::erase_if(pulls, [&](const auto& pull) { return pull.request == reply; });
             activity = nowMs(); return;
         }
@@ -510,7 +577,7 @@ struct FileTransfer::Impl {
             if (!linkMode) callbacks.finishData(stream);
             stream = 0; ++fileIndex; nextFile();
         } else if (tag == 3 && state.outgoing) {
-            reader.end();
+            reader.end(); closeSources(reply);
             if (linkMode) { requestActive = false; pulls.clear(); }
             else { callbacks.resetData(stream); stream = 0; }
             activity = nowMs();
@@ -548,32 +615,10 @@ bool FileTransfer::sendMany(const std::vector<std::filesystem::path>& paths, boo
         job.linkMode = job.linkNegotiated();
         File manifest; manifest.id = randomUuid();
         manifest.chunk = job.linkMode && job.callbacks.largeChunks && job.callbacks.largeChunks() ? transferChunkLarge : transferChunkSmall;
-        std::filesystem::path parent;
-        auto add = [&](const std::filesystem::path& entry) {
-            const auto type = std::filesystem::symlink_status(entry);
-#ifdef _WIN32
-            if (GetFileAttributesW(entry.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) throw WireError("不支持链接文件");
-#endif
-            if ((!is_regular_file(type) && !is_directory(type)) || manifest.entries.size() >= 4096) throw WireError("只支持普通文件和最多 4096 项的文件夹");
-            auto relative = entry.lexically_relative(parent).generic_u8string();
-            manifest.entries.push_back({{relative.begin(), relative.end()}, is_directory(type), is_directory(type) ? 0 : std::filesystem::file_size(entry)});
-        };
-        for (const auto& path : paths) {
-            if (!path.has_filename() || path.filename() == "." || path.filename() == "..")
-                throw WireError("请选择具体的文件或文件夹");
-            parent = path.parent_path();
-            add(path);
-            if (!job.sourceParents.emplace(manifest.entries.back().name, parent).second)
-                throw WireError("所选项目重名，请分开发送");
-            if (manifest.entries.back().directory) {
-                for (const auto& entry : std::filesystem::recursive_directory_iterator(path)) add(entry.path());
-            }
-        }
-        manifest.validate();
         job.file = std::move(manifest);
-        job.source.rdbuf()->pubsetbuf(job.sourceBuf.data(), static_cast<std::streamsize>(job.sourceBuf.size()));
+        job.scan = Impl::Scan{paths};
         job.shelfItem = shelfItem; job.state.offerId = job.file->id;
-        job.state.totalBytes = job.file->size; job.activity = nowMs();
+        job.activity = nowMs();
         job.report("preparing");
         return true;
     } catch (const std::exception& error) { job.fail(error); return false; }
@@ -684,7 +729,7 @@ void FileTransfer::onBulkClosed() {
         job.nextPullChunk = job.nextExpectedChunk;
         job.activity = nowMs();
     } else if (job.state.phase == FileTransferPhase::sending) {
-        job.pulls.clear(); job.serving.clear();
+        job.pulls.clear(); job.serving.clear(); job.closeSources();
         job.requestActive = false;
         job.activity = nowMs();
     }
@@ -753,20 +798,22 @@ void FileTransfer::tick(std::uint64_t now) {
     if (!job.file) return;
     try {
         if (job.state.phase == FileTransferPhase::preparing) {
+            if (job.scan && !job.scanSources()) return;
+            auto& source = job.sources.front();
             std::vector<char> buffer(kIoBufferBytes);
             const auto startMs = nowMs();
             for (int pass = 0; pass < 64 && job.fileIndex < job.file->entries.size(); ++pass) {
                 auto& entry = job.file->entries[job.fileIndex];
                 if (entry.directory) { ++job.fileIndex; continue; }
-                if (!job.source.is_open()) { job.openSource(job.fileIndex); job.digest = startHash(); job.hashed = 0; }
+                if (!source.stream.is_open()) { job.openSource(source, job.fileIndex, {}); job.digest = startHash(); job.hashed = 0; }
                 const auto count = static_cast<std::streamsize>(std::min<std::uint64_t>(buffer.size(), entry.size - job.hashed));
-                job.source.read(buffer.data(), count);
-                if (!job.source || EVP_DigestUpdate(job.digest.get(), buffer.data(), count) != 1) throw WireError("无法读取文件或文件已更改");
+                source.stream.read(buffer.data(), count);
+                if (!source.stream || EVP_DigestUpdate(job.digest.get(), buffer.data(), count) != 1) throw WireError("无法读取文件或文件已更改");
                 job.hashed += count;
                 if (job.hashed == entry.size) {
-                    if (job.source.peek() != std::char_traits<char>::eof()) throw WireError("文件已更改，请重新选择");
+                    if (source.stream.peek() != std::char_traits<char>::eof()) throw WireError("文件已更改，请重新选择");
                     entry.hash = finishHash(job.digest.get()); job.digest.reset();
-                    job.source.close(); job.source.clear(); ++job.fileIndex;
+                    source.stream.close(); ++job.fileIndex;
                 }
                 if (pass >= 3 && nowMs() - startMs >= 10) break;
             }
@@ -810,5 +857,6 @@ bool FileTransfer::isActiveTransfer() const {
            p == FileTransferPhase::receiving;
 }
 
+FileTransferPhase FileTransfer::phase() const { return impl_->state.phase; }
 FileTransferSnapshot FileTransfer::snapshot() const { return impl_->state; }
 }  // namespace dfw

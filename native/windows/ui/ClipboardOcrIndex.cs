@@ -13,14 +13,14 @@ namespace DeskFuse.Windows;
 internal sealed class ClipboardOcrIndex : IDisposable
 {
     private readonly Dictionary<string, string> _cache = new();
-    private ClipboardHistoryData? _history;
+    private readonly Dictionary<string, List<ClipboardItem>> _images = new();
+    private readonly Queue<string> _pending = new();
     private int _generation;
     private bool _busy;
     private bool _failed;
 
     public void Update(ClipboardHistoryData history, bool enabled, Action refresh, Action<string> notify, Action<string, bool> log)
     {
-        _history = enabled ? history : null;
         if (!enabled)
         {
             Reset();
@@ -29,36 +29,49 @@ internal sealed class ClipboardOcrIndex : IDisposable
             return;
         }
 
-        var paths = new HashSet<string>();
+        _images.Clear();
+        _pending.Clear();
         foreach (var item in history.Items)
         {
             if (item.ImagePath.Length == 0) continue;
-            paths.Add(item.ImagePath);
+            if (!_images.TryGetValue(item.ImagePath, out var items))
+            {
+                _images[item.ImagePath] = items = new();
+                if (!_cache.ContainsKey(item.ImagePath)) _pending.Enqueue(item.ImagePath);
+            }
+            items.Add(item);
             item.OcrText = _cache.GetValueOrDefault(item.ImagePath, "");
         }
-        foreach (var stale in _cache.Keys.Where(key => !paths.Contains(key)).ToArray()) _cache.Remove(stale);
-        if (!_busy && !_failed && paths.Count > _cache.Count) _ = IndexAsync(refresh, notify, log);
+        foreach (var stale in _cache.Keys.Where(key => !_images.ContainsKey(key)).ToArray()) _cache.Remove(stale);
+        if (!_busy && !_failed && _pending.Count != 0) _ = IndexAsync(refresh, notify, log);
     }
 
     private async Task IndexAsync(Action refresh, Action<string> notify, Action<string, bool> log)
     {
         _busy = true;
+        var generation = _generation;
+        Engine? engine = null;
         var indexed = false;
         var skipped = false;
         try
         {
-            while (_history is not null)
+            while (generation == _generation && _pending.Count != 0)
             {
-                var generation = _generation;
-                var batch = _history.Items.Where(i => i.ImagePath.Length > 0 && !_cache.ContainsKey(i.ImagePath))
-                    .Take(4).Select(i => (i.ImagePath, i.ImageWidth, i.ImageHeight)).ToArray();
-                if (batch.Length == 0) return;
+                var batch = new List<(string, int, int)>(4);
+                while (batch.Count < 4 && _pending.TryDequeue(out var pendingPath))
+                {
+                    // A history update may requeue the batch currently being recognized.
+                    if (_cache.ContainsKey(pendingPath)) continue;
+                    var item = _images[pendingPath][0];
+                    batch.Add((pendingPath, item.ImageWidth, item.ImageHeight));
+                }
+                if (batch.Count == 0) break;
                 Dictionary<string, string> results;
                 try
                 {
                     results = await Task.Run(() =>
                     {
-                        using var engine = new Engine(Path.Combine(AppContext.BaseDirectory, "tessdata"), "chi_sim+eng");
+                        engine ??= new Engine(Path.Combine(AppContext.BaseDirectory, "tessdata"), "chi_sim+eng");
                         var text = new Dictionary<string, string>();
                         foreach (var (path, width, height) in batch)
                         {
@@ -86,11 +99,12 @@ internal sealed class ClipboardOcrIndex : IDisposable
                     notify("无法加载图片识别组件，请检查 x64 Visual C++ 运行库和识别模型后重新开启。");
                     return;
                 }
-                if (generation != _generation || _history is null) continue;
-                foreach (var item in _history.Items)
+                if (generation != _generation) break;
+                foreach (var (path, text) in results)
                 {
-                    if (results.TryGetValue(item.ImagePath, out var text))
-                        item.OcrText = _cache[item.ImagePath] = text;
+                    if (!_images.TryGetValue(path, out var items)) continue;
+                    _cache[path] = text;
+                    foreach (var item in items) item.OcrText = text;
                 }
                 indexed = true;
                 refresh();
@@ -98,8 +112,10 @@ internal sealed class ClipboardOcrIndex : IDisposable
         }
         finally
         {
+            if (engine != null) await Task.Run(engine.Dispose);
             _busy = false;
-            if (indexed && !_failed && _history is not null) log(skipped ? "index-partial" : "index-complete", skipped);
+            if (indexed && !_failed && generation == _generation) log(skipped ? "index-partial" : "index-complete", skipped);
+            if (!_failed && _pending.Count != 0) _ = IndexAsync(refresh, notify, log);
         }
     }
 
@@ -108,7 +124,8 @@ internal sealed class ClipboardOcrIndex : IDisposable
     private void Reset()
     {
         ++_generation;
-        _history = null;
+        _images.Clear();
+        _pending.Clear();
         _cache.Clear();
     }
 }

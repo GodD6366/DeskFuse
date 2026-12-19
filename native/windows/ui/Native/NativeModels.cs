@@ -238,6 +238,7 @@ public sealed class EngineState
     [JsonPropertyName("pingRttMs")] public long PingRttMs { get; set; } = -1;
     [JsonPropertyName("mainCapabilities")] public long MainCapabilities { get; set; }
     [JsonPropertyName("historyRevision")] public long HistoryRevision { get; set; }
+    [JsonPropertyName("toggledFavoriteId")] public string ToggledFavoriteId { get; set; } = "";
     [JsonPropertyName("host")] public string Host { get; set; } = "";
     [JsonPropertyName("mainPort")] public int MainPort { get; set; }
     [JsonPropertyName("sentControl")] public long SentControl { get; set; }
@@ -301,6 +302,17 @@ public sealed class ClipboardHistoryData
     [JsonPropertyName("counts")] public ClipboardCounts Counts { get; set; } = new();
     [JsonPropertyName("lists")] public List<ClipboardListInfo> Lists { get; set; } = new();
     [JsonPropertyName("items")] public List<ClipboardItem> Items { get; set; } = new();
+
+    internal ClipboardHistoryData? ApplyFavoriteToggle(EngineState state)
+    {
+        if (state.HistoryRevision != Revision + 1 || string.IsNullOrEmpty(state.ToggledFavoriteId)) return null;
+        var item = Items.Find(row => row.Id == state.ToggledFavoriteId);
+        if (item is null) return null;
+        item.Favorite = !item.Favorite;
+        Counts.Favorite += item.Favorite ? 1 : -1;
+        // Publish a new revision wrapper for both views, retaining the live OCR index.
+        return new ClipboardHistoryData { Revision = state.HistoryRevision, Items = Items, Lists = Lists, Counts = Counts };
+    }
 }
 
 public static class DFFormat
