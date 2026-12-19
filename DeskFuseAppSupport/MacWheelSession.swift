@@ -1,10 +1,10 @@
-import CoreVideo
+import CoreGraphics
 import DeskFuseCore
 import Foundation
 import QuartzCore
 
-/// A session has one destination. The tap owns input, Core Video advances
-/// the curve, and only the serial delivery queue ever mutates the event copy.
+/// The tap adds detents for one destination. The serial delivery queue
+/// advances the curve and owns the mutable event copy.
 final class MacWheelSession: Sendable {
     typealias Post = @Sendable (CGEvent, pid_t) -> Void
 
@@ -17,6 +17,7 @@ final class MacWheelSession: Sendable {
         var glide = MacWheelGlide()
         var template: Template?
         var lastRefresh: TimeInterval?
+        var timer: DispatchSourceTimer?
     }
 
     let pid: pid_t
@@ -24,6 +25,7 @@ final class MacWheelSession: Sendable {
     private let state = Mutex(State())
     private let queue: DispatchQueue
     private let post: Post
+    private let period: TimeInterval
 
     init(pid: pid_t, display: CGDirectDisplayID, queue: DispatchQueue,
          post: @escaping Post = { $0.postToPid($1) }) {
@@ -31,6 +33,7 @@ final class MacWheelSession: Sendable {
         self.display = display
         self.queue = queue
         self.post = post
+        period = Self.samplePeriod(displayHz: CGDisplayCopyDisplayMode(display)?.refreshRate ?? 0)
     }
 
     func add(_ event: CGEvent, now: TimeInterval) -> Bool {
@@ -43,8 +46,34 @@ final class MacWheelSession: Sendable {
         }
     }
 
+    // A single large packet near the browser's frame boundary can miss
+    // one paint and double the next. Split the same distance into two
+    // samples per refresh. Unknown/variable displays share the 120 Hz base.
+    static func samplePeriod(displayHz: Double) -> TimeInterval {
+        guard displayHz.isFinite, displayHz > 0 else { return 1.0 / 120 }
+        return 1 / min(240, max(120, 2 * displayHz))
+    }
+
+    func startIfNeeded() {
+        state.withLock { state in
+            guard state.timer == nil, state.glide.isActive else { return }
+            // Keep the timer and posting on one queue. A blocked queue
+            // coalesces timer fires instead of accumulating stale frames.
+            let timer = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+            timer.schedule(deadline: .now(), repeating: period, leeway: .microseconds(100))
+            timer.setEventHandler { @Sendable [weak self, period] in
+                self?.refresh(at: CACurrentMediaTime(), period: period)
+            }
+            state.timer = timer
+            timer.resume()
+        }
+    }
+
     func cancel() {
-        state.withLock { $0 = State() }
+        state.withLock { state in
+            state.timer?.cancel()
+            state = State()
+        }
     }
 
     var isActive: Bool { state.withLock { $0.glide.isActive } }
@@ -57,7 +86,12 @@ final class MacWheelSession: Sendable {
         state.withLock { state in
             guard let template = state.template, state.glide.isActive else { return }
             state.lastRefresh = now
-            guard let delta = state.glide.frame(now: now, refreshPeriod: period) else { return }
+            let delta = state.glide.frame(now: now, refreshPeriod: period)
+            if !state.glide.isActive {
+                state.timer?.cancel()
+                state.timer = nil
+            }
+            guard let delta else { return }
             queue.async { [weak self] in
                 guard let self, self.state.withLock({ $0.template != nil }),
                       CACurrentMediaTime() - now < 0.1 else { return }
@@ -68,20 +102,5 @@ final class MacWheelSession: Sendable {
                 self.post(frame, self.pid)
             }
         }
-    }
-
-    // Keep the handler outside MainActor isolation. Core Video calls it on
-    // the display thread even when the app's main run loop is busy.
-    func startLink() -> CVDisplayLink? {
-        var link: CVDisplayLink?
-        guard CVDisplayLinkCreateWithCGDisplay(display, &link) == kCVReturnSuccess, let link,
-              CVDisplayLinkSetOutputHandler(link, { [weak self] _, _, output, _, _ in
-                  let time = output.pointee
-                  let period = Double(time.videoRefreshPeriod) / Double(time.videoTimeScale)
-                  self?.refresh(at: CACurrentMediaTime(), period: period.isFinite && period > 0 ? period : nil)
-                  return kCVReturnSuccess
-              }) == kCVReturnSuccess,
-              CVDisplayLinkStart(link) == kCVReturnSuccess else { return nil }
-        return link
     }
 }
