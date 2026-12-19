@@ -2918,10 +2918,11 @@ void Engine::closeMainFeatures() {
     if (!shelfDirectIds_.empty()) shelf_.error("连接已断开，未发送的文件仍在暂存区");
     shelfDirectIds_.clear(); shelfDirectOffer_.reset();
     transfer_.disconnect();
+    if (!clipboardFilesPending_.empty()) clipboardNotice("连接已断开，请重连后在对端重新复制文件");
     clipboardFiles_.disconnect();
     cancelClipboardFiles();
     peerClipboardFiles_ = false;
-    incomingClip_.reset();
+    failClipboardDownload(incomingClip_);
     outgoingClip_.reset();
     lastOfferedHash_.clear();
     primaryCollectionSync_.reset();
@@ -4455,7 +4456,7 @@ void Engine::tickClipboardFiles(std::uint64_t now) {
             return;
         }
         clipboardNotice("剪贴板已变化或被占用，未覆盖本机内容");
-    } else if (state.phase == FileTransferPhase::failed) {
+    } else if (state.phase == FileTransferPhase::failed || state.phase == FileTransferPhase::declined) {
         clipboardNotice("剪贴板文件接收失败，请重新复制。");
     }
     std::error_code ignored;
@@ -4580,7 +4581,7 @@ void Engine::clipboardTick(std::uint64_t now) {
             outgoingClip_.reset();
             lastOfferedHash_.clear();
         }
-        if (incomingClip_ && now >= incomingClip_->deadline) incomingClip_.reset();
+        if (incomingClip_ && now >= incomingClip_->deadline) failClipboardDownload(incomingClip_);
         if (incomingClip_ && incomingClip_->bulk && !bulkReady()) ensureBulk();
     }
     for (auto& [_, s] : meshSessions_) {
@@ -4597,7 +4598,7 @@ void Engine::clipboardTick(std::uint64_t now) {
             s.outgoingClip.reset();
             s.lastOfferedHash.clear();
         }
-        if (s.incomingClip && now >= s.incomingClip->deadline) s.incomingClip.reset();
+        if (s.incomingClip && now >= s.incomingClip->deadline) failClipboardDownload(s.incomingClip);
     }
 }
 
@@ -4784,13 +4785,13 @@ void Engine::receiveClipboardBulk(std::span<const std::uint8_t> payload) {
     if (rep == representations.end() || final > 1 || offset != job.currentBytes.size() || offset >= job.requested ||
         offset > rep->byteCount || bytes.size() != std::min<std::uint64_t>(clipboardChunkMaximum, rep->byteCount - offset) ||
         (final != 0) != (offset + bytes.size() == rep->byteCount)) {
-        incomingClip_.reset();
+        failClipboardDownload(incomingClip_);
         throw WireError("剪贴板分块长度或位置无效");
     }
     append(job.currentBytes, bytes);
     if (!final) return;
     if (sha256(job.currentBytes) != rep->sha256) {
-        incomingClip_.reset();
+        failClipboardDownload(incomingClip_);
         throw WireError("剪贴板分块校验失败");
     }
     job.bulkReceipts.push_back(request);
@@ -4891,7 +4892,7 @@ void Engine::receiveClipboard(const ClipboardMessage& message) {
             if (!incomingClip_ || incomingClip_->bulk || message.requestId != incomingClip_->requestId) return;
             if (message.offset != incomingClip_->currentBytes.size()) {
                 appendLog("剪贴板分块偏移不连续");
-                incomingClip_.reset();
+                failClipboardDownload(incomingClip_);
                 return;
             }
             incomingClip_->currentBytes.insert(incomingClip_->currentBytes.end(),
@@ -4928,7 +4929,7 @@ void Engine::receiveClipboard(const ClipboardMessage& message) {
                 incomingClip_->currentBytes.size() != representation->byteCount ||
                 sha256(incomingClip_->currentBytes) != representation->sha256) {
                 appendLog("剪贴板分块校验失败", "ERROR", "clipboard");
-                incomingClip_.reset();
+                failClipboardDownload(incomingClip_);
                 return;
             }
             incomingClip_->downloaded[incomingClip_->currentType] =
@@ -4944,18 +4945,23 @@ void Engine::receiveClipboard(const ClipboardMessage& message) {
             break;
         case ClipboardKind::unavailable:
             appendLog("对端剪贴板不可用");
-            if (incomingClip_ && message.requestId == incomingClip_->requestId) incomingClip_.reset();
+            if (incomingClip_ && message.requestId == incomingClip_->requestId) failClipboardDownload(incomingClip_);
             break;
         case ClipboardKind::withdraw:
             if (pendingClipboard_ && pendingClipboard_->clip && pendingClipboard_->binding == mainBinding_ &&
                 pendingClipboard_->offer == message.offerId) clearPendingClipboard();
-            if (incomingClip_ && incomingClip_->offer.entryId == message.offerId) incomingClip_.reset();
+            if (incomingClip_ && incomingClip_->offer.entryId == message.offerId) failClipboardDownload(incomingClip_);
             if (outgoingClip_ && outgoingClip_->offer.entryId == message.offerId) {
                 outgoingClip_.reset();
                 lastOfferedHash_.clear();
             }
             break;
     }
+}
+
+void Engine::failClipboardDownload(std::optional<IncomingClip>& job) {
+    if (job && job->onDemand) clipboardNotice("剪贴板下载中断，请在对端重新复制后重试");
+    job.reset();
 }
 
 void Engine::startClipboardDownload(IncomingClip& job) {
@@ -4979,7 +4985,7 @@ void Engine::startClipboardDownload(IncomingClip& job) {
             sendControl(encodeControlClipboard(mainBinding_, encodeClipboardMessage(pull)));
         } catch (const std::exception&) {
             appendLog("请求剪贴板内容失败", "ERROR", "clipboard");
-            incomingClip_.reset();
+            failClipboardDownload(incomingClip_);
         }
         return;
     }
@@ -5060,12 +5066,14 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
                       (recordedId ? "" : "（无法保存到剪贴板历史）"),
                       recordedId ? "INFO" : "ERROR", "clipboard");
         } else {
-            appendLog(recordedId ? "写入本机剪贴板失败，内容可在剪贴板历史中取用"
-                                 : "写入本机剪贴板失败，内容也无法保存到历史，请让对方重新复制",
-                      "ERROR", "clipboard");
+            const auto message = recordedId ? "写入本机剪贴板失败，内容可在剪贴板历史中取用"
+                                            : "写入本机剪贴板失败，内容也无法保存到历史，请让对方重新复制";
+            if (job.onDemand) clipboardNotice(message);
+            else appendLog(message, "ERROR", "clipboard");
         }
     } catch (const std::exception&) {
-        appendLog("应用剪贴板失败", "ERROR", "clipboard");
+        if (job.onDemand) clipboardNotice("未能应用剪贴板内容，请在对端重新复制");
+        else appendLog("应用剪贴板失败", "ERROR", "clipboard");
     }
 }
 
@@ -6224,7 +6232,7 @@ void Engine::receiveMeshClipboard(MeshPeerSession& session, const ClipboardMessa
         case ClipboardKind::chunk: {
             if (!session.incomingClip || message.requestId != session.incomingClip->requestId) return;
             if (message.offset != session.incomingClip->currentBytes.size()) {
-                session.incomingClip.reset();
+                failClipboardDownload(session.incomingClip);
                 return;
             }
             session.incomingClip->currentBytes.insert(session.incomingClip->currentBytes.end(),
@@ -6240,7 +6248,7 @@ void Engine::receiveMeshClipboard(MeshPeerSession& session, const ClipboardMessa
                         return r.type == session.incomingClip->currentType;
                     });
                 if (rep == session.incomingClip->offer.representations.end()) {
-                    session.incomingClip.reset();
+                    failClipboardDownload(session.incomingClip);
                     return;
                 }
                 pull.blobId = rep->blobId;
@@ -6260,7 +6268,7 @@ void Engine::receiveMeshClipboard(MeshPeerSession& session, const ClipboardMessa
             if (rep == session.incomingClip->offer.representations.end() ||
                 session.incomingClip->currentBytes.size() != rep->byteCount ||
                 sha256(session.incomingClip->currentBytes) != rep->sha256) {
-                session.incomingClip.reset();
+                failClipboardDownload(session.incomingClip);
                 return;
             }
             session.incomingClip->downloaded[session.incomingClip->currentType] =
@@ -6272,13 +6280,13 @@ void Engine::receiveMeshClipboard(MeshPeerSession& session, const ClipboardMessa
         }
         case ClipboardKind::unavailable:
             if (session.incomingClip && message.requestId == session.incomingClip->requestId)
-                session.incomingClip.reset();
+                failClipboardDownload(session.incomingClip);
             break;
         case ClipboardKind::withdraw:
             if (pendingClipboard_ && pendingClipboard_->clip && pendingClipboard_->binding == session.binding &&
                 pendingClipboard_->offer == message.offerId) clearPendingClipboard();
             if (session.incomingClip && session.incomingClip->offer.entryId == message.offerId)
-                session.incomingClip.reset();
+                failClipboardDownload(session.incomingClip);
             if (session.outgoingClip && session.outgoingClip->offer.entryId == message.offerId) {
                 session.outgoingClip.reset();
                 session.lastOfferedHash.clear();
@@ -6306,7 +6314,7 @@ void Engine::startMeshClipboardDownload(MeshPeerSession& session, IncomingClip& 
             sendControlOnLink(*session.link,
                               encodeControlClipboard(session.binding, encodeClipboardMessage(pull)));
         } catch (...) {
-            session.incomingClip.reset();
+            failClipboardDownload(session.incomingClip);
         }
         return;
     }
@@ -7066,7 +7074,7 @@ void Engine::closeMeshLink(MeshPeerSession& session, const std::string& reason) 
     session.pingRttMs = -1;
     session.lastSentNetworkMembershipPayload.clear();
     session.outgoingClip.reset();
-    session.incomingClip.reset();
+    failClipboardDownload(session.incomingClip);
     session.collectionSync.reset();
 }
 
