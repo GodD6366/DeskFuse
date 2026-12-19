@@ -86,7 +86,14 @@ struct ClipboardMasonryCard: View {
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .background(alignment: .bottomTrailing) { sourceAppWatermark }
-        .dfGlassBlock(cornerRadius: DFRadius.block, selected: visuallySelected, hovering: hovering)
+        .dfGlassBlock(cornerRadius: DFRadius.block, hovering: hovering)
+        .overlay {
+            if visuallySelected { cardShape.fill(DFPalette.accentSoft).allowsHitTesting(false) }
+            if selected {
+                cardShape.strokeBorder(DFPalette.accent, lineWidth: DFMetrics.selectionStroke)
+                    .allowsHitTesting(false)
+            }
+        }
         .offset(y: hovering && !visuallySelected ? -1 : 0)
         .animation(DFMotion.snappy, value: visuallySelected)
         .contentShape(cardShape)
@@ -216,7 +223,7 @@ struct ClipboardMasonryCard: View {
             if entry.availability != .local {
                 DFIcon(.download, size: 11)
             }
-            if showShortcut, let shortcutIndex, shortcutIndex < 9 {
+            if !selectionMode, showShortcut, let shortcutIndex, shortcutIndex < 9 {
                 Text("⌘ \(shortcutIndex + 1)")
                     .font(DFType.caption)
                     .monospacedDigit()
