@@ -494,7 +494,12 @@ internal sealed partial class ClipboardHistoryWindow
 
     private void RebuildCards(bool preserveSelection)
     {
-        if (!preserveSelection) _cardLimit = CardPageSize;
+        if (!preserveSelection)
+        {
+            _cardLimit = CardPageSize;
+            _batch.Clear();
+            _isDockScrollingToStart = false;
+        }
         var q = _query.Trim();
         var matches = _history.Items.Where(item => _activeFilter.Matches(item) && MatchesQuery(item, q));
         _filteredItems = _host.CardOrder.Apply(matches, _activeFilter.ListId)
@@ -524,6 +529,7 @@ internal sealed partial class ClipboardHistoryWindow
         {
             var scroll = _isDockMode ? DockRailScroll : ColumnScroll;
             scroll.ChangeView(0, 0, null, disableAnimation: true);
+            UpdateDockJumpToStartVisibility(horizontalOffsetOverride: 0);
         }
 
         if (hasMore)
@@ -704,12 +710,7 @@ internal sealed partial class ClipboardHistoryWindow
                 Margin = new Thickness(0, 4, 0, 0),
                 HorizontalAlignment = HorizontalAlignment.Center,
             };
-            clearBtn.Click += (_, _) =>
-            {
-                SetQueryInternal("");
-                SelectFilter(AllFilter);
-                FocusPanelSink();
-            };
+            clearBtn.Click += (_, _) => ClearSearch(clearFilter: true);
             stack.Children.Add(clearBtn);
         }
         return stack;

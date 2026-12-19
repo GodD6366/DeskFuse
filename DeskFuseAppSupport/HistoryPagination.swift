@@ -2,7 +2,7 @@ import DeskFuseCore
 import Foundation
 
 public struct HistoryPagination: Sendable {
-    public struct Query: Equatable, Sendable {
+    public struct Query: Hashable, Sendable {
         public let text: String
         public let favorites: Bool
         public let kind: HistoryKind?

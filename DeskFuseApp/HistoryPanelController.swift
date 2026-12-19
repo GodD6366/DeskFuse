@@ -186,6 +186,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
     private var keyDownMonitor: Any?
     private var flagsMonitor: Any?
     private var dockWheelMonitor: Any?
+    private var wheelGestureSearch: HistoryPagination.Query?
     private var resignActiveObserver: NSObjectProtocol?
     private var closingForPaste = false
     private(set) var isPresented = false
@@ -564,6 +565,12 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
                       let panel = self.window, event.window === panel else {
                     return false
                 }
+                // Don't forward the previous results' trackpad inertia to the new scroll view.
+                if event.phase.contains(.began) {
+                    self.wheelGestureSearch = self.model.loadedSearch
+                } else if !event.momentumPhase.isEmpty, self.wheelGestureSearch != self.model.loadedSearch {
+                    return true
+                }
                 return self.forwardWheelToHorizontal(event, in: panel)
             }
             return consumed ? nil : event
@@ -574,6 +581,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
         if let dockWheelMonitor {
             NSEvent.removeMonitor(dockWheelMonitor)
             self.dockWheelMonitor = nil
+            wheelGestureSearch = nil
         }
     }
 

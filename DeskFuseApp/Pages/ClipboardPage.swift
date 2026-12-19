@@ -605,6 +605,7 @@ struct ClipboardPageView: View {
                         .historyInfiniteScroll(model.nextPage, load: model.loadNextPage)
                     }
                 }
+                .id(model.loadedSearch)
                 .scrollIndicators(.never)
                 .safeAreaInset(edge: .bottom, spacing: 0) {
                     if model.isSelecting {

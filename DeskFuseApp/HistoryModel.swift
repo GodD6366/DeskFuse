@@ -1376,7 +1376,7 @@ final class HistoryModel: ObservableObject {
     var currentSearch: HistoryPagination.Query {
         HistoryPagination.Query(text: query, favorites: favorites, kind: kind, listID: listID)
     }
-    private var loadedSearch: HistoryPagination.Query?
+    @Published private(set) var loadedSearch: HistoryPagination.Query?
     private var loadedRevision: Int?
     private var loadedMetadataRevision: Int?
     private var loadedPages = 0
@@ -1462,7 +1462,7 @@ final class HistoryModel: ObservableObject {
                 batch.retain(visibleIDs)
             }
             if let preferred = pendingSelection, rows.contains(where: { $0.id == preferred }) { selection = preferred }
-            else if !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
+            else if !sameSearch || !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
             pendingSelection = nil
         } catch is CancellationError { }
         catch { if generation == searchGeneration { runtime.recordFailure(error); self.error = HistoryPresentation.recovery(error) } }
