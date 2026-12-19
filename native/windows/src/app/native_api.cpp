@@ -320,6 +320,7 @@ DFW_API char* dfw_get_state_json(DfwHandle* handle) {
         root["pingRttMs"] = Json(s.pingRttMs);
         root["mainCapabilities"] = Json(static_cast<std::int64_t>(s.mainCapabilities));
         root["historyRevision"] = Json(static_cast<std::int64_t>(s.historyRevision));
+        if (!s.toggledFavoriteId.empty()) root["toggledFavoriteId"] = Json(s.toggledFavoriteId);
         root["host"] = Json(s.host);
         root["mainPort"] = Json(static_cast<std::int64_t>(s.mainPort));
         root["sentControl"] = Json(static_cast<std::int64_t>(s.sentControl));

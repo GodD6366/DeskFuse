@@ -564,11 +564,19 @@ public sealed partial class MainWindow : Window, IAppShell
         var pendingSig = state.PendingPairRequest is { } pr ? $"{pr.ContextHex}:{pr.PeerName}" : "";
         var stateSig = $"{state.Phase}|{state.Status}|{state.Connected}|{state.Trusted}|{state.DiscoveryReady}|{state.PairingWindowOpen}|{state.PairingListenPort}|{state.MainListenPort}|{state.WaitingForPeerConnection}|{pendingSig}|{nearbySig}|{localAddrSig}|{state.PeerName}|{state.OnlinePeerCount}|{state.Host}|{state.MainPort}|{state.FileShelfEnabled}|{state.PeerFingerprint}|{state.ClipboardFilesEnabled}|{state.ClipboardNoticeRevision}|{state.ClipboardEnabled}|{state.InputAllowed}|{state.CanControl}|{state.Controlling}|{state.ControlledByMac}|{state.InputRoleState}|{state.LocalControllerEnabled}|{state.ScreenCrossingEnabled}|{state.PeerIncludedInLayout}|{state.PeerReceiverPaused}|{state.ActiveRemoteDisplayId}|{state.WallpaperRevision}|{state.LayoutRevision}|{state.RemoteViewAvailable}|{state.RemoteViewOpen}|{state.TransferAvailable}|{state.PingRttMs}|{state.HistoryRevision}|{state.Transfer.Phase}|{state.Transfer.OfferId}|{state.Transfer.TransferredBytes}|{state.Transfer.Filename}|{state.Transfer.Error}|{state.TransferHistory.Count}|{state.LocalDisplays.Count}|{state.PeerDisplays.Count}|{state.Log.Count}";
 
-        bool historyChanged = force || state.HistoryRevision != _lastHistoryRevision;
+        // A forced state poll can run before the command queue commits a toggle.
+        // Only advance from the actual history revision held by the UI.
+        bool historyChanged = state.HistoryRevision > _lastHistoryRevision;
         if (historyChanged)
         {
-            CurrentHistory = _engine.GetHistory();
-            _lastHistoryRevision = state.HistoryRevision;
+            CurrentHistory = CurrentHistory.ApplyFavoriteToggle(state) ?? _engine.GetHistory();
+            _lastHistoryRevision = CurrentHistory.Revision;
+            if (_quickPreviewItem is { } preview)
+            {
+                _quickPreviewItem = CurrentHistory.Items.Find(i => i.Id == preview.Id);
+                if (_quickPreviewItem is null) CloseQuickPreview();
+                else UpdateQuickPreviewButtons();
+            }
             if (_retentionTimer.IsRunning) RefreshHistoryPolicy();
             _historyWindow?.UpdateHistory(CurrentHistory);
         }
@@ -1000,8 +1008,6 @@ public sealed partial class MainWindow : Window, IAppShell
     {
         if (_quickPreviewItem is null) return;
         _engine.ToggleFavorite(_quickPreviewItem.Id);
-        _quickPreviewItem.Favorite = !_quickPreviewItem.Favorite;
-        UpdateQuickPreviewButtons();
         PollEngine(force: true);
     }
 

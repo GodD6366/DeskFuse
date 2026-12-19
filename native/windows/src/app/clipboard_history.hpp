@@ -133,6 +133,9 @@ class ClipboardHistoryStore {
     const std::vector<ClipboardHistoryItem>& items() const { return items_; }
     const std::vector<ClipboardList>& lists() const { return lists_; }
     std::uint64_t revision() const { return revision_; }
+    std::string toggledFavoriteId() const {
+        return favoriteRevision_ == revision_ ? favoriteId_ : std::string{};
+    }
     std::uint64_t collectionRevision() const { return collectionRevision_; }
 
     Json toJson() const;
@@ -150,9 +153,15 @@ class ClipboardHistoryStore {
     bool openDatabase();
     bool initializeDatabase();
     bool loadDatabase();
+    struct CollectionChanges {
+        std::set<std::string> listIds;
+        std::set<std::string> hashes;
+    };
     bool saveDatabase(const ClipboardHistoryItem* changed = nullptr,
-                      std::span<const std::string> evicted = {}) const;
-    bool save(const ClipboardHistoryItem* changed = nullptr, std::span<const std::string> evicted = {});
+                      std::span<const std::string> evicted = {},
+                      const CollectionChanges* changes = nullptr) const;
+    bool save(const ClipboardHistoryItem* changed = nullptr, std::span<const std::string> evicted = {},
+              const CollectionChanges* changes = nullptr);
     void restoreCommittedState();
     std::map<std::string, const ClipboardHistoryItem*> textPairs() const;
     std::size_t eraseItems(const std::set<std::string>& targets, bool includeProtected,
@@ -196,6 +205,8 @@ class ClipboardHistoryStore {
     std::map<std::string, SyncedClipboardList> listSyncs_;
     std::map<std::string, SyncedClipboardEntry> entrySyncs_;
     std::uint64_t revision_ = 0;
+    std::uint64_t favoriteRevision_ = 0;
+    std::string favoriteId_;
     std::uint64_t collectionRevision_ = 0;
     bool syncMetadataBackfilled_ = false;
     std::string cachedCollectionDigest_;
