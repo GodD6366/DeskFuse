@@ -10,6 +10,8 @@ public typealias InputSinkFactory = @Sendable () throws -> any InputBatchSink
 @MainActor
 public final class NativeInputTarget {
     public var onChanged: @MainActor () -> Void = {}
+    /// Called after the executor has released held input and the revocation send was attempted.
+    public var onLeaseReleased: @MainActor (UUID) -> Void = { _ in }
     public var onMouseIntent: @MainActor (MouseIntentEvent) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
     public private(set) var allowed = false
     /// Local input-stack arbiter, asked right before a Grant. False denies as busy.
@@ -357,6 +359,7 @@ public final class NativeInputTarget {
                     DFLog.warning("input", "\(self.logTag) revocation send failed lease=\(DFLog.tag(previous.id.uuidString)) "
                         + "reason=\(reason.rawValue) errorType=\(type(of: error))")
                 }
+                self.onLeaseReleased(previous.id)
             }
         }
     }
