@@ -895,6 +895,7 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
     private void ResetSelectionOnFilterChange()
     {
         _groupsFlyout.Hide();
+        _selectedItemId = null;
         _renderLimit = PageSize;
         _cardsScroll.ChangeView(null, 0, null, true);
         if (!_selectionMode && _selectedIds.Count == 0) return;
