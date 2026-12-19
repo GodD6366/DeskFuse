@@ -111,6 +111,7 @@ public sealed class InputPage : Grid, IRefreshablePage
         bool isControlled = role is "controlled" or "controlledPaused";
         bool paused = role == "controlledPaused";
         bool suspended = role == "controllerSuspended";
+        bool receiving = role == "controlled" && _state.ControlledByMac;
 
         var cardStack = new StackPanel
         {
@@ -120,21 +121,16 @@ public sealed class InputPage : Grid, IRefreshablePage
 
         if (isControlled)
         {
-            cardStack.Children.Add(BuildControlledStageVisual(paused));
+            cardStack.Children.Add(BuildControlledStageVisual(paused, receiving));
         }
         else
         {
             cardStack.Children.Add(BuildWaitingStageVisual(suspended));
         }
 
-        // Title + compact status pill + optional hint
-        var (title, statusText, statusTone) = role switch
-        {
-            "controlled" => ("被控状态", _state.ControlledByMac ? "正在接收键鼠" : "已就绪", "success"),
-            "controlledPaused" => ("已关闭控制", "已暂停接收", "warning"),
-            "controllerSuspended" => ("主控已自动暂停", "已切换至其他主控", "warning"),
-            _ => ("等待主控", _state.Connected ? "已连接，等待主控端接管" : "等待主控连接", "neutral"),
-        };
+        var title = isControlled ? "这台电脑是接收端"
+            : suspended ? "本机主控已自动暂停"
+            : _state.Trusted ? "选择使用哪台电脑的键鼠" : "先配对另一台电脑";
 
         var titleGroup = new StackPanel
         {
@@ -149,34 +145,26 @@ public sealed class InputPage : Grid, IRefreshablePage
             Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
             HorizontalAlignment = HorizontalAlignment.Center,
         });
-        titleGroup.Children.Add(MakeStatusPill(statusText, statusTone));
-
-        if (suspended)
+        if (isControlled)
         {
-            titleGroup.Children.Add(new TextBlock
-            {
-                Text = "检测到已配对的 Mac 已成为当前主控，本机主控已自动退让。",
-                FontSize = 12,
-                Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
-                TextAlignment = TextAlignment.Center,
-                TextWrapping = TextWrapping.Wrap,
-                MaxWidth = 400,
-                Margin = new Thickness(0, 2, 0, 0),
-            });
+            titleGroup.Children.Add(MakeStatusPill(
+                paused ? "已暂停接收" : receiving ? "正在接收键鼠" : "等待鼠标跨屏移入",
+                paused ? "warning" : receiving ? "success" : "neutral"));
         }
-        else if (role == "waitingForController")
+        else
         {
             titleGroup.Children.Add(new TextBlock
             {
-                Text = _state.Trusted
-                    ? $"当 {_state.DisplayPeerName} 启用主控时，这台 Windows 会自动进入被控状态；你也可以直接在此启用主控来排布屏幕。"
-                    : "可在任意一台已配对设备上启用主控，另一台设备会自动进入被控状态。",
+                Text = suspended
+                    ? "需要用这台电脑的键鼠时，可以恢复本机主控。"
+                    : _state.Trusted
+                        ? "使用本机的键鼠，请启用本机主控。使用对方的键鼠，请在对方电脑上启用主控并添加本机屏幕。"
+                        : "配对后，在连接键盘和鼠标的电脑上启用主控，再添加另一台电脑的屏幕。",
                 FontSize = 12,
                 Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
                 TextAlignment = TextAlignment.Center,
                 TextWrapping = TextWrapping.Wrap,
                 MaxWidth = 420,
-                Margin = new Thickness(0, 2, 0, 0),
             });
         }
 
@@ -244,13 +232,12 @@ public sealed class InputPage : Grid, IRefreshablePage
         return stage;
     }
 
-    private UIElement BuildControlledStageVisual(bool paused)
+    private UIElement BuildControlledStageVisual(bool paused, bool receiving)
     {
         var row = new Grid
         {
-            Width = 480,
+            MaxWidth = 480,
             Height = 144,
-            HorizontalAlignment = HorizontalAlignment.Center,
         };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(148) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -291,10 +278,10 @@ public sealed class InputPage : Grid, IRefreshablePage
             Y1 = 16,
             X2 = 168,
             Y2 = 16,
+            Stretch = Stretch.Fill,
             Stroke = linkBrush,
             StrokeThickness = 2,
             StrokeDashArray = paused ? new DoubleCollection { 4, 4 } : new DoubleCollection { 5, 3 },
-            HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
         };
         var badgeRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
@@ -305,7 +292,7 @@ public sealed class InputPage : Grid, IRefreshablePage
             2.1));
         badgeRow.Children.Add(new TextBlock
         {
-            Text = paused ? "已关闭控制" : "局域网",
+            Text = paused ? "已暂停" : "键鼠",
             FontSize = 11,
             FontWeight = FontWeights.Medium,
             Foreground = paused ? DFTheme.Brush("DFSecondaryTextBrush") : DFTheme.Brush("DFTealLinkBrush"),
@@ -335,7 +322,7 @@ public sealed class InputPage : Grid, IRefreshablePage
             VerticalAlignment = VerticalAlignment.Center,
         };
         var iconStage = new Grid { Width = 128, Height = 96, HorizontalAlignment = HorizontalAlignment.Center };
-        if (!paused)
+        if (receiving)
         {
             var glowColor = DFTheme.IsDark
                 ? Color.FromArgb(46, 52, 199, 89)
@@ -358,7 +345,7 @@ public sealed class InputPage : Grid, IRefreshablePage
             _state.LocalDeviceName,
             92,
             preferWindows: true,
-            statusDotBrush: paused ? null : DFTheme.Brush("DFSuccessBrush")));
+            statusDotBrush: receiving ? DFTheme.Brush("DFSuccessBrush") : null));
         rightStack.Children.Add(iconStage);
         rightStack.Children.Add(new TextBlock
         {
@@ -392,14 +379,14 @@ public sealed class InputPage : Grid, IRefreshablePage
                 var closeBtn = new Button
                 {
                     Style = DFTheme.Style("DFGlassPillButton"),
-                    Content = "关闭控制",
+                    Content = "暂停接收键鼠",
                     MinHeight = 34,
                     Padding = new Thickness(20, 6, 20, 6),
                 };
                 closeBtn.Click += (_, _) =>
                 {
                     _shell.Engine.CloseIncomingControl();
-                    _shell.ShowToast("已关闭远程控制");
+                    _shell.ShowToast("已暂停接收键鼠");
                     _shell.RefreshNow();
                 };
                 row.Children.Add(closeBtn);
@@ -410,20 +397,20 @@ public sealed class InputPage : Grid, IRefreshablePage
                 var resumeBtn = new Button
                 {
                     Style = DFTheme.Style("DFPrimaryCtaButton"),
-                    Content = "恢复被控",
+                    Content = "恢复接收键鼠",
                     MinHeight = 34,
                     Padding = new Thickness(20, 6, 20, 6),
                 };
                 resumeBtn.Click += (_, _) =>
                 {
                     _shell.Engine.ResumeIncomingControl();
-                    _shell.ShowToast("已恢复接受远程控制");
+                    _shell.ShowToast("已恢复接收键鼠");
                     _shell.RefreshNow();
                 };
                 var takeOverBtn = new Button
                 {
                     Style = DFTheme.Style("DFGlassPillButton"),
-                    Content = "改由这台 Windows 主控",
+                    Content = "改由本机主控",
                     MinHeight = 34,
                     Padding = new Thickness(18, 6, 18, 6),
                 };
@@ -442,7 +429,7 @@ public sealed class InputPage : Grid, IRefreshablePage
                 var reclaimBtn = new Button
                 {
                     Style = DFTheme.Style("DFPrimaryCtaButton"),
-                    Content = "使用此 Windows 作为主控",
+                    Content = "恢复本机主控",
                     MinHeight = 36,
                     Padding = new Thickness(20, 7, 20, 7),
                 };
@@ -457,10 +444,22 @@ public sealed class InputPage : Grid, IRefreshablePage
             }
             default:
             {
+                if (!_state.Trusted)
+                {
+                    var pairBtn = new Button
+                    {
+                        Style = DFTheme.Style("DFPrimaryCtaButton"),
+                        Content = "前往设备页配对",
+                        MinHeight = 36,
+                        Padding = new Thickness(20, 7, 20, 7),
+                    };
+                    pairBtn.Click += (_, _) => _shell.Navigate(NavPage.Devices);
+                    row.Children.Add(pairBtn);
+                }
                 var enableBtn = new Button
                 {
-                    Style = DFTheme.Style("DFPrimaryCtaButton"),
-                    Content = "在此 Windows 启用主控",
+                    Style = DFTheme.Style(_state.Trusted ? "DFPrimaryCtaButton" : "DFGlassPillButton"),
+                    Content = "启用本机主控",
                     MinHeight = 36,
                     Padding = new Thickness(20, 7, 20, 7),
                 };
@@ -510,13 +509,13 @@ public sealed class InputPage : Grid, IRefreshablePage
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var subtitle = _state.Controlling
-            ? $"正在控制 {_state.DisplayPeerName}。将鼠标移回相接边缘或按 Ctrl+Alt+Esc 可返回本机。"
-            : "拖动屏幕以匹配实际摆放位置；鼠标移出相接边缘即可无缝跨屏。";
+            ? "沿相接边缘移回，或按 Ctrl+Alt+Esc 返回"
+            : "拖动屏幕匹配实际位置，从相接边缘跨屏";
 
         var left = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
         left.Children.Add(new TextBlock
         {
-            Text = "当前屏幕排布",
+            Text = "本机主控",
             FontSize = 15,
             FontWeight = FontWeights.SemiBold,
             Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
@@ -526,7 +525,8 @@ public sealed class InputPage : Grid, IRefreshablePage
             Text = subtitle,
             FontSize = 12,
             Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
-            MaxLines = 1,
+            TextWrapping = TextWrapping.Wrap,
+            MaxLines = 2,
             TextTrimming = TextTrimming.CharacterEllipsis,
         });
         Grid.SetColumn(left, 0);
@@ -538,25 +538,6 @@ public sealed class InputPage : Grid, IRefreshablePage
             Spacing = 8,
             VerticalAlignment = VerticalAlignment.Center,
         };
-
-        if (_state.Controlling)
-        {
-            var returnBtn = new Button
-            {
-                Style = DFTheme.Style("DFGlassPillButton"),
-                Content = "返回本机",
-                MinHeight = 32,
-                Padding = new Thickness(14, 5, 14, 5),
-                FontSize = 12.5,
-            };
-            returnBtn.Click += (_, _) =>
-            {
-                _shell.Engine.ReturnToLocal();
-                _shell.ShowToast("已返回本机");
-                _shell.RefreshNow();
-            };
-            actions.Children.Add(returnBtn);
-        }
 
         var stopBtn = new Button
         {
@@ -575,26 +556,26 @@ public sealed class InputPage : Grid, IRefreshablePage
         actions.Children.Add(stopBtn);
         actions.Children.Add(BuildNetworkPill());
 
-        // "+ 添加屏幕" Primary pill with Flyout popover
+        var addForeground = DFTheme.Brush(_state.Controlling ? "DFPrimaryTextBrush" : "DFPrimaryCtaFgBrush");
         var addContent = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             Spacing = 6,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        addContent.Children.Add(DFIcons.Make(DFIconKind.Plus, 13, DFTheme.Brush("DFPrimaryCtaFgBrush"), 2.1));
+        addContent.Children.Add(DFIcons.Make(DFIconKind.Plus, 13, addForeground, 2.1));
         addContent.Children.Add(new TextBlock
         {
             Text = "添加屏幕",
             FontSize = 12.5,
             FontWeight = FontWeights.Medium,
-            Foreground = DFTheme.Brush("DFPrimaryCtaFgBrush"),
+            Foreground = addForeground,
             VerticalAlignment = VerticalAlignment.Center,
         });
 
         var addBtn = new Button
         {
-            Style = DFTheme.Style("DFPrimaryCtaButton"),
+            Style = DFTheme.Style(_state.Controlling ? "DFGlassPillButton" : "DFPrimaryCtaButton"),
             Content = addContent,
             MinHeight = 32,
             Padding = new Thickness(14, 5, 14, 5),
@@ -602,6 +583,25 @@ public sealed class InputPage : Grid, IRefreshablePage
             Flyout = BuildAddScreenFlyout(),
         };
         actions.Children.Add(addBtn);
+
+        if (_state.Controlling)
+        {
+            var returnBtn = new Button
+            {
+                Style = DFTheme.Style("DFPrimaryCtaButton"),
+                Content = "返回本机",
+                MinHeight = 32,
+                Padding = new Thickness(14, 5, 14, 5),
+                FontSize = 12.5,
+            };
+            returnBtn.Click += (_, _) =>
+            {
+                _shell.Engine.ReturnToLocal();
+                _shell.ShowToast("已返回本机");
+                _shell.RefreshNow();
+            };
+            actions.Children.Add(returnBtn);
+        }
 
         Grid.SetColumn(actions, 1);
         header.Children.Add(actions);
@@ -1029,7 +1029,7 @@ public sealed class InputPage : Grid, IRefreshablePage
             BorderThickness = new Thickness(1), BorderBrush = DFTheme.Brush("DFBorderBrush"),
             Child = new TextBlock
             {
-                Text = "拖动远端屏幕以匹配实际摆放位置", FontSize = 11,
+                Text = "将屏幕边缘对齐以跨屏", FontSize = 11,
                 Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
             },
         };
