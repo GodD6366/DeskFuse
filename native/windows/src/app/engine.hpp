@@ -510,6 +510,7 @@ class Engine {
     void pumpClipboardBulk();
     void receiveClipboardBulk(std::span<const std::uint8_t> payload);
     void startClipboardDownload(IncomingClip& job);
+    void failClipboardDownload(std::optional<IncomingClip>& job);
     void applyIncomingClipboard(IncomingClip& job);
     void sendControlOnLink(Link& link, const Bytes& body);
     bool sendMeshClipboardOffer(MeshPeerSession& session,
