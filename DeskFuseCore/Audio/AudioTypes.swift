@@ -179,7 +179,8 @@ public struct AudioTransportBudget: Equatable, Sendable {
         transport: .tcp,
         frameDuration: .ms20,
         minimumDelayNanos: 30_000_000,
-        initialDelayNanos: 80_000_000,
+        // Start with two 20 ms frames. The jitter buffer still adapts up to 250 ms.
+        initialDelayNanos: 40_000_000,
         maximumDelayNanos: 250_000_000,
         lateWindowNanos: 500_000_000,
         maximumOutboundPackets: 32,
