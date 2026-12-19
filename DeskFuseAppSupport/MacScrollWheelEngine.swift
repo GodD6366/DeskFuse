@@ -1,4 +1,5 @@
-import CoreGraphics
+import AppKit
+import QuartzCore
 import DeskFuseCore
 import Foundation
 
@@ -14,7 +15,8 @@ public final class MacScrollWheelEngine {
     private var smoother = MacWheelGlide()
     private var template: CGEvent?
     private var targetPID: pid_t = 0
-    private var timer: DispatchSourceTimer?
+    private var displayLink: CADisplayLink?
+    private var glideScreen: NSScreen?
 
     public init() {}
 
@@ -55,26 +57,34 @@ public final class MacScrollWheelEngine {
         let pid = pid_t(truncatingIfNeeded: event.getIntegerValueField(.eventTargetUnixProcessID))
         if targetPID != pid { stopGlide() }
         guard MacWheelGlide.isEnabled, pid > 1, let copy = event.copy() else { return true }
-        guard smoother.add(event, reversed: false, now: ProcessInfo.processInfo.systemUptime) else { return true }
+        let point = event.unflippedLocation
+        let screens = NSScreen.screens
+        guard let screen = screens.first(where: { NSMouseInRect(point, $0.frame, false) }) ?? screens.first,
+              smoother.add(event, reversed: false, now: CACurrentMediaTime()) else { return true }
         template = copy
         targetPID = pid
-        startGlide()
+        startGlide(on: screen)
         return false
     }
 
-    private func startGlide() {
-        guard timer == nil else { return }
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + .milliseconds(8), repeating: .milliseconds(8), leeway: .milliseconds(1))
-        timer.setEventHandler { [weak self] in
-            MainActor.assumeIsolated { self?.postFrame() }
+    private func startGlide(on screen: NSScreen) {
+        guard glideScreen !== screen else { return }
+        displayLink?.invalidate()
+        // A fixed 8 ms timer beats against both 60 and 120 Hz, periodically
+        // delivering an extra delta within one browser frame.
+        let link = screen.displayLink(target: self, selector: #selector(postFrame(_:)))
+        let fps = Float(screen.maximumFramesPerSecond)
+        if fps > 0 {
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, fps), maximum: fps, preferred: fps)
         }
-        self.timer = timer
-        timer.resume()
+        glideScreen = screen
+        displayLink = link
+        link.add(to: .main, forMode: .common)
     }
 
-    private func postFrame() {
-        guard let delta = smoother.frame(now: ProcessInfo.processInfo.systemUptime) else {
+    @objc private func postFrame(_ link: CADisplayLink) {
+        guard link === displayLink else { return }
+        guard let delta = smoother.frame(now: link.targetTimestamp) else {
             if !smoother.isActive { stopGlide() }
             return
         }
@@ -86,8 +96,9 @@ public final class MacScrollWheelEngine {
     }
 
     package func stopGlide() {
-        timer?.cancel()
-        timer = nil
+        displayLink?.invalidate()
+        displayLink = nil
+        glideScreen = nil
         template = nil
         smoother = MacWheelGlide()
     }

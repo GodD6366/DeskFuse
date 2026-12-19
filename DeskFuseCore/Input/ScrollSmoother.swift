@@ -1,56 +1,62 @@
 import Foundation
 
-/// Turns stepped mouse-wheel ticks into an eased stream of pixel deltas (the Mos curve, with the
-/// owner's tuned step 20 / speed 3 / duration 3.9).
+/// Turns stepped wheel input into continuous pixel motion. Each axis follows its
+/// target with critical damping so adding another tick doesn't jump the velocity.
 public struct ScrollSmoother: Sendable {
-    /// Each tick scrolls at least this many points before `speed` amplifies it.
     static let step = 20.0
     static let speed = 3.0
-    /// Share of the remaining distance covered per 1/60 s (Mos duration 3.9 → 1 − √(3.9 / 5.2)).
-    static let fractionPer60Hz = 0.134
     static let deadZone = 1.0
 
-    private var target = (y: 0.0, x: 0.0)
-    private var current = (y: 0.0, x: 0.0)
+    private struct Axis: Sendable {
+        // At 16/s a step from rest reaches 90% in about 240 ms at any refresh rate.
+        static let rate = 16.0
+        var remaining = 0.0
+        var velocity = 0.0
+
+        mutating func add(_ value: Double) {
+            guard value != 0 else { return }
+            let distance = max(abs(value), step) * speed * (value < 0 ? -1 : 1)
+            if remaining * distance <= 0 {
+                // Start promptly (including reversals) even on high-refresh displays.
+                remaining = distance
+                velocity = distance * Self.rate / 4
+            } else {
+                remaining += distance
+            }
+        }
+
+        mutating func advance(seconds: Double, decay: Double) -> Double {
+            // Exact critically damped solution for a constant target between ticks.
+            let offset = (Self.rate * remaining - velocity) * seconds
+            let next = (remaining + offset) * decay
+            velocity = (velocity + Self.rate * offset) * decay
+            let delta = remaining - next
+            remaining = next
+            return delta
+        }
+    }
+
+    private var y = Axis()
+    private var x = Axis()
 
     public init() {}
 
     public var isIdle: Bool {
-        abs(target.y - current.y) <= Self.deadZone && abs(target.x - current.x) <= Self.deadZone
+        abs(y.remaining) <= Self.deadZone && abs(x.remaining) <= Self.deadZone
     }
 
-    /// Adds one wheel tick in points. Reversing direction drops the unscrolled remainder so the
-    /// page turns around immediately instead of finishing the old glide first.
     public mutating func add(y: Double, x: Double) {
-        Self.accumulate(Self.amplified(y), into: &target.y, current: &current.y)
-        Self.accumulate(Self.amplified(x), into: &target.x, current: &current.x)
+        self.y.add(y)
+        self.x.add(x)
     }
 
-    /// The delta to post for a frame `elapsed` seconds after the previous one; `nil` once settled.
     public mutating func frame(elapsed: Double) -> (y: Double, x: Double)? {
         guard !isIdle else {
             self = ScrollSmoother()
             return nil
         }
-        let fraction = 1 - pow(1 - Self.fractionPer60Hz, max(0, elapsed) * 60)
-        let delta = (y: (target.y - current.y) * fraction, x: (target.x - current.x) * fraction)
-        current = (current.y + delta.y, current.x + delta.x)
-        return delta
-    }
-
-    private static func amplified(_ value: Double) -> Double {
-        guard value != 0 else { return 0 }
-        return (abs(value) < step ? (value < 0 ? -step : step) : value) * speed
-    }
-
-    private static func accumulate(_ value: Double, into target: inout Double, current: inout Double) {
-        guard value != 0 else { return }
-        let remaining = target - current
-        if remaining * value < 0 {
-            target = value
-            current = 0
-        } else {
-            target += value
-        }
+        let seconds = max(0, elapsed)
+        let decay = exp(-Axis.rate * seconds)
+        return (y.advance(seconds: seconds, decay: decay), x.advance(seconds: seconds, decay: decay))
     }
 }
