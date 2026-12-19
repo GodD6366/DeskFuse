@@ -199,7 +199,7 @@ struct FileShelfGestureTests {
         let host: NSView
         if #available(macOS 26.0, *) {
             let glass = try #require(trayView as? NSGlassEffectView)
-            #expect(glass.style == .clear)
+            #expect(glass.style == .regular)
             host = try #require(glass.contentView)
         } else {
             let material = try #require(trayView as? NSVisualEffectView)
