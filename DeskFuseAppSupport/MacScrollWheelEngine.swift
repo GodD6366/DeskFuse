@@ -1,5 +1,4 @@
 import CoreGraphics
-import CoreVideo
 import QuartzCore
 import DeskFuseCore
 import Foundation
@@ -15,9 +14,6 @@ public final class MacScrollWheelEngine {
 
     private let delivery = DispatchQueue(label: "DeskFuse.wheel.delivery", qos: .userInteractive)
     private var session: MacWheelSession?
-    private var link: CVDisplayLink?
-    private var fallback: DispatchSourceTimer?
-    private var monitor: Task<Void, Never>?
 
     public init() {}
 
@@ -59,50 +55,19 @@ public final class MacScrollWheelEngine {
         var display = CGMainDisplayID(), count: UInt32 = 0
         CGGetDisplaysWithPoint(event.location, 1, &display, &count)
         if count == 0 { display = CGMainDisplayID() }
-        if let session, session.pid == pid, session.display == display {
-            return !session.add(event, now: CACurrentMediaTime())
+        let now = CACurrentMediaTime()
+        if session?.pid != pid || session?.display != display || session?.stalled(at: now) == true {
+            stopGlide()
+            session = MacWheelSession(pid: pid, display: display, queue: delivery)
         }
-        stopGlide()
-        let next = MacWheelSession(pid: pid, display: display, queue: delivery)
-        guard next.add(event, now: CACurrentMediaTime()) else { return true }
-        session = next
-        link = next.startLink()
-        if link == nil { startFallback(next) }
-        monitor = Task { [weak self, weak next] in
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
-                guard let self, let next, self.session === next else { return }
-                guard next.isActive else { return self.stopGlide() }
-                if self.link != nil, next.stalled(at: CACurrentMediaTime()) {
-                    self.startFallback(next)
-                }
-            }
-        }
+        guard let session, session.add(event, now: now) else { return true }
+        session.startIfNeeded()
         return false
     }
 
-    // Some virtual displays have no functioning vblank callback.
-    private func startFallback(_ session: MacWheelSession) {
-        if let link { CVDisplayLinkStop(link) }
-        link = nil
-        let timer = DispatchSource.makeTimerSource(queue: .global(qos: .userInteractive))
-        let hz = CGDisplayCopyDisplayMode(session.display)?.refreshRate ?? 0
-        let interval = 1 / (hz > 0 ? hz : 60)
-        timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(1))
-        timer.setEventHandler { [weak session] in session?.refresh(at: CACurrentMediaTime(), period: interval) }
-        fallback = timer
-        timer.resume()
-    }
-
     package func stopGlide() {
-        monitor?.cancel()
-        monitor = nil
         session?.cancel()
         session = nil
-        if let link { CVDisplayLinkStop(link) }
-        link = nil
-        fallback?.cancel()
-        fallback = nil
     }
 
     @discardableResult
