@@ -40,12 +40,13 @@ struct FilesPageView: View {
     }
 
     private var sendHint: String {
-        if model.peers.isEmpty { return "请先在设备页添加并连接另一台 Mac" }
+        if model.peers.isEmpty { return "在设备页添加并连接另一台电脑" }
+        if session?.mainActive != true, !onlinePeers.isEmpty { return "请在上方选择已连接的电脑" }
         guard let session else { return "请前往设备页连接电脑" }
         if let reason = session.fileSendUnavailableReason {
             return session.mainActive ? "设备已连接 · " + reason : reason
         }
-        return "点击或拖入 · 自动保存到对方下载文件夹"
+        return "接收后保存到对方的下载文件夹"
     }
 
     private var totalTaskCount: Int {
@@ -102,40 +103,36 @@ struct FilesPageView: View {
         }
     }
 
-    // MARK: - 统一传输中心卡片
+    // MARK: - 传输中心
 
     private var transferHubCard: some View {
-        VStack(spacing: 0) {
-            HStack(alignment: .top, spacing: 0) {
+        VStack(spacing: DFSpace.m) {
+            DFAdaptiveColumns(sideWidth: 380, mainMinWidth: 324, spacing: DFSpace.m, equalHeight: true) {
                 sendColumn
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .padding(DFMetrics.cardPadding)
-
-                DFVerticalDivider()
+                    .dfCard(radius: DFRadius.glassInner)
 
                 lanWebColumn
-                    .frame(width: 348)
-                    .frame(maxHeight: .infinity, alignment: .topLeading)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     .padding(DFMetrics.cardPadding)
+                    .dfCard(radius: DFRadius.glassInner)
             }
-            .fixedSize(horizontal: false, vertical: true)
-
-            DFDivider()
 
             tasksSection
                 .padding(DFMetrics.cardPadding)
+                .dfCard(radius: DFRadius.glassInner)
         }
-        .dfCard(radius: DFRadius.glassInner)
     }
 
-    // MARK: - 左上：发送文件给 Mac
+    // MARK: - 发送到电脑
 
     private var sendColumn: some View {
         VStack(alignment: .leading, spacing: DFSpace.m) {
             HStack(spacing: DFSpace.s) {
                 DFIcon(.send, size: 13)
                     .foregroundStyle(DFPalette.accent)
-                Text("发送文件给 Mac")
+                Text(selectedPeer == nil ? "发送文件" : "发送到")
                     .font(DFType.section)
                 Spacer(minLength: DFSpace.xs)
                 if onlinePeers.count > 1 || (!onlinePeers.isEmpty && session?.mainActive != true) {
@@ -148,10 +145,10 @@ struct FilesPageView: View {
                         ),
                         width: 164
                     )
-                } else if let peer = selectedPeer, !onlinePeers.isEmpty {
+                } else if let peer = selectedPeer {
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(DFPalette.success)
+                            .fill(session?.mainActive == true ? DFPalette.success : DFPalette.secondaryText(scheme))
                             .frame(width: 6, height: 6)
                         Text(peer.name)
                             .font(DFType.detail.weight(.medium))
@@ -164,30 +161,28 @@ struct FilesPageView: View {
                         Capsule().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
                     }
                 } else {
-                    Button("前往设备") { navigate(.devices) }
-                        .buttonStyle(.df(.plain, compact: true))
+                    DFStatusPill(text: "尚未配对")
                 }
             }
             .frame(minHeight: DFMetrics.compactControlHeight)
 
             dropArea
+            Spacer(minLength: 0)
 
             HStack(spacing: DFSpace.s) {
-                if let status = session?.transferStatus, !status.isEmpty {
+                if canSend, session?.transferError == nil, let status = session?.transferStatus, !status.isEmpty {
                     HStack(spacing: 4) {
                         DFIcon(.checkCircle, size: 12)
                         Text(status)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .font(DFType.caption)
                     .foregroundStyle(DFPalette.success)
-                } else {
-                    Text(onlinePeers.isEmpty
-                         ? (model.peers.isEmpty ? "尚未配对其他 Mac" : "已配对电脑当前离线")
-                         : "发送后修改原文件不影响已传内容")
-                    .font(DFType.caption)
-                    .dfSecondaryText()
-                    .lineLimit(1)
+                } else if canSend {
+                    Text("发送后修改原文件不影响已传内容")
+                        .font(DFType.caption)
+                        .dfSecondaryText()
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: DFSpace.xs)
                 if let session, session.needsFileReconnect {
@@ -196,6 +191,9 @@ struct FilesPageView: View {
                         Task { await session.reconnectForFiles(automatic: false) }
                     }
                     .buttonStyle(.df(.primary, compact: true))
+                } else if session?.mainActive != true {
+                    Button("前往设备") { navigate(.devices) }
+                        .buttonStyle(.df(.primary, compact: true))
                 } else {
                     Button("选择文件") {
                         Task { await session?.chooseFiles() }
@@ -359,12 +357,6 @@ struct FilesPageView: View {
                         .font(DFType.caption)
                         .dfSecondaryText()
                         .multilineTextAlignment(.center)
-                        if !lanWeb.effectiveEnabled {
-                            Button("开启局域网访问") { lanWeb.setEnabled(true) }
-                                .buttonStyle(.df(.secondary, compact: true))
-                                .disabled(lanWeb.configuring)
-                                .padding(.top, DFSpace.xxs)
-                        }
                     }
                     .frame(maxWidth: .infinity, minHeight: 164, alignment: .center)
                     .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.985)))
@@ -373,7 +365,7 @@ struct FilesPageView: View {
 
             Spacer(minLength: 0)
 
-            Text("离开此页仍保持开启，重启后自动恢复。")
+            Text(lanWeb.effectiveEnabled ? "离开此页仍保持开启，重启后自动恢复。" : "使用右上角开关允许局域网访问。")
                 .font(DFType.caption)
                 .dfSecondaryText()
                 .lineLimit(1)
@@ -410,18 +402,15 @@ struct FilesPageView: View {
     }
 
     private var dropArea: some View {
-        Button {
-            if canSend {
-                Task { await session?.chooseFiles() }
-            } else {
-                navigate(.devices)
-            }
+        let highlighted = canSend && dropTargeted
+        return Button {
+            Task { await session?.chooseFiles() }
         } label: {
             VStack(spacing: DFSpace.s) {
-                DFIcon(.tray, size: 32, lineWidth: 1.3)
-                    .foregroundStyle(dropTargeted ? DFPalette.accent : DFPalette.secondaryText(scheme))
-                    .scaleEffect(dropTargeted && !reduceMotion ? 1.08 : 1)
-                Text(canSend ? (dropTargeted ? "松开即可发送" : "拖入文件或文件夹") : "暂时无法发送文件")
+                DFIcon(canSend ? .tray : .send, size: 32, lineWidth: 1.3)
+                    .foregroundStyle(highlighted ? DFPalette.accent : DFPalette.secondaryText(scheme))
+                    .scaleEffect(highlighted && !reduceMotion ? 1.08 : 1)
+                Text(canSend ? (highlighted ? "松开即可发送" : "拖入文件或文件夹") : "暂时无法发送文件")
                     .font(DFType.section)
                     .foregroundStyle(.primary)
                 Text(sendHint)
@@ -434,7 +423,7 @@ struct FilesPageView: View {
             .background {
                 RoundedRectangle(cornerRadius: DFRadius.block, style: .continuous)
                     .fill(
-                        dropTargeted
+                        highlighted
                             ? DFPalette.glassSelectionWash(scheme)
                             : DFPalette.glassBlockSubtle(scheme).opacity(scheme == .dark ? 0.55 : 0.70)
                     )
@@ -442,15 +431,16 @@ struct FilesPageView: View {
             .overlay {
                 RoundedRectangle(cornerRadius: DFRadius.block, style: .continuous)
                     .strokeBorder(
-                        dropTargeted ? DFPalette.glassSelectionBorder(scheme) : DFPalette.glassDivider(scheme),
-                        style: StrokeStyle(lineWidth: dropTargeted ? 1.5 : 1, dash: [6, 4])
+                        highlighted ? DFPalette.glassSelectionBorder(scheme) : DFPalette.glassDivider(scheme),
+                        style: StrokeStyle(lineWidth: highlighted ? 1.5 : 1, dash: [6, 4])
                     )
             }
             .contentShape(RoundedRectangle(cornerRadius: DFRadius.block, style: .continuous))
         }
         .buttonStyle(.dfPressScale)
-        .scaleEffect(dropTargeted && !reduceMotion ? 1.012 : 1)
-        .animation(reduceMotion ? nil : DFMotion.snappy, value: dropTargeted)
+        .disabled(!canSend)
+        .scaleEffect(highlighted && !reduceMotion ? 1.012 : 1)
+        .animation(reduceMotion ? nil : DFMotion.snappy, value: highlighted)
         .onDrop(of: [UTType.fileURL], isTargeted: $dropTargeted) { providers in
             guard canSend, let session else { return false }
             for provider in providers {
@@ -478,9 +468,6 @@ struct FilesPageView: View {
                     DFGlassMicroBadge("\(totalTaskCount)")
                 }
                 Spacer(minLength: DFSpace.s)
-                Text("跨 Mac 复制文件时，粘贴即自动传输")
-                    .font(DFType.caption)
-                    .dfSecondaryText()
             }
 
             if hasAnyTasks {
@@ -516,7 +503,7 @@ struct FilesPageView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("暂无传输任务")
                             .font(DFType.bodyMedium)
-                        Text("拖入文件、在其他 Mac 复制文件或用手机扫码发送后，会显示在这里。")
+                        Text("这里会显示电脑之间的文件传输和手机上传记录。")
                             .font(DFType.detail)
                             .dfSecondaryText()
                     }
@@ -590,7 +577,8 @@ struct FilesPageView: View {
     }
 
     private func outgoingRow(_ manifest: TransferManifest, session: DevicesPeerSession) -> some View {
-        HStack(alignment: .top, spacing: DFSpace.m) {
+        let status = session.outgoingFileStatus[manifest.transferID]
+        return HStack(alignment: .center, spacing: DFSpace.m) {
             ZStack {
                 RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
                     .fill(DFPalette.accent.opacity(0.12))
@@ -603,19 +591,20 @@ struct FilesPageView: View {
                 Text(manifest.entries.first?.path ?? "文件")
                     .font(DFType.bodyMedium)
                     .lineLimit(2)
-                let status = session.outgoingFileStatus[manifest.transferID]
                 Text("\(ByteCountFormatter.string(fromByteCount: Int64(manifest.totalBytes), countStyle: .file)) · \(outgoingLabel(status))")
                     .font(DFType.detail)
                     .monospacedDigit()
                     .dfSecondaryText()
-                HStack(spacing: DFSpace.m) {
-                    Button(status == nil ? "发送" : "重发") { Task { await session.announceFiles(manifest) } }
-                        .buttonStyle(.df(.plain, compact: true))
-                    Button("移除") { Task { await session.removeSourceFiles(manifest) } }
-                        .buttonStyle(.df(.plain, compact: true))
-                }
             }
-            Spacer(minLength: 0)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: DFSpace.s) {
+                Button(status == nil ? "发送" : "重发") { Task { await session.announceFiles(manifest) } }
+                    .buttonStyle(.df(.secondary, compact: true))
+                Button("移除") { Task { await session.removeSourceFiles(manifest) } }
+                    .buttonStyle(.df(.plain, compact: true))
+            }
+            .fixedSize()
+            .disabled(session.transferBusy)
         }
         .padding(.vertical, DFSpace.m)
     }
@@ -635,7 +624,7 @@ struct FilesPageView: View {
     }
 
     private func incomingRow(_ item: IncomingTransfer, session: DevicesPeerSession) -> some View {
-        HStack(alignment: .top, spacing: DFSpace.m) {
+        HStack(alignment: .center, spacing: DFSpace.m) {
             let verified = item.progress?.phase == .verified
             let tint = item.failure != nil ? DFPalette.warning : (verified ? DFPalette.success : DFPalette.accent)
             ZStack {
@@ -686,38 +675,38 @@ struct FilesPageView: View {
                         .font(DFType.caption)
                         .foregroundStyle(DFPalette.warning)
                 }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
-                HStack(spacing: DFSpace.m) {
-                    if item.active {
-                        Button("暂停") { session.cancelFiles(item) }
-                            .buttonStyle(.df(.plain, compact: true))
-                    } else if item.progress?.savedToDownloads == true {
-                        Button("打开下载文件夹") { NSWorkspace.shared.open(.downloadsDirectory) }
-                            .buttonStyle(.df(.plain, compact: true))
-                    } else if item.isClipboard && item.progress?.phase == .verified {
-                        Button("复制文件") { Task { await session.copyFiles(item) } }
-                            .buttonStyle(.df(.plain, compact: true))
-                    } else if item.isOffered && item.progress?.materialized != true {
-                        Button(item.progress?.phase == .verified ? "重试保存" : item.progress == nil ? "下载" : "继续下载") {
-                            Task {
-                                if !session.receiveFiles { session.setFileReceiving(true) }
-                                await session.downloadFiles(item)
-                            }
+            HStack(spacing: DFSpace.s) {
+                if item.active {
+                    Button("暂停") { session.cancelFiles(item) }
+                        .buttonStyle(.df(.secondary, compact: true))
+                } else if item.progress?.savedToDownloads == true {
+                    Button("打开下载文件夹") { NSWorkspace.shared.open(.downloadsDirectory) }
+                        .buttonStyle(.df(.secondary, compact: true))
+                } else if item.isClipboard && item.progress?.phase == .verified {
+                    Button("复制文件") { Task { await session.copyFiles(item) } }
+                        .buttonStyle(.df(.secondary, compact: true))
+                } else if item.isOffered && item.progress?.materialized != true {
+                    Button(item.progress?.phase == .verified ? "重试保存" : item.progress == nil ? "下载" : "继续下载") {
+                        Task {
+                            if !session.receiveFiles { session.setFileReceiving(true) }
+                            await session.downloadFiles(item)
                         }
+                    }
+                    .buttonStyle(.df(.secondary, compact: true))
+                    .disabled(session.transferBusy)
+                }
+                if !item.active && !session.transferBusy {
+                    Button("清理") { clearing = item }
                         .buttonStyle(.df(.plain, compact: true))
-                        .disabled(session.transferBusy)
-                    }
-                    if !item.active && !session.transferBusy {
-                        Button("清理") { clearing = item }
-                            .buttonStyle(.df(.plain, compact: true))
-                    }
                 }
             }
-            Spacer(minLength: 0)
+            .fixedSize()
         }
         .padding(.vertical, DFSpace.m)
     }
-
 
     // Keep a manually selected offline recipient visible. Never retarget a drop silently.
     private var recipientOptions: [(value: String, title: String)] {

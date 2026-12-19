@@ -59,7 +59,6 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
     // Middle column UI
     private readonly Ellipse _syncDot = new() { Width = 7, Height = 7, VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock _syncSubtitle = new() { FontSize = 11, TextTrimming = TextTrimming.CharacterEllipsis };
-    private readonly TextBlock _countPillText = new() { FontSize = 12, FontWeight = FontWeights.Medium };
     private readonly Button _syncToggleBtn = new();
     private readonly TextBox _searchBox = new();
     private readonly Grid _filterChipsHost = new() { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) };
@@ -80,7 +79,11 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
     private readonly StackPanel _inspectorEmpty = new();
     private readonly Grid _inspectorContent = new();
     private readonly TextBlock _metaSourcePill = new() { FontSize = 11.5 };
-    private readonly TextBlock _metaSizePill = new() { FontSize = 11.5 };
+    private readonly TextBlock _previewTitle = new()
+    {
+        FontSize = 15, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis,
+    };
+    private readonly TextBlock _metaSummary = new() { FontSize = 12, TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly Border _metaAvailPill = new();
     private readonly ScrollViewer _previewTextScroll = new() { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
     private readonly TextBlock _previewBodyText = new();
@@ -99,12 +102,9 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
     // Static theme-aware containers
     private Border? _railBorder;
     private Border? _midBorder;
-    private Border? _countPill;
     private Border? _modeSwitchWrap;
     private Border? _metaWell;
     private Border? _footerBorder;
-    private Border? _metaSourceWrap;
-    private Border? _metaSizeWrap;
     private Border? _emptyIconBox;
     private TextBlock? _emptySubText;
     private Border? _previewCard;
@@ -228,11 +228,6 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
     {
         if (_railBorder is not null) _railBorder.BorderBrush = DFTheme.Brush("DFDividerBrush");
         if (_midBorder is not null) _midBorder.BorderBrush = DFTheme.Brush("DFDividerBrush");
-        if (_countPill is not null)
-        {
-            _countPill.Background = DFTheme.Brush("DFControlPillBgBrush");
-            _countPill.BorderBrush = DFTheme.Brush("DFBorderBrush");
-        }
         if (_modeSwitchWrap is not null)
         {
             _modeSwitchWrap.Background = DFTheme.Brush("DFGlassLegibleTrackBrush");
@@ -240,8 +235,6 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         }
         if (_metaWell is not null) _metaWell.Background = DFTheme.Brush("DFSubtleSurfaceBrush");
         if (_footerBorder is not null) _footerBorder.BorderBrush = DFTheme.Brush("DFDividerBrush");
-        if (_metaSourceWrap is not null) _metaSourceWrap.Background = DFTheme.Brush("DFSubtleSurfaceBrush");
-        if (_metaSizeWrap is not null) _metaSizeWrap.Background = DFTheme.Brush("DFSubtleSurfaceBrush");
         if (_emptyIconBox is not null) _emptyIconBox.Background = DFTheme.Brush("DFSubtleSurfaceBrush");
         if (_emptySubText is not null) _emptySubText.Foreground = DFTheme.Brush("DFTertiaryTextBrush");
         if (_previewCard is not null)
@@ -287,6 +280,8 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
     private void BuildLayout()
     {
         var root = new Grid();
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.ColumnDefinitions.Add(_railColumn);
         root.ColumnDefinitions.Add(_historyColumn);
         root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -299,31 +294,14 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
             BorderThickness = new Thickness(0, 0, 1, 0),
         };
         _railBorder = railBorder;
-        var railGrid = new Grid();
-        railGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(50) });
-        railGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-
-        var railHeader = new TextBlock
-        {
-            Text = "分组与列表",
-            FontSize = 15,
-            FontWeight = FontWeights.SemiBold,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(18, 0, 14, 0),
-        };
-        Grid.SetRow(railHeader, 0);
-        railGrid.Children.Add(railHeader);
-
-        var railScroll = new ScrollViewer
+        railBorder.Child = new ScrollViewer
         {
             VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
-            Padding = new Thickness(10, 0, 10, 14),
+            Padding = new Thickness(10, 14, 10, 14),
             Content = _railListPanel,
         };
-        Grid.SetRow(railScroll, 1);
-        railGrid.Children.Add(railScroll);
-        railBorder.Child = railGrid;
         Grid.SetColumn(railBorder, 0);
+        Grid.SetRowSpan(railBorder, 2);
         root.Children.Add(railBorder);
 
         // Column 1: Middle History Stream
@@ -339,18 +317,11 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         midGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         midGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-        // Header: 历史记录 + sync dot + count pill + sync toggle
-        var midHeader = new Grid { Padding = new Thickness(14, 14, 14, 10) };
+        // Keep the sync status and actions together, below the search field.
+        var midHeader = new Grid { Padding = new Thickness(14, 0, 14, 6) };
         midHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         midHeader.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var midTitleStack = new StackPanel { Spacing = 3 };
-        midTitleStack.Children.Add(new TextBlock
-        {
-            Text = "历史记录",
-            FontSize = 15,
-            FontWeight = FontWeights.SemiBold,
-        });
         var syncRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
         syncRow.Children.Add(_syncDot);
         syncRow.Children.Add(_syncSubtitle);
@@ -374,23 +345,9 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
             menu.Items.Add(toggle);
             menu.ShowAt(_syncToggleBtn);
         };
-        midTitleStack.Children.Add(_syncToggleBtn);
-        Grid.SetColumn(midTitleStack, 0);
-        midHeader.Children.Add(midTitleStack);
+        midHeader.Children.Add(_syncToggleBtn);
 
         var midRight = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
-        var countPill = new Border
-        {
-            CornerRadius = new CornerRadius(14),
-            Padding = new Thickness(10, 4, 10, 4),
-            BorderThickness = new Thickness(1),
-            Background = DFTheme.Brush("DFControlPillBgBrush"),
-            BorderBrush = DFTheme.Brush("DFBorderBrush"),
-            Child = _countPillText,
-        };
-        _countPill = countPill;
-        midRight.Children.Add(countPill);
-
         _groupsButton.Style = DFTheme.Style("DFCircleIconButton");
         ToolTipService.SetToolTip(_groupsButton, "分组与列表");
         var groups = new StackPanel { Spacing = 2 };
@@ -407,11 +364,11 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         midRight.Children.Add(_historyActions);
         Grid.SetColumn(midRight, 1);
         midHeader.Children.Add(midRight);
-        Grid.SetRow(midHeader, 0);
+        Grid.SetRow(midHeader, 1);
         midGrid.Children.Add(midHeader);
 
         // Search box row (rounded macOS search field)
-        var searchContainer = new Grid { Margin = new Thickness(14, 0, 14, 10) };
+        var searchContainer = new Grid { Margin = new Thickness(14, 14, 14, 6) };
         _searchBox.Style = DFTheme.Style("DFSearchTextBox");
         _searchBox.PlaceholderText = "搜索剪贴板";
         _searchBox.PreviewKeyDown += HistoryKeyDown;
@@ -450,7 +407,7 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         shortcutHint.IsHitTestVisible = false;
         _searchShortcutKeycap = shortcutHint;
         searchContainer.Children.Add(shortcutHint);
-        Grid.SetRow(searchContainer, 1);
+        Grid.SetRow(searchContainer, 0);
         midGrid.Children.Add(searchContainer);
 
         // Filter chip + List/Grid toggle bar
@@ -517,19 +474,19 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         Grid.SetRow(toolbar, 2);
         midGrid.Children.Add(toolbar);
 
-        // Cards ScrollViewer + floating batch action bar
-        var cardsArea = new Grid();
+        // History and preview share one batch action bar.
         _cardsScroll.Padding = new Thickness(18, 2, 18, 18);
         _cardsScroll.IsTabStop = true;
         _cardsScroll.PreviewKeyDown += HistoryKeyDown;
         _cardsScroll.Content = _cardsHost;
-        cardsArea.Children.Add(_cardsScroll);
+        Grid.SetRow(_cardsScroll, 3);
+        midGrid.Children.Add(_cardsScroll);
 
         BuildBatchBar();
-        cardsArea.Children.Add(_batchBar);
-
-        Grid.SetRow(cardsArea, 3);
-        midGrid.Children.Add(cardsArea);
+        Grid.SetRow(_batchBar, 1);
+        Grid.SetColumn(_batchBar, 1);
+        Grid.SetColumnSpan(_batchBar, 2);
+        root.Children.Add(_batchBar);
 
         midBorder.Child = midGrid;
         Grid.SetColumn(midBorder, 1);
@@ -580,21 +537,15 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         _inspectorContent.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         _inspectorContent.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        // Top metadata pills
-        var topPills = new Grid { Padding = new Thickness(18, 14, 18, 10) };
-        topPills.ColumnSpacing = 6;
+        var topPills = new Grid { Padding = new Thickness(18, 14, 18, 10), ColumnSpacing = 6 };
         topPills.ColumnDefinitions.Add(new ColumnDefinition());
         topPills.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        topPills.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var heading = new StackPanel { Spacing = 4 };
         _metaSourcePill.TextTrimming = TextTrimming.CharacterEllipsis;
-        _metaSourceWrap = WrapSubtlePill(_metaSourcePill);
-        _metaSizeWrap = WrapSubtlePill(_metaSizePill);
-        _metaSourceWrap.HorizontalAlignment = HorizontalAlignment.Left;
-        Grid.SetColumn(_metaSizeWrap, 1);
-        Grid.SetColumn(_metaAvailPill, 2);
-        topPills.Children.Add(_metaSourceWrap);
-        topPills.Children.Add(_metaSizeWrap);
-
+        heading.Children.Add(_previewTitle);
+        heading.Children.Add(_metaSourcePill);
+        topPills.Children.Add(heading);
+        Grid.SetColumn(_metaAvailPill, 1);
         _metaAvailPill.HorizontalAlignment = HorizontalAlignment.Right;
         _metaAvailPill.VerticalAlignment = VerticalAlignment.Center;
         topPills.Children.Add(_metaAvailPill);
@@ -644,7 +595,7 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         contentHost.Children.Add(_previewTextScroll);
 
         _previewImage.Stretch = Stretch.Uniform;
-        _previewImage.MaxHeight = 380;
+        _previewImage.MaxHeight = 480;
         _previewImageFrame.CornerRadius = new CornerRadius(10);
         _previewImageFrame.Child = _previewImage;
         _previewImageFrame.Visibility = Visibility.Collapsed;
@@ -688,7 +639,13 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         _metaWell = metaWell;
         var details = new StackPanel();
         details.Children.Add(_recognized);
-        details.Children.Add(metaWell);
+        details.Children.Add(new Expander
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Header = _metaSummary,
+            Content = metaWell,
+            Margin = new Thickness(14, 0, 14, 14),
+        });
         var detailsScroll = new ScrollViewer { Content = details, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         cardGrid.SizeChanged += (_, e) => detailsScroll.MaxHeight = e.NewSize.Height * .62;
         Grid.SetRow(detailsScroll, 1);
@@ -764,14 +721,6 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         _inspectorRoot.Children.Add(_inspectorContent);
     }
 
-    private Border WrapSubtlePill(TextBlock text) => new()
-    {
-        Background = DFTheme.Brush("DFSubtleSurfaceBrush"),
-        CornerRadius = new CornerRadius(999),
-        Padding = new Thickness(10, 4, 10, 4),
-        Child = text,
-    };
-
     private void BuildBatchBar()
     {
         _batchBar.CornerRadius = new CornerRadius(12);
@@ -815,7 +764,7 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
             UpdateBatchBar();
         };
 
-        _batchDeleteBtn.Style = DFTheme.Style("DFDangerSolidButton");
+        _batchDeleteBtn.Style = DFTheme.Style("DFDangerButton");
         _batchDeleteBtn.Padding = new Thickness(12, 4, 12, 4);
         _batchDeleteBtn.MinHeight = 28;
         _batchDeleteBtn.FontSize = 12;
@@ -833,8 +782,9 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         _batchCopyBtn.Click += (_, _) => CopySelectedItem();
 
         rightBtns.Children.Add(_batchSelectAllBtn);
-        rightBtns.Children.Add(_batchCopyBtn);
         rightBtns.Children.Add(_batchDeleteBtn);
+        _batchCopyBtn.Margin = new Thickness(12, 0, 0, 0);
+        rightBtns.Children.Add(_batchCopyBtn);
         Grid.SetColumn(rightBtns, 1);
         barGrid.Children.Add(rightBtns);
 
@@ -908,9 +858,7 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
 
     private void UpdateBatchBar()
     {
-        _cardsScroll.Padding = _selectionMode
-            ? new Thickness(18, 2, 18, 76)
-            : new Thickness(18, 2, 18, 18);
+        _copyBtn.Visibility = _selectionMode ? Visibility.Collapsed : Visibility.Visible;
         if (!_selectionMode)
         {
             _batchBar.Visibility = Visibility.Collapsed;
@@ -923,7 +871,7 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
 
         _batchCountText.Text = $"已选 {count} 条";
         _batchCountText.Foreground = DFTheme.Brush("DFPrimaryTextBrush");
-        _batchProtectedHint.Text = protectedCount > 0 ? $"含 {protectedCount} 条受保护" : "";
+        _batchProtectedHint.Text = protectedCount > 0 ? $"含 {protectedCount} 条受保护的记录，删除前会确认" : "";
         _batchProtectedHint.Visibility = protectedCount > 0 ? Visibility.Visible : Visibility.Collapsed;
         _batchProtectedHint.Foreground = DFTheme.Brush("DFSecondaryTextBrush");
 
@@ -964,12 +912,9 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         else
         {
             _syncDot.Fill = DFTheme.Brush("DFTertiaryTextBrush");
-            _syncSubtitle.Text = _state.Trusted && !_state.Connected ? "设备离线 · 仅本机" : "仅本机记录";
+            _syncSubtitle.Text = _state.Trusted && !_state.Connected ? "设备离线 · 仅本机" : "暂无可同步设备";
             _syncSubtitle.Foreground = DFTheme.Brush("DFSecondaryTextBrush");
         }
-
-        _countPillText.Text = $"记录 {_history.Counts.Total:N0}";
-        _countPillText.Foreground = DFTheme.Brush("DFPrimaryTextBrush");
 
         ToolTipService.SetToolTip(_syncToggleBtn, _state.ClipboardEnabled ? "暂停跨设备同步" : "开启跨设备同步");
     }
@@ -1331,20 +1276,22 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
     private void SelectCard(ClipboardItem item)
     {
         if (item.Id == _selectedItemId) return;
-        if (_selectedItemId != null && _visibleCards.TryGetValue(_selectedItemId, out var old))
-        {
-            old.Background = DFTheme.Brush("DFCardBackgroundBrush");
-            old.BorderBrush = DFTheme.Brush("DFBorderBrush");
-            old.BorderThickness = new Thickness(1);
-        }
+        var previous = _selectedItemId;
         _selectedItemId = item.Id;
+        if (previous != null && _visibleCards.TryGetValue(previous, out var old))
+            ApplyCardSelection(old, previous);
         if (_visibleCards.TryGetValue(item.Id, out var current))
-        {
-            current.Background = SelectedCardBackgroundBrush();
-            current.BorderBrush = DFTheme.Brush("DFAccentBrush");
-            current.BorderThickness = new Thickness(1.5);
-        }
+            ApplyCardSelection(current, item.Id);
         RenderInspector();
+    }
+
+    private void ApplyCardSelection(Border card, string id)
+    {
+        bool focused = id == _selectedItemId;
+        bool checkedItem = _selectionMode ? _selectedIds.Contains(id) : focused;
+        card.Background = checkedItem ? SelectedCardBackgroundBrush() : DFTheme.Brush("DFCardBackgroundBrush");
+        card.BorderBrush = DFTheme.Brush(focused ? "DFAccentBrush" : "DFBorderBrush");
+        card.BorderThickness = new Thickness(focused ? 1.6 : 1);
     }
 
     private void ExtendSelection(ClipboardItem target)
@@ -1457,17 +1404,10 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
 
     private Border BuildGridCard(ClipboardItem item)
     {
-        bool isMultiSelected = _selectionMode && _selectedIds.Contains(item.Id);
-        bool selected = isMultiSelected || (!_selectionMode && item.Id == _selectedItemId);
         var card = new Border
         {
             CornerRadius = new CornerRadius(12),
             Padding = new Thickness(13, 11, 13, 10),
-            // macOS paints the selection wash across the whole glass block; a padded
-            // overlay would leave an inset rectangle inside the card.
-            Background = selected ? SelectedCardBackgroundBrush() : DFTheme.Brush("DFCardBackgroundBrush"),
-            BorderBrush = selected ? DFTheme.Brush("DFAccentBrush") : DFTheme.Brush("DFBorderBrush"),
-            BorderThickness = new Thickness(selected ? 1.6 : 1),
         };
 
         var outer = new Grid();
@@ -1513,7 +1453,7 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         foot.ColumnDefinitions.Add(new ColumnDefinition());
         foot.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         var leftMeta = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
-        leftMeta.Children.Add(DFIcons.Make(DFFormat.KindIcon(item.Kind), 11.5, DFTheme.Brush("DFAccentBrush")));
+        leftMeta.Children.Add(DFIcons.Make(DFFormat.KindIcon(item.Kind), 11.5, DFTheme.ClipTintBrush(item.Kind)));
         leftMeta.Children.Add(new TextBlock
         {
             Text = DFFormat.RelativeTime(item.CreatedAtMs),
@@ -1565,15 +1505,10 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
 
     private Border BuildListCard(ClipboardItem item)
     {
-        bool isMultiSelected = _selectionMode && _selectedIds.Contains(item.Id);
-        bool selected = isMultiSelected || (!_selectionMode && item.Id == _selectedItemId);
         var card = new Border
         {
             CornerRadius = new CornerRadius(10),
             Padding = new Thickness(12, 9, 12, 9),
-            Background = selected ? SelectedCardBackgroundBrush() : DFTheme.Brush("DFCardBackgroundBrush"),
-            BorderBrush = selected ? DFTheme.Brush("DFAccentBrush") : DFTheme.Brush("DFBorderBrush"),
-            BorderThickness = new Thickness(selected ? 1.5 : 1),
         };
 
         var g = new Grid();
@@ -1591,8 +1526,8 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
             Width = 32,
             Height = 32,
             CornerRadius = new CornerRadius(8),
-            Background = DFTheme.Brush("DFSubtleSurfaceBrush"),
-            Child = DFIcons.Make(DFFormat.KindIcon(item.Kind), 14, DFTheme.Brush("DFAccentBrush")),
+            Background = DFTheme.ClipTintSoftBrush(item.Kind),
+            Child = DFIcons.Make(DFFormat.KindIcon(item.Kind), 16, DFTheme.ClipTintBrush(item.Kind)),
         };
         if (item.Kind == "image" && !string.IsNullOrWhiteSpace(item.ImagePath) && File.Exists(item.ImagePath))
             badge.Child = new Image { Source = GetOrCreateThumbnail(item.ImagePath), Stretch = Stretch.Uniform };
@@ -1612,7 +1547,7 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         });
         textCol.Children.Add(new TextBlock
         {
-            Text = $"{(item.IsRemote ? item.Source : "本机")} · {DFFormat.Bytes(item.ByteCount)}",
+            Text = $"{DFFormat.KindLabel(item.Kind)} · {(item.IsRemote ? item.Source : "本机")}",
             TextTrimming = TextTrimming.CharacterEllipsis,
             FontSize = 11,
             Foreground = DFTheme.Brush("DFTertiaryTextBrush"),
@@ -1638,6 +1573,7 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
 
     private void AttachCardInteractions(Border card, ClipboardItem item)
     {
+        ApplyCardSelection(card, item.Id);
         var itemCopy = item;
         _cardOrder.Attach(card, item.Id, _filteredItems, _listFilterId);
         // A drag must not toggle a check or rebuild its source on pointer down.
@@ -1714,10 +1650,15 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         _inspectorEmpty.Visibility = Visibility.Collapsed;
         _inspectorContent.Visibility = Visibility.Visible;
 
-        _metaSourcePill.Text = item.IsRemote ? $"来自 {item.Source}" : "本机历史";
+        _previewTitle.Text = string.IsNullOrWhiteSpace(item.Title) ? item.FormatLabel : item.Title;
+        _previewTitle.Foreground = DFTheme.Brush("DFPrimaryTextBrush");
+        var source = item.IsRemote ? item.Source : "本机";
+        _metaSourcePill.Text = $"{source} · {DFFormat.RelativeTime(item.CreatedAtMs)}";
         _metaSourcePill.Foreground = DFTheme.Brush("DFSecondaryTextBrush");
-        _metaSizePill.Text = DFFormat.Bytes(item.ByteCount);
-        _metaSizePill.Foreground = DFTheme.Brush("DFSecondaryTextBrush");
+        var size = DFFormat.Bytes(item.ByteCount);
+        _metaSummary.Text = item.Kind == "image" && item.ImageWidth > 0 && item.ImageHeight > 0
+            ? $"{item.FormatLabel} · {item.ImageWidth} × {item.ImageHeight} · {size}"
+            : $"{item.FormatLabel} · {size}";
 
         var image = item.Kind == "image";
         var available = !image || (!string.IsNullOrWhiteSpace(item.ImagePath) && File.Exists(item.ImagePath));
