@@ -151,6 +151,12 @@ public enum LanDiscoveryNetworking {
         return UInt32(bigEndian: addr.s_addr)
     }
 
+    /// A routing hint in the shared 100.64.0.0/10 range, never a proof of identity.
+    public static func isTailscaleIPv4(_ address: String) -> Bool {
+        guard !address.utf8.contains(0), let ip = parseIPv4(address) else { return false }
+        return ip & 0xFFC0_0000 == 0x6440_0000
+    }
+
     public static func formatIPv4(_ hostOrder: UInt32) -> String {
         var addr = in_addr(s_addr: hostOrder.bigEndian)
         var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
@@ -603,6 +609,10 @@ public final class NativeLanScanner {
     }
 
     public func start() {
+        start(directedOnly: false)
+    }
+
+    private func start(directedOnly: Bool) {
         guard !isRunning else { return }
         guard let opened = LanDiscoveryNetworking.openUDPSocket(bindAddress: "0.0.0.0", port: 0, reusePort: false) else {
             onFailure("lan-scanner-socket-failed")
@@ -624,6 +634,7 @@ public final class NativeLanScanner {
         source.resume()
         onReady()
 
+        guard !directedOnly else { return }
         triggerFullScan(token: token)
         refreshTask = Task { @MainActor [weak self] in
             var cycle = 0
@@ -668,6 +679,28 @@ public final class NativeLanScanner {
         fd = -1
         source?.cancel()
         onDevices([])
+    }
+
+    /// Keep this lookup separate from LAN/Bonjour deduplication so a lookup of
+    /// one peer cannot select an unrelated interface, broadcast or sweep a subnet.
+    public static func findTailscaleDevice(local: DeviceID, host: String) async -> DiscoveredDevice? {
+        guard LanDiscoveryNetworking.isTailscaleIPv4(host) else { return nil }
+        let scanner = NativeLanScanner(local: local, enableSubnetSweep: false)
+        var found: DiscoveredDevice?
+        scanner.onDevices = { devices in
+            let matches = devices.filter { $0.discoveryHost == host }
+            found = matches.first { $0.purpose == .main } ?? matches.first
+        }
+        scanner.start(directedOnly: true)
+        defer { scanner.stop() }
+        guard scanner.isRunning else { return nil }
+        for delay in [450, 850, 1200, 1800] {
+            scanner.probeHost(host, force: true)
+            do { try await Task.sleep(for: .milliseconds(delay)) } catch { return nil }
+            // Waiting peers send two replies, presence followed by their main port.
+            if let found { return found }
+        }
+        return nil
     }
 
     /// Sends a bounded `pairRequest` wakeup to a discovered `presence` peer and

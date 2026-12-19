@@ -24,6 +24,15 @@ extension DevicesModel {
         }
     }
 
+    /// Automatic detail refreshes and selection changes are not download requests.
+    func defersClipboardDownload(historyID: UUID) -> Bool {
+        sessions.contains { session in
+            session.isTailscaleRoute && session.clipboardItems.contains {
+                $0.historyID == historyID && $0.hasNonText && !$0.locallyAvailable && !$0.expired
+            }
+        }
+    }
+
     /// nil when no connected peer holds this reference.
     func fetchClipboard(historyID: UUID, allowPreempt: Bool = true) async -> Bool? {
         for session in sessions {

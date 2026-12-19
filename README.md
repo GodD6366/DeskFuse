@@ -24,6 +24,14 @@ DeskFuse 是 macOS 优先的原生桌面协作工具（Swift 6 + SwiftUI）：�
 
 行为以[原生架构与开发方案](docs/v2-native/README.md)、[协议草案](docs/v2-native/PROTOCOL_SPEC.md)和[统一词汇表](docs/v2-native/GLOSSARY.md)为准。v1 历史实现已归档至 `v1-mygo` 分支。
 
+## 通过 Tailscale 跨网控制
+
+1. 两台电脑先连接到同一个可互访的 Tailscale 网络，再打开 DeskFuse。无需在 DeskFuse 里输入 Tailscale 凭据。
+2. 在「设备 → 添加电脑 → Tailscale 跨网连接」查看本机地址。输入对端的 [Tailscale IPv4](https://tailscale.com/docs/concepts/tailscale-ip-addresses)，点「查找」。首次添加需在对端点「允许」，已配对设备可直接点「连接」。
+3. 连接后进入「远程控制」，选择目标电脑和屏幕。键鼠自动跨屏仍按原来的同桌规则判断。找不到设备时，检查两端 Tailscale 访问策略和防火墙是否允许 DeskFuse 在隧道内使用 UDP 47652 发现设备，并通过动态端口建立配对、主连接和数据连接。
+
+开启剪贴板同步后，纯文字自动同步。跨网接收图片、富文本或文件时，先收到内容说明和可用的短文本。Mac 可按 ⌘V 触发下载并粘贴（需要键盘事件权限）。两端也可在剪贴板页点「下载并复制」，Windows 悬浮窗提供同一按钮，下载完成后再粘贴。文件需双方开启文件剪贴板。请保持来源设备在线，内容失效时在来源端重新复制。
+
 ## 对比 macOS 连续互通与 Deskflow
 
 | 功能 | macOS 连续互通 | Deskflow | DeskFuse |

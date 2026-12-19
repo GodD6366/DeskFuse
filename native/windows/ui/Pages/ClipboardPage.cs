@@ -61,6 +61,7 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
     private readonly TextBlock _syncSubtitle = new() { FontSize = 11, TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly TextBlock _countPillText = new() { FontSize = 12, FontWeight = FontWeights.Medium };
     private readonly Button _syncToggleBtn = new();
+    private readonly Button _downloadClipboard = new() { Visibility = Visibility.Collapsed };
     private readonly TextBox _searchBox = new();
     private readonly Grid _filterChipsHost = new() { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) };
     private readonly Button _selectModeBtn = new();
@@ -207,6 +208,15 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         var syncChanged = (_state.ClipboardEnabled, _state.Trusted, _state.Connected, _state.OnlinePeerCount, _state.DisplayPeerName) !=
             (state.ClipboardEnabled, state.Trusted, state.Connected, state.OnlinePeerCount, state.DisplayPeerName);
         syncChanged |= ClipboardPanelFormatting.SyncPeerCount(_state) != ClipboardPanelFormatting.SyncPeerCount(state);
+        if (_state.PendingClipboardId != state.PendingClipboardId)
+        {
+            _downloadClipboard.Visibility = state.PendingClipboardId == 0 ? Visibility.Collapsed : Visibility.Visible;
+            _downloadClipboard.Content = new TextBlock
+            {
+                Text = $"下载并复制 · {state.PendingClipboardLabel}",
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            };
+        }
         _state = state;
         _history = history;
         if (historyChanged && _listFilterId != null && !_history.Lists.Any(list => list.Id == _listFilterId))
@@ -407,8 +417,14 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         midRight.Children.Add(_historyActions);
         Grid.SetColumn(midRight, 1);
         midHeader.Children.Add(midRight);
-        Grid.SetRow(midHeader, 0);
-        midGrid.Children.Add(midHeader);
+        var headerStack = new StackPanel();
+        headerStack.Children.Add(midHeader);
+        _downloadClipboard.Style = DFTheme.Style("DFSecondaryButton");
+        _downloadClipboard.HorizontalAlignment = HorizontalAlignment.Stretch;
+        _downloadClipboard.Margin = new Thickness(14, 0, 14, 10);
+        _downloadClipboard.Click += (_, _) => _shell.Engine.DownloadClipboard(_state.PendingClipboardId);
+        headerStack.Children.Add(_downloadClipboard);
+        midGrid.Children.Add(headerStack);
 
         // Search box row (rounded macOS search field)
         var searchContainer = new Grid { Margin = new Thickness(14, 0, 14, 10) };

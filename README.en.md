@@ -24,6 +24,14 @@ A macOS-first native desktop collaboration app (Swift 6 + SwiftUI): sync clipboa
 
 Behavior is defined by the [native architecture guide](docs/v2-native/README.md), [protocol specification](docs/v2-native/PROTOCOL_SPEC.md), and [domain glossary](docs/v2-native/GLOSSARY.md). The legacy v1 implementation is preserved on the `v1-mygo` branch.
 
+## Remote control over Tailscale
+
+1. Connect both computers to a tailnet that permits communication between them, then open DeskFuse. Sign in through the Tailscale app.
+2. Open **Devices → Add Computer → Tailscale** to find the local address. Enter the other computer’s [Tailscale IPv4 address](https://tailscale.com/docs/concepts/tailscale-ip-addresses) and choose **Find**. Approve first-time pairing on the other computer, or choose **Connect** for a paired computer.
+3. Select the computer and display in **Remote Control**. Automatic pointer crossing still follows the existing same-desk rules. If discovery fails, check that tailnet policies and firewalls allow DeskFuse discovery on UDP 47652 and dynamic ports for pairing, the main session and data transfers within the tunnel.
+
+With clipboard sync enabled, plain text syncs automatically. Images, rich text and files arrive as references with any available inline text. On Mac, press ⌘V to fetch and paste with keyboard event access. On either platform, choose **Download and Copy** on the Clipboard page, then paste when ready. The Windows clipboard panel also offers this action. File clipboard sharing must be enabled on both computers. Keep the source online and copy again if the offer expires.
+
 ## Compared with macOS Continuity and Deskflow
 
 | Feature | macOS Continuity | Deskflow | DeskFuse |

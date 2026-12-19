@@ -3,9 +3,8 @@ import DeskFuseCore
 import Foundation
 
 /// Private pasteboard placeholder for remote clipboard offers whose payload is
-/// still being transferred. Written ONLY under `pasteboardType` (never as plain
-/// text or image), so pressing Paste before transfer finishes can neither paste
-/// the previous clipboard entry nor leak raw metadata text into the target app.
+/// not yet available. The metadata stays private. A mixed offer may also
+/// expose its actual inline text while other representations are pending.
 public struct RemoteClipboardPasteMarker: Equatable, Sendable {
     public static let pasteboardType = "cc.godd.deskfuse.remote-clipboard"
     private static let nsType = NSPasteboard.PasteboardType(pasteboardType)
@@ -46,10 +45,11 @@ public struct RemoteClipboardPasteMarker: Equatable, Sendable {
     }
 
     @MainActor
-    public static func writePlaceholder(payload: Payload, to board: NSPasteboard) -> Int? {
+    public static func writePlaceholder(payload: Payload, to board: NSPasteboard, inlineText: String? = nil) -> Int? {
         guard let encoded = try? JSONEncoder().encode(payload) else { return nil }
         let item = NSPasteboardItem()
         guard item.setData(encoded, forType: nsType) else { return nil }
+        if let inlineText { item.setString(inlineText, forType: .string) }
         board.prepareLocalContents()
         guard board.writeObjects([item]) else { return nil }
         return board.changeCount

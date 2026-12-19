@@ -101,11 +101,14 @@ struct EngineSnapshot {
     std::optional<PendingPairRequest> pendingPairRequest;
     std::vector<DiscoveredDevice> nearbyDevices;
     std::vector<LocalIPv4Interface> localAddresses;
+    std::string tailscaleAddress;
     bool clipboardEnabled = true;
     bool fileShelfEnabled = true;
     bool clipboardFilesEnabled = false;
     std::uint64_t clipboardNoticeRevision = 0;
     std::string clipboardNotice;
+    std::uint64_t pendingClipboardId = 0;
+    std::string pendingClipboardLabel;
     bool inputAllowed = false;
     bool canControl = false;
     bool controlling = false;
@@ -152,6 +155,7 @@ struct EngineCommand {
         disconnect,
         forgetPairing,
         setClipboard,
+        downloadClipboard,
         setInput,
         setAddress,
         controlMac,
@@ -190,6 +194,7 @@ struct EngineCommand {
         requestWallpapers,
         edgeSample,
         refreshDiscovery,
+        probeTailscale,
         pairDiscovered,
         startPairingWindow,
         stopPairingWindow,
@@ -227,6 +232,7 @@ struct EngineCommand {
     std::uint64_t historyCutoffMs = 0;
     std::uint64_t historyRevision = 0;
     std::uint64_t clipboardSerial = 0;
+    std::uint64_t pendingClipboardId = 0;
     std::function<void(int, std::uint64_t, std::uint64_t)> historyCleanupResult;
 };
 
@@ -251,6 +257,7 @@ struct StoredConfig {
     std::vector<DisplayDescriptor> cachedPeerDisplays;
 };
 
+bool isTailscaleIPv4(const std::string& host);
 PeerLinkLocality classifyPeerLinkLocality(const std::string& remoteHost,
                                           const std::vector<LocalIPv4Interface>& localInterfaces);
 
@@ -295,8 +302,20 @@ class Engine {
         bool applied = false;
         bool bulk = false;
         bool persisted = false;
+        bool onDemand = false;
         std::size_t requested = 0;
         std::vector<Uuid> bulkReceipts;
+    };
+    // One local action per pending system clipboard generation. The peer-supplied
+    // UUID alone must never authorize a click on a stale offer or another session.
+    struct PendingClipboard {
+        std::uint64_t id;
+        std::string label;
+        DeviceId peer;
+        Binding binding;
+        Uuid offer;
+        std::uint64_t serial;
+        std::optional<IncomingClip> clip; // File manifests stay in clipboardFiles_.
     };
     struct CollectionSyncOutboundRound {
         std::string round;
@@ -535,6 +554,9 @@ class Engine {
     bool pollMeshSessions(std::uint64_t now);
     void tickMeshSessions(std::uint64_t now);
     void handleKnownPeerSeenOnLan(const DeviceId& sender, const std::string& host);
+    bool shouldDialTailscale(const TrustedPeerRecord& peer) const;
+    bool shouldDialDiscovered(const DiscoveredDevice& device, bool listening) const;
+    void probeTailscalePeer(const TrustedPeerRecord& peer, const std::string& host, std::uint64_t now, bool force = false);
     void syncPrimaryToTrustStore();
     void loadPrimaryFromTrustStore(const DeviceId& peerId);
     void demotePrimaryPeer();
@@ -594,6 +616,13 @@ class Engine {
     std::uint64_t clipboardFilesSerial_ = 0;
     std::filesystem::path clipboardFilesPending_;
     void clipboardNotice(std::string message);
+    void clearPendingClipboard();
+    bool pendingClipboardValid(std::uint64_t now);
+    bool deferClipboard(IncomingClip& job, const Link& link, const Binding& binding, std::size_t total);
+    void downloadClipboard(std::uint64_t id);
+    void acceptClipboardFiles(const FileTransferSnapshot& state);
+    std::optional<PendingClipboard> pendingClipboard_;
+    std::uint64_t nextClipboardId_ = 0;
     bool clipboardFilesAllowed() const;
     void cancelClipboardFiles();
     void announceClipboardFiles();
@@ -639,6 +668,8 @@ class Engine {
     LanDiscoveryService discovery_;
     std::vector<DiscoveredDevice> discoveredDevices_;
     std::vector<LocalIPv4Interface> localAddresses_;
+    std::string tailscaleAddress_;
+    std::uint64_t nextTailscaleProbe_ = 0;
     std::uint64_t lastInterfacePoll_ = 0;
     std::uint64_t networkRefreshAt_ = 0;
     std::set<DeviceId> manuallyDisconnected_;

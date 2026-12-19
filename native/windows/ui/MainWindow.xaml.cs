@@ -584,6 +584,8 @@ public sealed partial class MainWindow : Window, IAppShell
         if (state.ClipboardNoticeRevision > CurrentState.ClipboardNoticeRevision)
             ShowToast(state.ClipboardNotice);
         if (!force && !historyChanged && stateSig == _lastStateSignature &&
+            state.TailscaleAddress == CurrentState.TailscaleAddress &&
+            state.PendingClipboardId == CurrentState.PendingClipboardId &&
             state.Log.LastOrDefault() == CurrentState.Log.LastOrDefault() &&
             state.InputControllerName == CurrentState.InputControllerName &&
             state.ActivePeerKey == CurrentState.ActivePeerKey &&
@@ -1066,6 +1068,33 @@ public sealed partial class MainWindow : Window, IAppShell
         var localEndpointsHost = new StackPanel { Spacing = 6 };
         var noticeHost = new StackPanel { Spacing = 0 };
 
+        var tailscaleLocal = new TextBlock
+        {
+            Foreground = DFTheme.Brush("DFSecondaryTextBrush"), FontSize = 12,
+            TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true,
+        };
+        var tailscaleHost = new TextBox { PlaceholderText = "对端 Tailscale IPv4，例如 100.80.12.34" };
+        var tailscaleFind = new Button { Style = DFTheme.Style("DFSecondaryButton"), Content = "查找", MinHeight = 32 };
+        var tailscaleHint = new TextBlock
+        {
+            Text = "两台电脑需加入同一 Tailscale 网络并打开 DeskFuse。只查找指定地址，无需端口。",
+            Foreground = DFTheme.Brush("DFSecondaryTextBrush"), FontSize = 12, TextWrapping = TextWrapping.Wrap,
+        };
+        var tailscaleRow = new Grid { ColumnSpacing = 8 };
+        tailscaleRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        tailscaleRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(tailscaleFind, 1);
+        tailscaleRow.Children.Add(tailscaleHost);
+        tailscaleRow.Children.Add(tailscaleFind);
+        var tailscaleBody = new StackPanel { Spacing = 8 };
+        tailscaleBody.Children.Add(tailscaleLocal);
+        tailscaleBody.Children.Add(tailscaleRow);
+        tailscaleBody.Children.Add(tailscaleHint);
+        var tailscaleExpander = new Expander
+        {
+            Header = "Tailscale 跨网连接", HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch, Content = tailscaleBody,
+        };
         var hostBox = new TextBox
         {
             PlaceholderText = "对端 IPv4 或主机名",
@@ -1133,7 +1162,7 @@ public sealed partial class MainWindow : Window, IAppShell
 
         var subtitle = new TextBlock
         {
-            Text = "在另一台电脑上打开 DeskFuse 即可发现。加入同一网络后，已配对的电脑会自动互联，无需逐一配对。",
+            Text = "在另一台电脑上打开 DeskFuse。同一局域网内可自动发现，跨网络可通过 Tailscale 查找。",
             FontSize = 12.5,
             Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
             TextWrapping = TextWrapping.Wrap,
@@ -1154,6 +1183,7 @@ public sealed partial class MainWindow : Window, IAppShell
         rootPanel.Children.Add(subtitle);
         rootPanel.Children.Add(statusBar);
         rootPanel.Children.Add(incomingRequestHost);
+        rootPanel.Children.Add(tailscaleExpander);
         rootPanel.Children.Add(nearbyCard);
         rootPanel.Children.Add(manualExpander);
         rootPanel.Children.Add(noticeHost);
@@ -1177,11 +1207,41 @@ public sealed partial class MainWindow : Window, IAppShell
             RequestedTheme = RootGrid.RequestedTheme,
         };
 
+        bool searchingTailscale = false;
+        tailscaleFind.Click += async (_, _) =>
+        {
+            var host = tailscaleHost.Text.Trim();
+            if (!DeviceLinkMediumExtensions.IsTailscaleIPv4(host) || host == CurrentState.TailscaleAddress)
+            {
+                tailscaleHint.Text = "请输入另一台电脑的 Tailscale IPv4（100.64.0.0 至 100.127.255.255）。";
+                return;
+            }
+            searchingTailscale = true;
+            tailscaleHost.IsEnabled = tailscaleFind.IsEnabled = false;
+            tailscaleHint.Text = "正在查找指定电脑…";
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                _engine.ProbeTailscale(host);
+                await Task.Delay(1200);
+                if (_activePairDialog != dialog || !searchingTailscale) return;
+                if (CurrentState.NearbyDevices.Any(d => d.Host == host)) break;
+            }
+            searchingTailscale = false;
+            tailscaleHost.IsEnabled = tailscaleFind.IsEnabled = CurrentState.TailscaleAddress.Length > 0;
+            tailscaleHint.Text = CurrentState.NearbyDevices.Any(d => d.Host == host)
+                ? "在下方选择「添加」或「连接」。连接成功后可打开远程控制。"
+                : "未收到响应。请检查对端地址、Tailscale 访问策略及防火墙是否允许 DeskFuse 的 UDP 47652 和动态 TCP 端口。";
+        };
+
         int initialPeerCount = CurrentState.TotalPeerCount;
         string initialActiveKey = CurrentState.ActivePeerKey;
 
         void RefreshDialog(EngineState st)
         {
+            tailscaleLocal.Text = st.TailscaleAddress.Length > 0
+                ? $"本机 Tailscale IPv4   {st.TailscaleAddress}"
+                : "未检测到本机 Tailscale IPv4，请先连接 Tailscale。";
+            tailscaleHost.IsEnabled = tailscaleFind.IsEnabled = !searchingTailscale && st.TailscaleAddress.Length > 0;
             // Auto-close dialog only when a newly paired peer joins & connects (so adding a 2nd/3rd peer works while already connected).
             bool addedNewPeer = st.TotalPeerCount > initialPeerCount ||
                                 (!string.IsNullOrEmpty(st.ActivePeerKey) &&
@@ -1329,7 +1389,7 @@ public sealed partial class MainWindow : Window, IAppShell
                 });
                 empty.Children.Add(new TextBlock
                 {
-                    Text = "确保两台电脑连接到同一局域网，并都打开了 DeskFuse。",
+                    Text = "请在对端打开 DeskFuse。跨网络时，在上方输入对端的 Tailscale 地址。",
                     FontSize = 12,
                     Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
                     HorizontalAlignment = HorizontalAlignment.Center,
@@ -1355,7 +1415,7 @@ public sealed partial class MainWindow : Window, IAppShell
             }
             else
             {
-                foreach (var dev in st.NearbyDevices)
+                foreach (var dev in st.NearbyDevices.OrderByDescending(d => DeviceLinkMediumExtensions.IsTailscaleIPv4(d.Host)))
                 {
                     var dCopy = dev;
                     var rowGrid = new Grid { ColumnSpacing = 12 };
@@ -1375,7 +1435,9 @@ public sealed partial class MainWindow : Window, IAppShell
                         FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                         Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
                     });
-                    var subLabel = dCopy.Purpose == "pairing" ? "可配对" : "在线 · 可配对";
+                    var trusted = st.Peers.FirstOrDefault(p => p.DeviceKey == dCopy.DeviceKey);
+                    var subLabel = trusted != null ? "已配对" : dCopy.Purpose == "pairing" ? "可配对" : "在线 · 可配对";
+                    if (DeviceLinkMediumExtensions.IsTailscaleIPv4(dCopy.Host)) subLabel = $"Tailscale · {subLabel}";
                     meta.Children.Add(new TextBlock
                     {
                         Text = string.IsNullOrWhiteSpace(dCopy.Host) ? subLabel : $"{subLabel} · {dCopy.Host}",
@@ -1388,14 +1450,23 @@ public sealed partial class MainWindow : Window, IAppShell
                     var addBtn = new Button
                     {
                         Style = DFTheme.Style("DFPrimaryCtaButton"),
-                        Content = "添加",
+                        Content = trusted == null ? "添加" : trusted.Connected ? "已连接" : "连接",
+                        IsEnabled = trusted?.Connected != true && trusted?.Connecting != true,
                         MinHeight = 30,
                         Padding = new Thickness(16, 4, 16, 4),
                         VerticalAlignment = VerticalAlignment.Center,
                     };
                     addBtn.Click += (_, _) =>
                     {
-                        _engine.PairDiscovered(dCopy.DeviceKey);
+                        searchingTailscale = false;
+                        if (trusted != null)
+                        {
+                            _engine.ConnectPeer(trusted.DeviceKey, dCopy.Host);
+                            ShowToast($"正在通过 Tailscale 连接 {trusted.DisplayName}…");
+                            dialog.Hide();
+                            return;
+                        }
+                        _engine.PairDiscovered(DeviceLinkMediumExtensions.IsTailscaleIPv4(dCopy.Host) ? dCopy.Id : dCopy.DeviceKey);
                         ShowToast($"正在向 {dCopy.Name} 发起配对，请在对端点击允许");
                         PollEngine(force: true);
                     };
