@@ -50,6 +50,7 @@ class FileTransfer {
     ~FileTransfer();
     void connect(Binding binding);
     void disconnect();
+    // 成功表示已接受准备任务，文件枚举或校验失败由后续 tick 更新到快照。
     bool send(std::filesystem::path source, std::optional<Uuid> shelfItem = {});
     bool sendMany(const std::vector<std::filesystem::path>& paths, bool clipboard = false,
                   std::optional<Uuid> shelfItem = {});
@@ -69,6 +70,7 @@ class FileTransfer {
     void onWritable(std::uint32_t stream);
     void onClosed(std::uint32_t stream);
     void tick(std::uint64_t now);
+    FileTransferPhase phase() const;
     bool isActiveTransfer() const;
     FileTransferSnapshot snapshot() const;
 

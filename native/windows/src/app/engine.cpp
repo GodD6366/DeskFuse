@@ -494,8 +494,12 @@ SnapResult Engine::previewMovePeer(double dx, double dy,
 }
 
 std::string Engine::historyJson() const {
-    std::lock_guard lock(historyMutex_);
-    return history_.toJson().dump();
+    Json snapshot;
+    {
+        std::lock_guard lock(historyMutex_);
+        snapshot = history_.toJson();
+    }
+    return snapshot.dump();
 }
 
 std::string Engine::historyItemText(const std::string& itemId) const {
@@ -760,14 +764,14 @@ void Engine::run() {
         if (pinnedLink_ && pinnedLink_->failed) closeLink(pinnedLink_, "连接中断");
         if (mainLink_ && mainLink_->failed) recoverMainTransport();
         const auto now = nowMs();
-        if (supportsTransfer() && transfer_.snapshot().phase == FileTransferPhase::preparing) {
-            transfer_.tick(now);
-            if (mainLink_ && !mainLink_->failed) pumpWrites(*mainLink_);
-            ioProgress = true;
-        }
         if (now - lastTick >= 20) {
             lastTick = now;
             tick(now);
+        } else if (supportsTransfer() && transfer_.phase() == FileTransferPhase::preparing) {
+            // 常规 tick 也会推进文件准备，每轮网络轮询只执行一次。
+            transfer_.tick(now);
+            if (mainLink_ && !mainLink_->failed) pumpWrites(*mainLink_);
+            ioProgress = true;
         }
         if (now - lastSnapshot_ >= 150) {
             lastSnapshot_ = now;
@@ -4312,7 +4316,10 @@ bool Engine::handleClipboardFiles(const Bytes& payload) {
 }
 
 void Engine::tickClipboardFiles(std::uint64_t now) {
+    const bool preparing = clipboardFiles_.phase() == FileTransferPhase::preparing;
     clipboardFiles_.tick(now);
+    if (preparing && clipboardFiles_.phase() == FileTransferPhase::failed)
+        clipboardNotice("无法共享复制的文件，请检查文件位置和大小");
     if (clipboardFilesPending_.empty()) return;
     const auto state = clipboardFiles_.snapshot();
     if (state.phase == FileTransferPhase::receiving) return;
@@ -5772,9 +5779,11 @@ bool Engine::hasSnapshotChanges() {
 
 void Engine::updateSnapshot() {
     std::uint64_t histRev = 0;
+    std::string toggledFavoriteId;
     {
         std::lock_guard lock(historyMutex_);
         histRev = history_.revision();
+        toggledFavoriteId = history_.toggledFavoriteId();
     }
     const auto roleState = roleMachine_.roleState(mainActive_, lease_.has_value());
     const std::string peerLabel = config_.peerName.empty() ? "Mac" : config_.peerName;
@@ -5883,6 +5892,7 @@ void Engine::updateSnapshot() {
     snapshot_.pingRttMs = mainActive_ ? pingRttMs_ : -1;
     snapshot_.mainCapabilities = mainActive_ ? mainCapabilities_ : 0;
     snapshot_.historyRevision = histRev;
+    snapshot_.toggledFavoriteId = std::move(toggledFavoriteId);
     snapshot_.localDisplays = localDisplays_;
     snapshot_.peerDisplays = !peerTargets_.empty() ? peerTargets_ : config_.cachedPeerDisplays;
     snapshot_.fileShelfEnabled = config_.fileShelfEnabled;
