@@ -17,6 +17,7 @@ struct MousePageView: View {
     @State private var saving = false
     @State private var recording: MousePhotoModel.Control?
     @State private var primaryEdit: MouseActionIntent?
+    @State private var pendingClear: ScopeClear?
     @State private var appPickerPresented = false
     @State private var wheelPopoverPresented = false
     @State private var activeDockPopover: DockPopover?
@@ -25,6 +26,15 @@ struct MousePageView: View {
     @Namespace private var dockViewNS
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    /// 确认弹窗始终对应用户点菜单时看到的配置范围。
+    private struct ScopeClear {
+        let profileID: UUID?
+        let bundleID: String?
+        let name: String
+        let count: Int
+        let removeApp: Bool
+    }
 
     private enum DockPopover: Hashable {
         case feel
@@ -181,6 +191,32 @@ struct MousePageView: View {
         } message: { _ in
             Text("启用映射后，左键将执行新动作。按住 ⌥ 再点左键，仍可正常点击。")
         }
+        .alert(
+            pendingClear?.removeApp == true ? "移除应用配置？" : "重置按键？",
+            isPresented: Binding(get: { pendingClear != nil }, set: { if !$0 { pendingClear = nil } }),
+            presenting: pendingClear
+        ) { scope in
+            Button(scope.removeApp ? "移除" : "重置", role: .destructive) {
+                Task {
+                    guard editable, profiles.selection == scope.profileID else { return }
+                    if scope.removeApp, let bundleID = scope.bundleID {
+                        await profiles.removeApplication(bundleID)
+                    } else {
+                        await profiles.resetScope(bundleID: scope.bundleID)
+                        hardware.refreshMXRemap()
+                    }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: { scope in
+            if scope.bundleID == nil {
+                Text("将清除 \(scope.count) 项全局按键设置，保留各应用的专属设置。")
+            } else if scope.removeApp {
+                Text("将移除「\(scope.name)」的专属配置，按键改用全局设置。")
+            } else {
+                Text("将清除「\(scope.name)」的 \(scope.count) 项专属设置，保留应用并沿用全局设置。")
+            }
+        }
         .sheet(item: $recording) { control in
             MouseShortcutRecordingSheet(
                 control: control,
@@ -210,16 +246,43 @@ struct MousePageView: View {
     // MARK: - Top Overlay Bar (Device Identity + Wheel Popover + App Scope Switcher)
 
     private var topOverlayBar: some View {
-        HStack(spacing: DFSpace.m) {
-            deviceIdentityCluster
+        HStack(alignment: .top, spacing: DFSpace.m) {
+            VStack(alignment: .leading, spacing: DFSpace.xs) {
+                deviceIdentityCluster.frame(height: 30)
+                HStack(spacing: DFSpace.xs + 2) {
+                    Circle().fill(deviceStatusTone.color).frame(width: 6, height: 6)
+                    Text(deviceStatusLabel).font(DFType.caption).dfSecondaryText().lineLimit(1)
+                }
+                .frame(minHeight: 22)
+            }
             Spacer(minLength: DFSpace.s)
-            HStack(spacing: DFSpace.s) {
-                wheelPopoverButton
-                appScopeCluster
-                overflowMenuButton
+            VStack(alignment: .trailing, spacing: DFSpace.xs) {
+                HStack(spacing: DFSpace.s) {
+                    wheelPopoverButton
+                    appScopeCluster
+                    overflowMenuButton
+                }
+                HStack(spacing: DFSpace.s) {
+                    Text(scopeSummary).font(DFType.caption).dfSecondaryText()
+                    if selectedAppBundleID != nil {
+                        Button("切回全局") {
+                            withMotion(DFMotion.snappy) { selectedAppBundleID = nil }
+                        }
+                        .buttonStyle(.df(.plain, compact: true))
+                    }
+                }
+                .frame(minHeight: 22)
             }
         }
-        .frame(minHeight: 36)
+    }
+
+    private var scopeSummary: String {
+        guard profiles.loaded else { return "正在读取按键配置…" }
+        if selectedAppBundleID != nil {
+            return "专属设置 \(currentScopeMappingCount) 项 · 其余按键沿用全局设置"
+        }
+        if currentScopeMappingCount == 0 { return "点击鼠标图旁的按键标签，设置全局动作" }
+        return "全局设置 \(currentScopeMappingCount) 项 · \(configuredApplications.count) 个应用有专属配置"
     }
 
     private var deviceIdentityCluster: some View {
@@ -245,6 +308,8 @@ struct MousePageView: View {
                             .font(DFType.bodyMedium.weight(.semibold))
                             .foregroundStyle(Color.primary)
                             .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: 210)
                         DFIcon(.chevronDown, size: 12)
                             .dfSecondaryText()
                     }
@@ -273,15 +338,6 @@ struct MousePageView: View {
                 }
             }
 
-            Circle()
-                .fill(deviceStatusTone.color)
-                .frame(width: 6, height: 6)
-
-            Text(deviceStatusLabel)
-                .font(DFType.caption)
-                .dfSecondaryText()
-                .lineLimit(1)
-
             if saving {
                 ProgressView()
                     .controlSize(.small)
@@ -293,7 +349,7 @@ struct MousePageView: View {
     private var deviceStatusTone: DFTone {
         if hardware.mxRecoveryManifest != nil || hardware.mxRemapError != nil || hardware.g502RemapError != nil { return .warning }
         if mouse == nil { return .neutral }
-        if hardware.mxRemapActive || hardware.g502RemapActive || (profiles.standardEnabled && profiles.standardActive) { return .success }
+        if (acceptsMXButtons && hardware.mxRemapActive) || (acceptsG502Buttons && hardware.g502RemapActive) || profiles.standardActive { return .success }
         return .neutral
     }
 
@@ -301,13 +357,13 @@ struct MousePageView: View {
         if mouse == nil {
             return "未检测到外接鼠标 · 可编辑标准按键"
         }
-        if hardware.mxRemapActive {
+        if acceptsMXButtons && hardware.mxRemapActive {
             return "已连接 · 实体键已接管"
         }
-        if hardware.g502RemapActive {
+        if acceptsG502Buttons && hardware.g502RemapActive {
             return "已连接 · 实体键监听中"
         }
-        return "已连接"
+        return profiles.standardActive ? "已连接 · 标准按键映射中" : "已连接"
     }
 
     private var wheelPopoverButton: some View {
@@ -384,18 +440,19 @@ struct MousePageView: View {
                     }
                 }
 
-                if let bundleID = selectedAppBundleID, let info = activeAppInfo {
+                if let info = activeAppInfo {
                     Divider()
-                    Button("移除「\(info.name)」专属配置", role: .destructive) {
-                        Task { await profiles.removeApplication(bundleID) }
-                        withMotion(DFMotion.snappy) { selectedAppBundleID = nil }
+                    Button("移除「\(info.name)」专属配置…", role: .destructive) {
+                        requestScopeClear(removeApp: true)
                     }
+                    .disabled(!editable)
                 }
 
                 Divider()
                 Button("添加应用…") {
                     appPickerPresented = true
                 }
+                .disabled(!editable)
             } label: {
                 HStack(spacing: DFSpace.xs + 2) {
                     if let icon = activeAppInfo?.icon {
@@ -410,6 +467,8 @@ struct MousePageView: View {
                         .font(DFType.detail.weight(.medium))
                         .foregroundStyle(Color.primary)
                         .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: 155)
                     DFIcon(.chevronDown, size: 11)
                         .dfSecondaryText()
                 }
@@ -436,6 +495,7 @@ struct MousePageView: View {
             .menuIndicator(.hidden)
             .fixedSize()
             .accessibilityLabel("应用配置范围")
+            .accessibilityValue(activeAppInfo?.name ?? "所有 App")
 
             Button {
                 appPickerPresented.toggle()
@@ -470,13 +530,20 @@ struct MousePageView: View {
         }
     }
 
+    private func requestScopeClear(removeApp: Bool) {
+        pendingClear = ScopeClear(
+            profileID: profiles.selection,
+            bundleID: selectedAppBundleID,
+            name: activeAppInfo?.name ?? "所有 App",
+            count: currentScopeMappingCount,
+            removeApp: removeApp
+        )
+    }
+
     private var overflowMenuButton: some View {
         Menu {
-            Button("重置当前范围按键") {
-                Task {
-                    await profiles.resetScope(bundleID: selectedAppBundleID)
-                    hardware.refreshMXRemap()
-                }
+            Button(selectedAppBundleID == nil ? "重置全局按键…" : "重置当前应用按键…", role: .destructive) {
+                requestScopeClear(removeApp: false)
             }
             .disabled(!editable || currentScopeMappingCount == 0)
 
@@ -625,11 +692,12 @@ struct MousePageView: View {
 
     private var bottomFloatingDock: some View {
         HStack(spacing: DFSpace.xs) {
-            dockViewSwitcher
-
-            DFVerticalDivider()
-                .frame(height: 18)
-                .padding(.horizontal, DFSpace.xs)
+            if availableModes.count > 1 {
+                dockViewSwitcher
+                DFVerticalDivider()
+                    .frame(height: 18)
+                    .padding(.horizontal, DFSpace.xs)
+            }
 
             if let address = mouse?.address,
                live.supportsFeelControls || mouse?.model == .g502Lightspeed {
