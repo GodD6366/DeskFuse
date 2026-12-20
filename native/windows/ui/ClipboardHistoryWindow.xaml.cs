@@ -203,7 +203,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
         _ctrlHeld = false;
         if (resume)
         {
-            ValidateActiveFilter();
+            resume = ValidateActiveFilter();
         }
         else
         {
@@ -278,9 +278,9 @@ internal sealed partial class ClipboardHistoryWindow : Window
         _history = history;
         if (!changed) return;
         if (!_visible) return;
-        ValidateActiveFilter();
+        bool preserveSelection = ValidateActiveFilter();
         RebuildFilterTabs();
-        RebuildCards(preserveSelection: true);
+        RebuildCards(preserveSelection);
         RebuildFooterAndPeerPills();
     }
 
@@ -432,11 +432,14 @@ internal sealed partial class ClipboardHistoryWindow : Window
     private void SelectFilter(Filter next)
     {
         if (_activeFilter.Key == next.Key) return;
-        _isDockScrollingToStart = false;
-        DismissHoverPreview(suppressPointer: true);
-        _batch.Clear();
         _activeFilter = next;
         RebuildFilterTabs();
+        RefreshFilterResults();
+    }
+
+    private void RefreshFilterResults()
+    {
+        DismissHoverPreview(suppressPointer: true);
         RebuildCards(preserveSelection: false);
         RebuildFooterAndPeerPills();
         if (_previewWindow?.IsVisible == true)
@@ -448,34 +451,27 @@ internal sealed partial class ClipboardHistoryWindow : Window
         }
     }
 
-    private void ValidateActiveFilter()
+    private bool ValidateActiveFilter()
     {
         if (_activeFilter.ListId is not null && !_history.Lists.Any(l => l.Id == _activeFilter.ListId))
         {
             _activeFilter = AllFilter;
+            return false;
         }
+        return true;
     }
 
     private void OnSearchTextChanged(TextBox source)
     {
-        if (_syncingSearch) return;
-        _isDockScrollingToStart = false;
-        DismissHoverPreview(suppressPointer: true);
-        _cardLimit = CardPageSize;
-        _batch.Clear();
-        _query = source.Text ?? "";
-        SyncSearchBoxesFromQuery(except: source);
-        UpdateSearchDecorations();
-        RebuildCards(preserveSelection: true);
-        RebuildFooterAndPeerPills();
+        if (_syncingSearch || source.Text == _query) return;
+        SetQueryInternal(source.Text ?? "", source);
+        RefreshFilterResults();
     }
 
-    private void SetQueryInternal(string value)
+    private void SetQueryInternal(string value, TextBox? source = null)
     {
-        _cardLimit = CardPageSize;
-        _batch.Clear();
         _query = value;
-        SyncSearchBoxesFromQuery();
+        SyncSearchBoxesFromQuery(except: source);
         UpdateSearchDecorations();
     }
 
@@ -495,12 +491,15 @@ internal sealed partial class ClipboardHistoryWindow : Window
         }
     }
 
-    private void ClearSearch()
+    private void ClearSearch(bool clearFilter = false)
     {
-        DismissHoverPreview(suppressPointer: true);
+        if (clearFilter)
+        {
+            _activeFilter = AllFilter;
+            RebuildFilterTabs();
+        }
         SetQueryInternal("");
-        RebuildCards(preserveSelection: true);
-        RebuildFooterAndPeerPills();
+        RefreshFilterResults();
         FocusPanelSink();
     }
 
