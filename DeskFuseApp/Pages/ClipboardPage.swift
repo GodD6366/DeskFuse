@@ -593,6 +593,7 @@ struct ClipboardPageView: View {
                         .historyInfiniteScroll(model.nextPage, load: model.loadNextPage)
                     }
                 }
+                .id(model.loadedSearch)
                 .scrollIndicators(.never)
                 .animation(reduceMotion ? nil : DFMotion.settle, value: presentation)
             }
