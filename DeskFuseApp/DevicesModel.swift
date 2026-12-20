@@ -1094,7 +1094,10 @@ final class DevicesModel: ObservableObject {
     }
 
     func clipboardSyncStateChanged() {
-        runtime?.updateClipboardSyncDeviceCount(sessions.count(where: \.clipboardSyncActive))
+        runtime?.updateClipboardSyncDeviceCount(
+            sessions.count(where: \.clipboardSyncActive),
+            paused: sessions.count { $0.mainActive && $0.clipboardSyncPaused }
+        )
     }
 
     func createSession(_ peer: TrustedPeer) -> DevicesPeerSession? {

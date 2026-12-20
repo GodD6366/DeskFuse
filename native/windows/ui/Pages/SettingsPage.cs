@@ -63,6 +63,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
     public void UpdateState(EngineState state, ClipboardHistoryData history)
     {
         var peerChanged = _state.ActivePeerKey != state.ActivePeerKey || _state.DisplayPeerName != state.DisplayPeerName ||
+            _state.Trusted != state.Trusted || _state.PeerFingerprint != state.PeerFingerprint ||
             _state.ClipboardEnabled != state.ClipboardEnabled || _state.ClipboardFilesEnabled != state.ClipboardFilesEnabled;
         var refresh = _tab switch
         {
@@ -70,7 +71,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
                 _state.InputRoleState != state.InputRoleState || _state.ScreenCrossingEnabled != state.ScreenCrossingEnabled ||
                 !ReferenceEquals(_history, history),
             SettingsTab.Permissions => peerChanged || _state.InputAllowed != state.InputAllowed ||
-                _state.Connected != state.Connected || _state.Trusted != state.Trusted ||
+                _state.Connected != state.Connected ||
                 _state.DiscoveryReady != state.DiscoveryReady || _state.TotalPeerCount != state.TotalPeerCount,
             SettingsTab.About => _state.LocalDeviceName != state.LocalDeviceName || _state.DataDirectory != state.DataDirectory,
             _ => false,
@@ -123,7 +124,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         _ => "通用",
     };
 
-    private Expander Disclosure(string title, string summary, bool expanded, Action<bool> save, UIElement body)
+    private Expander Disclosure(DFIconKind icon, string title, string summary, bool expanded, Action<bool> save, UIElement body)
     {
         var header = new StackPanel { Spacing = 2 };
         header.Children.Add(new TextBlock
@@ -134,9 +135,15 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         {
             Text = summary, FontSize = 12, Foreground = DFTheme.Brush("DFSecondaryTextBrush"), TextWrapping = TextWrapping.Wrap,
         });
+        var label = new Grid { ColumnSpacing = 10 };
+        label.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        label.ColumnDefinitions.Add(new ColumnDefinition());
+        label.Children.Add(DFIcons.Make(icon, 16, DFTheme.Brush("DFSecondaryTextBrush")));
+        Grid.SetColumn(header, 1);
+        label.Children.Add(header);
         var section = new Expander
         {
-            Header = header, Content = body, IsExpanded = expanded, CornerRadius = new CornerRadius(14),
+            Header = label, Content = body, IsExpanded = expanded, CornerRadius = new CornerRadius(14),
             HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
         };
         section.Expanding += (_, _) => save(true);
@@ -213,7 +220,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
             MakeSettingRow("保持唤醒", "控制时包括共享键鼠的控制端和被控端。仅阻止自动休眠，退出应用即解除。", awake),
         }));
 
-        BuildToolsAndHistory();
+        BuildHistory();
         var roleSummary = _state.InputRoleState switch
         {
             "activeController" => "当前为主控端（边缘跨屏" + (_state.ScreenCrossingEnabled ? "已开启" : "已暂停") + "）",
@@ -241,8 +248,9 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
             MakeSettingRow("远程控制", "查看可用屏幕和应用。", OpenPage("查看屏幕与应用", NavPage.RemoteControl)),
             MakeSettingRow("局域网传输", "管理文件传输与手机扫码快传。", OpenPage("打开传输", NavPage.Files)),
         });
-        _contentStack.Children.Add(Disclosure("功能管理", "剪贴板、键鼠共享、远程控制与局域网传输",
+        _contentStack.Children.Add(Disclosure(DFIconKind.Settings, "功能管理", "剪贴板、键鼠共享、远程控制与局域网传输",
             _featuresExpanded, value => _featuresExpanded = value, features));
+        BuildTools();
     }
 
     private Button OpenPage(string title, NavPage page)
@@ -273,10 +281,16 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         var files = MakeSwitch(_state.ClipboardFilesEnabled, on => _shell.Engine.SetClipboardFilesEnabled(peer, on));
         files.IsEnabled = _state.ClipboardEnabled && !string.IsNullOrEmpty(peer);
         AutomationProperties.SetName(files, "跨设备复制文件");
+        var deviceActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        deviceActions.Children.Add(_state.Connected
+            ? DFTheme.MakeStatusPill("已连接", "DFSuccessBrush", "DFSuccessSoftBrush", "DFSuccessBrush")
+            : DFTheme.MakeStatusPill(_state.Trusted ? "未连接" : "未配对", "DFSecondaryTextBrush", "DFSubtleSurfaceBrush", "DFSecondaryTextBrush"));
+        deviceActions.Children.Add(OpenPage("管理设备", NavPage.Devices));
         _contentStack.Children.Add(MakeSection("设备与网络", new UIElement[]
         {
-            MakeSettingRow("已配对的电脑", _state.Trusted ? $"已信任 {Math.Max(1, _state.TotalPeerCount)} 台电脑。可在设备页解除配对。" :
-                "仅与允许加入网络的电脑共享。", OpenPage("管理设备", NavPage.Devices)),
+            MakeSettingRow(_state.Trusted ? _state.DisplayPeerName : "配对电脑",
+                _state.Trusted ? $"已信任 {Math.Max(1, _state.TotalPeerCount)} 台电脑，可在设备页切换或解除配对。" :
+                "配对后可设置与这台电脑共享的内容。", deviceActions),
             MakeSettingRow("局域网发现", _state.DiscoveryReady ? "发现服务已就绪。" : "发现服务尚未就绪，可在设备页检查连接。",
                 DFTheme.MakeStatusPill(_state.DiscoveryReady ? "就绪" : "未就绪",
                     _state.DiscoveryReady ? "DFSuccessBrush" : "DFWarningBrush",
@@ -285,25 +299,39 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         }));
         _contentStack.Children.Add(MakeSection("共享与控制", new UIElement[]
         {
-            MakeSettingRow("剪贴板同步", ClipboardScope, ClipboardSwitch()),
+            MakeSettingRow("剪贴板同步", _state.Trusted ? "与当前电脑同步复制的文本和图片。" : "请先配对设备。", ClipboardSwitch()),
             MakeSettingRow("跨设备复制文件", string.IsNullOrEmpty(peer) ? "请先配对设备。" :
-                $"开启剪贴板同步后，与「{_state.DisplayPeerName}」共享复制的本机文件和文件夹。接收完成后可粘贴，缓存上限 1 GiB。", files),
+                !_state.ClipboardEnabled ? "请先开启剪贴板同步。" :
+                "共享复制的本机文件和文件夹，接收完成后可粘贴。缓存上限 1 GiB。", files),
             MakeSettingRow("接受键鼠控制", !_state.Connected ? "尚未连接电脑。" :
                 _state.InputAllowed ? "当前允许对端控制本机键鼠。" : "当前未接受对端键鼠控制。", OpenPage("管理键鼠共享", NavPage.Input)),
         }));
     }
 
-    private void BuildToolsAndHistory()
+    private void BuildHistory()
     {
         var clearBtn = new Button { Style = DFTheme.Style("DFDangerButton"), Content = "清理剪贴板历史", MinHeight = 30 };
         clearBtn.Click += async (_, _) => await _shell.ConfirmHistoryCleanupAsync(XamlRoot);
 
-        var policy = new Button { Style = DFTheme.Style("DFSecondaryButton"), Content = "管理…" };
+        var policy = new Button { Style = DFTheme.Style("DFSecondaryButton"), Content = "设置保留与识别…" };
         policy.Click += ShowHistoryPolicy;
         var days = _shell.HistoryDays == 0 ? "不限天数" : $"保留 {_shell.HistoryDays} 天";
         var capacity = _shell.HistoryCapacityMiB == 0 ? "不限容量" : $"{_shell.HistoryCapacityMiB} MiB";
         var ocr = _shell.ImageOcrEnabled ? "已开启图片文字搜索" : "未开启图片文字搜索";
 
+        var history = MakeRows(new UIElement[]
+        {
+            MakeValueRow("历史记录总数", $"{_history.Counts.Total:N0} 条（文字 {_history.Counts.Text} · 图片 {_history.Counts.Image} · 链接 {_history.Counts.Link}）"),
+            MakeValueRow("收藏与列表", $"已收藏 {_history.Counts.Favorite} 条 · 自定义列表 {_history.Lists.Count} 个"),
+            MakeSettingRow("历史保留与图片识别", $"{days} · {capacity} · {ocr}", policy),
+            MakeSettingRow("清理本地历史缓存", "释放历史磁盘空间，不会删除已收藏或列表中的条目。", clearBtn),
+        });
+        _contentStack.Children.Add(Disclosure(DFIconKind.Clipboard, "剪贴板历史", $"{_history.Counts.Total:N0} 条 · {days} · {capacity}",
+            _historyExpanded, value => _historyExpanded = value, history));
+    }
+
+    private void BuildTools()
+    {
         var shortcutError = new TextBlock
         {
             Foreground = DFTheme.Brush("DFWarningBrush"),
@@ -363,15 +391,6 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
             tools,
             MakeSettingRow("文件暂存抽屉", "拖动文件时晃动鼠标即可打开。", shelfToggle),
         }));
-        var history = MakeRows(new UIElement[]
-        {
-            MakeValueRow("历史记录总数", $"{_history.Counts.Total:N0} 条（文字 {_history.Counts.Text} · 图片 {_history.Counts.Image} · 链接 {_history.Counts.Link}）"),
-            MakeValueRow("收藏与列表", $"已收藏 {_history.Counts.Favorite} 条 · 自定义列表 {_history.Lists.Count} 个"),
-            MakeSettingRow("历史保留与图片识别", $"{days} · {capacity} · {ocr}", policy),
-            MakeSettingRow("清理本地历史缓存", "释放历史磁盘空间，不会删除已收藏或列表中的条目。", clearBtn),
-        });
-        _contentStack.Children.Add(Disclosure("剪贴板历史", $"{_history.Counts.Total:N0} 条 · {days} · {capacity}",
-            _historyExpanded, value => _historyExpanded = value, history));
     }
 
     private async void ShowHistoryPolicy(object sender, RoutedEventArgs args)
@@ -533,9 +552,6 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         openLogBtn.Click += (_, _) => _shell.OpenFolderInExplorer(_state.DataDirectory);
         actionsRow.Children.Add(copyLogBtn);
         actionsRow.Children.Add(openLogBtn);
-        var exportBtn = new Button { Style = DFTheme.Style("DFSecondaryButton"), Content = "导出诊断日志" };
-        exportBtn.Click += (_, _) => ExportLogs(XamlRoot);
-        actionsRow.Children.Add(exportBtn);
         _logText = new TextBlock
         {
             Text = LogContent(_state), FontFamily = new FontFamily("Cascadia Mono, Consolas, Courier New"),
@@ -562,7 +578,10 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
             CornerRadius = new CornerRadius(16),
             Padding = new Thickness(24),
         };
-        var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16, VerticalAlignment = VerticalAlignment.Center };
+        var row = new Grid { ColumnSpacing = 16, VerticalAlignment = VerticalAlignment.Center };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition());
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.Children.Add(new Image
         {
             Width = 54,
@@ -579,10 +598,15 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         var version = _shell.Updates.GetSnapshot().CurrentRelease;
         txt.Children.Add(new TextBlock
         {
-            Text = $"版本 {version.DisplayLabel}", FontSize = 12, IsTextSelectionEnabled = true,
+            Text = $"版本 {version.DisplayLabel}", FontSize = 12, IsTextSelectionEnabled = true, TextWrapping = TextWrapping.Wrap,
             Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
         });
+        Grid.SetColumn(txt, 1);
         row.Children.Add(txt);
+        var links = new Button { Content = "支持链接", Style = DFTheme.Style("DFGlassPillButton"), VerticalAlignment = VerticalAlignment.Center };
+        links.Click += (_, _) => _shell.ShowSupportLinks(links);
+        Grid.SetColumn(links, 2);
+        row.Children.Add(links);
         hero.Child = row;
         _contentStack.Children.Add(hero);
         _updateSection = new Border { Child = BuildUpdateSection() };
@@ -590,14 +614,15 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
 
         var feedback = new Button { Content = "反馈问题…", Style = DFTheme.Style("DFGlassPillButton") };
         feedback.Click += (_, _) => DeskFuseSupport.OpenFeedback(_shell);
-        var links = new Button { Content = "更多链接", Style = DFTheme.Style("DFGlassPillButton") };
-        links.Click += (_, _) => _shell.ShowSupportLinks(links);
+        var exportBtn = new Button { Style = DFTheme.Style("DFSecondaryButton"), Content = "导出诊断日志…" };
+        exportBtn.Click += (_, _) => ExportLogs(XamlRoot);
         _contentStack.Children.Add(MakeSection("帮助与诊断", new UIElement[]
         {
-            MakeSettingRow("反馈问题", "打开 GitHub 问题页面。诊断日志可在下方单独导出。", feedback),
-            MakeSettingRow("官方网站与支持", "", links),
-            Disclosure("诊断日志", "最多保留 7 天，自动清理过期日志。可按时段导出 ZIP。", _logsExpanded, value => _logsExpanded = value, BuildLogs()),
+            MakeSettingRow("反馈问题", "打开 GitHub 问题页面。", feedback),
+            MakeSettingRow("诊断日志", "日志最多保留 7 天，可按时段导出 ZIP。", exportBtn),
         }));
+        _contentStack.Children.Add(Disclosure(DFIconKind.Terminal, "最近运行日志", "查看、复制日志或打开日志目录",
+            _logsExpanded, value => _logsExpanded = value, BuildLogs()));
 
         // This Windows device info
         var openDirBtn = new Button { Style = DFTheme.Style("DFSecondaryButton"), Content = "打开目录", MinHeight = 28, Padding = new Thickness(10, 4, 10, 4), FontSize = 12 };
@@ -609,7 +634,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
             MakeValueRow("系统架构", $"{Environment.OSVersion.VersionString} · x64"),
             MakeSettingRow("本地数据目录", _state.DataDirectory, openDirBtn, monoDetail: true),
         }));
-        _contentStack.Children.Add(Disclosure("协议与兼容性", "连接方式与远程控制支持范围", _compatibilityExpanded,
+        _contentStack.Children.Add(Disclosure(DFIconKind.Shield, "协议与兼容性", "连接方式与远程控制支持范围", _compatibilityExpanded,
             value => _compatibilityExpanded = value, MakeRows(new UIElement[]
             {
                 MakeValueRow("传输与安全", "TLS 1.3 · 双向证书互信 · 主动连接优先 QUIC，可回退 TCP"),
@@ -790,6 +815,23 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         control.VerticalAlignment = VerticalAlignment.Center;
         Grid.SetColumn(control, 1);
         grid.Children.Add(control);
+        if (control is StackPanel)
+        {
+            // Keep grouped actions together without squeezing the description into a narrow strip.
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            grid.SizeChanged += (_, args) =>
+            {
+                var stack = args.NewSize.Width < 500;
+                if (stack == (Grid.GetRow(control) == 1)) return;
+                Grid.SetColumnSpan(left, stack ? 2 : 1);
+                Grid.SetRow(control, stack ? 1 : 0);
+                Grid.SetColumn(control, stack ? 0 : 1);
+                Grid.SetColumnSpan(control, stack ? 2 : 1);
+                control.HorizontalAlignment = stack ? HorizontalAlignment.Left : HorizontalAlignment.Stretch;
+                grid.RowSpacing = stack ? 8 : 0;
+            };
+        }
         return grid;
     }
 

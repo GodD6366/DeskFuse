@@ -62,135 +62,166 @@ struct InputPageView: View {
     }
 
     private var receiverOrWaitingView: some View {
-        ZStack(alignment: .topTrailing) {
-            GeometryReader { proxy in
-                ScrollView {
-                    VStack(spacing: DFSpace.l) {
+        GeometryReader { proxy in
+            ScrollView {
+                VStack(spacing: DFSpace.l) {
+                    switch model.inputRoleState {
+                    case let .controlled(controllerFP):
+                        controlledStage(controllerFP: controllerFP, paused: false)
+                    case let .controlledPaused(controllerFP):
+                        controlledStage(controllerFP: controllerFP, paused: true)
+                    case .controllerSuspended, .waitingForController, .activeController:
+                        InputWifiIdentityPill(model: model)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
                         VStack(spacing: DFSpace.l) {
-                            switch model.inputRoleState {
-                            case let .controlled(controllerFP):
-                                controlledStage(controllerFP: controllerFP, paused: false)
-                            case let .controlledPaused(controllerFP):
-                                controlledStage(controllerFP: controllerFP, paused: true)
-                            case .controllerSuspended, .waitingForController, .activeController:
-                                waitingStage
-                            }
-
+                            waitingStage
                             receiverActionButtons
                         }
                         .padding(.horizontal, DFSpace.xxl)
                         .padding(.vertical, DFSpace.xl)
                         .frame(maxWidth: 580)
                         .dfGlassBlock(cornerRadius: DFRadius.glassShell)
-
-                        if case .controlled = model.inputRoleState {
-                            ReceiverAccessibilityBanner(openPermissions: openPermissions)
-                                .frame(maxWidth: 580)
-                        }
-
-                        if let error = model.inputError ?? model.sessions.compactMap(\.inputError).first {
-                            inputErrorBanner(error)
-                                .frame(maxWidth: 580)
-                                .transition(.opacity.combined(with: .move(edge: .top)))
-                        }
+                        .frame(maxHeight: .infinity)
                     }
-                    .frame(maxWidth: .infinity, minHeight: proxy.size.height, alignment: .center)
-                    .padding(.horizontal, DFMetrics.pageInset)
-                    .padding(.top, DFSpace.s)
-                    .padding(.bottom, DFSpace.xxxl + DFSpace.l)
-                }
-                .scrollIndicators(.never)
-            }
 
-            InputWifiIdentityPill(model: model)
-                .padding(.top, DFSpace.m)
-                .padding(.trailing, DFMetrics.pageInset)
+                    if let error = model.inputError ?? model.sessions.compactMap(\.inputError).first {
+                        inputErrorBanner(error)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+                }
+                .padding(.horizontal, DFMetrics.pageInset)
+                .padding(.top, DFSpace.s)
+                .padding(.bottom, DFMetrics.pageInset)
+                .frame(maxWidth: .infinity, minHeight: proxy.size.height)
+            }
+            .scrollIndicators(.never)
         }
     }
 
     private func controlledStage(controllerFP: String, paused: Bool) -> some View {
-        let controllerName = deviceDisplayName(for: controllerFP)
         let session = model.sessionForFingerprint(controllerFP)
-        let iface = session?.activeInterfaceNames.first(where: { !NativeNetworkInterfaces.isSystemVirtualInterface($0) })
-        let active = (session?.mainActive == true) && !paused
-        let medium = DeviceLinkMedium.resolve(kind: session?.activeRouteDisplayKind, interfaceName: iface, active: active)
+        let connected = session?.mainActive == true
+        let receiving = connected && !paused && session?.inputLeaseActive == true
+        let status: (title: String, tone: DFTone, hint: String)
+        if paused {
+            status = ("已暂停接收", .warning, "可恢复接收，或改用本机的键鼠控制其他电脑。")
+        } else if receiving {
+            status = ("正在接收键鼠", .success, "沿原路移回鼠标即可返回主控端。要切换主控，请先暂停接收。")
+        } else if connected {
+            status = ("等待鼠标移入", .accent, "从主控端将鼠标移过相接的屏幕边缘，即可操作这台 Mac。")
+        } else {
+            status = ("等待主控连接", .neutral, "请确认主控端已打开 DeskFuse，也可以在设备页重新连接。")
+        }
+        let shape = RoundedRectangle(cornerRadius: DFRadius.glassInner, style: .continuous)
 
         return VStack(spacing: DFSpace.l) {
-            GeometryReader { geometry in
-                let w = geometry.size.width
-                let h = geometry.size.height
-                let midY = h * 0.5
-                let offset = min(160, max(112, w * 0.24))
-                let leftPos = CGPoint(x: w * 0.5 - offset, y: midY)
-                let rightPos = CGPoint(x: w * 0.5 + offset, y: midY)
-                let segment = DeviceLinkSegment(
-                    id: "controlled-link",
-                    from: CGPoint(x: leftPos.x + 52, y: midY - 10),
-                    to: CGPoint(x: rightPos.x - 54, y: midY - 10),
-                    medium: medium,
-                    badgeText: paused ? "已关闭控制" : medium.label,
-                    directional: true,
-                    rttMilliseconds: active ? session?.controlRoundTripMilliseconds : nil
-                )
-
-                ZStack(alignment: .topLeading) {
-                    DeviceLinkCanvasView(segments: [segment])
-                        .frame(width: w, height: h)
-
-                    VStack(spacing: 6) {
-                        DeviceProductIconView(displayName: controllerName, size: 92)
-                            .frame(height: 96)
-                        Text(controllerName)
-                            .font(DFType.caption.weight(.medium))
-                            .dfSecondaryText()
-                            .lineLimit(1)
-                    }
-                    .frame(width: 148)
-                    .position(leftPos)
-
-                    VStack(spacing: 6) {
-                        ZStack {
-                            if !paused {
-                                Circle()
-                                    .fill(
-                                        RadialGradient(
-                                            colors: [
-                                                DFPalette.success.opacity(scheme == .dark ? 0.16 : 0.10),
-                                                Color.clear,
-                                            ],
-                                            center: .center,
-                                            startRadius: 12,
-                                            endRadius: 72
-                                        )
-                                    )
-                                    .frame(width: 136, height: 136)
-                            }
-                            DeviceProductIconView(
-                                displayName: DevicesModel.localDeviceName(),
-                                modelIdentifier: DeviceProductIconResolver.localModelIdentifier,
-                                size: 92,
-                                statusTint: paused ? nil : DFPalette.success
-                            )
-                        }
-                        .frame(height: 96)
-                        Text(DevicesModel.localDeviceName())
-                            .font(DFType.caption.weight(.medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                    }
-                    .frame(width: 148)
-                    .position(rightPos)
+            HStack(spacing: DFSpace.m) {
+                Circle()
+                    .fill(status.tone.color)
+                    .frame(width: 9, height: 9)
+                    .padding(DFSpace.xs)
+                    .background(status.tone.softFill, in: Circle())
+                    .accessibilityHidden(true)
+                Text(status.title).font(DFType.pageTitle)
+                Spacer(minLength: DFSpace.s)
+                HStack(spacing: DFSpace.s) {
+                    Text("当前场景").font(DFType.detail).dfSecondaryText()
+                    InputWifiIdentityPill(model: model)
                 }
+                receiverActionButtons
             }
-            .frame(height: 156)
-            .frame(maxWidth: 600)
 
-            VStack(spacing: DFSpace.s) {
-                Text(receiverTitle)
-                    .font(DFType.pageTitle)
-                DFStatusPill(text: receiverCompactStatus, tone: receiverPillTone)
+            if !paused {
+                ReceiverAccessibilityBanner(openPermissions: openPermissions)
             }
+
+            VStack(spacing: 0) {
+                receiverDiagram(controllerName: deviceDisplayName(for: controllerFP), session: session, receiving: receiving)
+                    .frame(maxWidth: 820)
+                    .frame(maxWidth: .infinity, minHeight: 312, maxHeight: .infinity)
+                    .background(DFDotGrid().allowsHitTesting(false))
+                DFGlassDivider()
+                HStack(spacing: DFSpace.s) {
+                    DFIcon(.info, size: 14).dfSecondaryText()
+                    Text(status.hint)
+                        .font(DFType.detail).dfSecondaryText()
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: DFSpace.s)
+                    Button("管理设备") { navigate(.devices) }
+                        .buttonStyle(.dfGlassSecondary(compact: true))
+                }
+                .padding(.horizontal, DFMetrics.cardPadding)
+                .padding(.vertical, DFSpace.m)
+                .background(DFPalette.glassBlockFill(scheme).opacity(0.55))
+            }
+            .background(DFPalette.glassCanvasWell(scheme))
+            .clipShape(shape)
+            .overlay { shape.strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline) }
         }
+    }
+
+    private func receiverDiagram(controllerName: String, session: DevicesPeerSession?, receiving: Bool) -> some View {
+        let iface = session?.activeInterfaceNames.first { !NativeNetworkInterfaces.isSystemVirtualInterface($0) }
+        let medium = DeviceLinkMedium.resolve(kind: session?.activeRouteDisplayKind, interfaceName: iface, active: session?.mainActive == true)
+        let rtt = session?.controlRoundTripMilliseconds
+        let latency = rtt.map { $0 == 0 ? "<1 ms" : "\($0) ms" }
+        let linkLabel = latency.map { "\(medium.label) · \($0)" } ?? medium.label
+
+        return GeometryReader { proxy in
+            let width = proxy.size.width
+            let iconSize = min(172, width * 0.22)
+            let columnWidth = width * 0.44
+            let inset = (columnWidth + iconSize) / 2 + DFSpace.s
+            let y = iconSize / 2
+            // 只有实际接收输入时才显示流动方向，暂停时仍可查看真实连接介质。
+            let segment = DeviceLinkSegment(
+                id: "controlled-link",
+                from: CGPoint(x: inset, y: y),
+                to: CGPoint(x: width - inset, y: y),
+                medium: receiving ? medium : .offline,
+                directional: receiving,
+                curveSign: 0,
+                rttMilliseconds: rtt
+            )
+            HStack(spacing: 0) {
+                receiverDevice(name: controllerName, local: false, size: iconSize)
+                    .frame(width: columnWidth)
+                Spacer(minLength: 0)
+                receiverDevice(name: DevicesModel.localDeviceName(), local: true, size: iconSize)
+                    .frame(width: columnWidth)
+            }
+            .background(alignment: .top) {
+                ZStack {
+                    DeviceLinkCanvasView(segments: [segment], showsBadges: false)
+                    DeviceLinkBadge(text: linkLabel, icon: medium.icon, tint: segment.tint, active: receiving)
+                        .accessibilityLabel("连接方式 \(linkLabel)")
+                }
+                .frame(height: iconSize)
+            }
+            .frame(maxHeight: .infinity)
+        }
+    }
+
+    private func receiverDevice(name: String, local: Bool, size: CGFloat) -> some View {
+        VStack(spacing: DFSpace.s) {
+            DeviceProductIconView(displayName: name,
+                                  modelIdentifier: local ? DeviceProductIconResolver.localModelIdentifier : nil,
+                                  size: size)
+                .accessibilityHidden(true)
+            Text(name)
+                .font(DFType.title)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            HStack(spacing: DFSpace.xs + 2) {
+                DFIcon(local ? .monitor : .keyboard, size: 14)
+                Text(local ? "接收端 · 本机" : "主控端").font(DFType.detail.weight(.medium))
+            }
+            .foregroundStyle(local ? DFPalette.accent : DFPalette.secondaryText(scheme))
+            .padding(.horizontal, DFSpace.m)
+            .frame(height: DFMetrics.compactControlHeight)
+            .background(local ? DFPalette.accentSoft : DFPalette.glassStagePillFill(scheme), in: Capsule())
+        }
+        .accessibilityElement(children: .combine)
     }
 
     private var waitingStage: some View {
@@ -217,18 +248,14 @@ struct InputPageView: View {
             }
 
             VStack(spacing: DFSpace.s) {
-                Text(receiverTitle)
+                Text(waitingTitle)
                     .font(DFType.pageTitle)
-                DFStatusPill(text: receiverCompactStatus, tone: receiverPillTone)
-                if let envMessage = receiverEnvironmentHint {
-                    Text(envMessage)
-                        .font(DFType.caption)
-                        .dfSecondaryText()
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 420)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.top, DFSpace.xxs)
-                }
+                Text(waitingHint)
+                    .font(DFType.detail)
+                    .dfSecondaryText()
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 420)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
@@ -237,88 +264,59 @@ struct InputPageView: View {
     private var receiverActionButtons: some View {
         switch model.inputRoleState {
         case .controlled:
-            Button("关闭控制") {
+            Button("暂停接收键鼠") {
                 model.closeIncomingInputControl()
             }
             .buttonStyle(.dfGlassSecondary)
         case .controlledPaused:
             HStack(spacing: DFSpace.s) {
-                DFGlassPrimaryActionPill("恢复被控", keycap: nil) {
+                DFGlassPrimaryActionPill("恢复接收键鼠", keycap: nil) {
                     model.resumeIncomingInputControl()
                     PermissionCoordinator.shared.ensurePermissions(.inputReceiver)
                 }
-                Button("改由这台 Mac 主控") {
-                    model.enableAsInputController()
-                    PermissionCoordinator.shared.ensurePermissions(
-                        .inputController,
-                        onGrantedLater: { [weak model] in model?.autoEnableCrossingIfReady() }
-                    )
+                Button("改由本机主控", action: enableController)
+                    .buttonStyle(.dfGlassSecondary)
+            }
+        case .controllerSuspended:
+            DFGlassPrimaryActionPill("恢复本机主控", keycap: nil, action: enableController)
+        case .waitingForController, .activeController:
+            if model.peers.isEmpty {
+                HStack(spacing: DFSpace.s) {
+                    DFGlassPrimaryActionPill("前往设备页配对", keycap: nil) { navigate(.devices) }
+                    Button("启用本机主控", action: enableController)
+                        .buttonStyle(.dfGlassSecondary)
                 }
-                .buttonStyle(.dfGlassSecondary)
-            }
-        case .controllerSuspended:
-            DFGlassPrimaryActionPill("使用此 Mac 作为主控", keycap: nil) {
-                model.enableAsInputController()
-                PermissionCoordinator.shared.ensurePermissions(
-                    .inputController,
-                    onGrantedLater: { [weak model] in model?.autoEnableCrossingIfReady() }
-                )
-            }
-        case .waitingForController, .activeController:
-            DFGlassPrimaryActionPill("在此 Mac 启用主控", keycap: nil) {
-                model.enableAsInputController()
-                PermissionCoordinator.shared.ensurePermissions(
-                    .inputController,
-                    onGrantedLater: { [weak model] in model?.autoEnableCrossingIfReady() }
-                )
+            } else {
+                DFGlassPrimaryActionPill("启用本机主控", keycap: nil, action: enableController)
             }
         }
     }
 
-    private var receiverCompactStatus: String {
-        switch model.inputRoleState {
-        case let .controlled(controllerFP):
-            model.receiveOwner?.peer.deviceID.fingerprint == controllerFP ? "正在接收键鼠" : "已就绪"
-        case .controlledPaused:
-            "已暂停接收"
-        case .controllerSuspended:
-            "已切换至其他主控"
-        case .waitingForController, .activeController:
-            "等待主控连接"
-        }
-    }
-
-    private var receiverPillTone: DFTone {
-        switch model.inputRoleState {
-        case .controlled: .success
-        case .controlledPaused, .controllerSuspended: .warning
-        case .waitingForController, .activeController: .neutral
-        }
+    private func enableController() {
+        model.enableAsInputController()
+        PermissionCoordinator.shared.ensurePermissions(
+            .inputController,
+            onGrantedLater: { [weak model] in model?.autoEnableCrossingIfReady() }
+        )
     }
 
     private var receiverAccent: Color {
-        switch model.inputRoleState {
-        case .controlled: DFPalette.success
-        case .controlledPaused, .controllerSuspended: DFPalette.warning
-        case .waitingForController, .activeController: DFPalette.accent
-        }
+        if case .controllerSuspended = model.inputRoleState { return DFPalette.warning }
+        return DFPalette.accent
     }
 
-    private var receiverTitle: String {
-        switch model.inputRoleState {
-        case .controlled: "被控状态"
-        case .controlledPaused: "已关闭控制"
-        case .controllerSuspended: "主控已自动暂停"
-        case .waitingForController, .activeController: "等待主控"
-        }
+    private var waitingTitle: String {
+        if case .controllerSuspended = model.inputRoleState { return "本机主控已自动暂停" }
+        return model.peers.isEmpty ? "先配对另一台电脑" : "选择使用哪台电脑的键鼠"
     }
 
-    private var receiverEnvironmentHint: String? {
-        guard case .controllerSuspended = model.inputRoleState,
-              let message = model.inputEnvironment?.message, !message.isEmpty else {
-            return nil
+    private var waitingHint: String {
+        if case .controllerSuspended = model.inputRoleState {
+            if let message = model.inputEnvironment?.message, !message.isEmpty { return message }
+            return "需要用这台 Mac 的键鼠时，可以恢复本机主控。"
         }
-        return message
+        if model.peers.isEmpty { return "配对后，在连接键盘和鼠标的电脑上启用主控，再添加另一台电脑的屏幕。" }
+        return "使用这台 Mac 的键鼠，请启用本机主控。使用对方的键鼠，请在对方电脑上启用主控并添加本机屏幕。"
     }
 
     private func deviceDisplayName(for fingerprint: String) -> String {
@@ -331,7 +329,7 @@ struct InputPageView: View {
         if let session = model.sessions.first(where: { $0.peer.deviceID.fingerprint == fingerprint }) {
             return session.peer.name
         }
-        return String(fingerprint.prefix(8))
+        return "其他设备"
     }
 
     private func inputErrorBanner(_ error: String) -> some View {
@@ -364,25 +362,32 @@ struct InputPageView: View {
     private var header: some View {
         HStack(spacing: DFSpace.m) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("当前屏幕排布").font(DFType.title)
-                Text(stateSubtitle).font(DFType.detail).dfSecondaryText().lineLimit(1)
+                Text("本机主控").font(DFType.title)
+                Text(model.inputControlling ? "沿相接边缘移回，或按 ⌃⌥⌘Esc 返回" : "拖动屏幕匹配实际位置，排布会随场景保存")
+                    .font(DFType.detail).dfSecondaryText().lineLimit(2)
             }
             Spacer(minLength: DFSpace.s)
             HStack(spacing: DFSpace.s) {
-                if model.inputControlling {
-                    Button("返回本机") { model.endInputControl() }
-                        .buttonStyle(.dfGlassSecondary)
-                }
                 Button("结束主控") {
                     model.stopAsInputController()
                 }
                 .buttonStyle(.dfGlassSecondary)
                 InputWifiIdentityPill(model: model)
-                DFGlassPrimaryActionPill("添加屏幕", icon: .plus, keycap: nil) {
-                    showAddScreenPopover.toggle()
+                Group {
+                    if model.inputControlling {
+                        Button("添加屏幕") { showAddScreenPopover.toggle() }
+                            .buttonStyle(.dfGlassSecondary)
+                    } else {
+                        DFGlassPrimaryActionPill("添加屏幕", icon: .plus, keycap: nil) {
+                            showAddScreenPopover.toggle()
+                        }
+                    }
                 }
                 .popover(isPresented: $showAddScreenPopover, arrowEdge: .bottom) {
                     addScreenPopover
+                }
+                if model.inputControlling {
+                    DFGlassPrimaryActionPill("返回本机", keycap: nil) { model.endInputControl() }
                 }
             }
         }
@@ -599,11 +604,6 @@ struct InputPageView: View {
         .padding(DFSpace.l)
         .frame(width: 344)
     }
-
-    private var stateSubtitle: String {
-        if let owner = model.controlSession { return "正在控制 \(owner.peer.name)。按 ⌃⌥⌘Esc 可返回本机。" }
-        return "拖动屏幕以匹配实际位置；当前场景的主控与屏幕排布会自动记住。"
-    }
 }
 
 // MARK: - 屏幕画布
@@ -722,7 +722,7 @@ struct ScreenCanvasView: View {
         HStack(spacing: DFSpace.m) {
             statusPill
             Spacer(minLength: DFSpace.s)
-            Text("拖动屏幕以匹配实际摆放位置 · pt 为 macOS 逻辑尺寸")
+            Text("pt 为 macOS 逻辑尺寸")
                 .font(DFType.caption)
                 .dfSecondaryText()
                 .padding(.horizontal, DFSpace.m)
@@ -750,6 +750,8 @@ struct ScreenCanvasView: View {
                         .frame(width: 6, height: 6)
                     Text(statusDetail)
                         .font(DFType.caption.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                         .foregroundStyle(model.inputControlling ? DFPalette.systemAccent : DFPalette.success)
                 }
             } else {

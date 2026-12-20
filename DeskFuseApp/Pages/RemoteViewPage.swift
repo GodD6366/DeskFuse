@@ -77,17 +77,28 @@ struct RemoteViewPage: View {
     var body: some View {
         VStack(alignment: .leading, spacing: DFSpace.s + 2) {
             if model.peers.isEmpty {
-                ContentUnavailableView {
-                    Label("还没有已配对的电脑", systemImage: "laptopcomputer")
-                } description: {
-                    Text("先在设备页完成配对并连接另一台电脑，即可打开远程桌面或独立应用窗口。")
-                } actions: {
-                    Button("打开设备页", action: openDevices)
-                        .buttonStyle(.df(.primary))
-                }
+                DFEmptyState(
+                    icon: .monitor,
+                    title: "先配对另一台电脑",
+                    message: "连接后，选择对方的屏幕或应用，在本机打开远程窗口。",
+                    actionTitle: "前往设备页配对",
+                    action: openDevices
+                )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 peerToolbar
+
+                let sharing = sharingLinks
+                if !sharing.isEmpty {
+                    ScrollView(.horizontal) {
+                        HStack(spacing: DFSpace.m) {
+                            ForEach(sharing, id: \.peerID) { link in
+                                RemoteHostSharingControls(link: link)
+                            }
+                        }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                }
 
                 if let remote = selectedRemoteLink {
                     RemotePeerWorkspaceView(link: remote)
@@ -122,10 +133,11 @@ struct RemoteViewPage: View {
 
     private var peerToolbar: some View {
         HStack(spacing: DFSpace.s + 2) {
-            DFScrollableGlassCapsuleTrack(padding: 3, luminous: true, alignment: .leading) {
+            DFScrollableGlassCapsuleTrack(padding: 3, luminous: true, alignment: .leading, activeScrollTarget: selection) {
                 HStack(spacing: 2) {
                     ForEach(peers, id: \.deviceID.fingerprint) { peer in
                         peerTabButton(peer)
+                            .id(peer.deviceID.fingerprint)
                             .onDrag {
                                 draggingPeer = peer.deviceID.fingerprint
                                 return NSItemProvider(object: peer.deviceID.fingerprint as NSString)
@@ -137,10 +149,6 @@ struct RemoteViewPage: View {
                             ))
                     }
                 }
-            }
-
-            ForEach(sharingLinks, id: \.peerID) { link in
-                RemoteHostSharingControls(link: link)
             }
 
             if let link = selectedRemoteLink {
@@ -191,6 +199,8 @@ struct RemoteViewPage: View {
                     .font(isSelected ? DFType.detail.weight(.semibold) : DFType.detail.weight(.medium))
                     .foregroundStyle(isSelected ? Color.primary : DFPalette.secondaryText(scheme))
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 180)
                 if !online {
                     Text(reconnecting ? "重连中" : "离线")
                         .font(DFType.tiny)
@@ -303,13 +313,17 @@ private struct RemotePeerUnavailableView: View {
 
     var body: some View {
         let unsupported = session?.mainActive == true && session?.remoteComputer == nil
+        let reconnecting = !unsupported && session?.reconnecting == true
 
         DFGlassCanvasWell {
             VStack(spacing: DFSpace.m) {
                 DeviceProductIconView(displayName: peer.name, size: 68)
                 VStack(spacing: DFSpace.xs) {
-                    Text(unsupported ? "对方尚不支持新版远程控制" : "「\(peer.name)」当前未连接")
+                    Text(unsupported ? "对方尚不支持新版远程控制" : reconnecting ? "正在重新连接「\(peer.name)」" : "「\(peer.name)」当前未连接")
                         .font(DFType.title)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .multilineTextAlignment(.center)
                     Text(
                         unsupported
                             ? "请在两台设备上升级到同一版本的 DeskFuse 并重新连接。"
@@ -321,7 +335,11 @@ private struct RemotePeerUnavailableView: View {
                     .frame(maxWidth: 400)
                 }
                 HStack(spacing: DFSpace.s) {
-                    if !unsupported, let session, session.canReconnect {
+                    if reconnecting {
+                        ProgressView().controlSize(.small)
+                        Button("打开设备页", action: openDevices)
+                            .buttonStyle(.dfGlassSecondary)
+                    } else if !unsupported, let session, session.canReconnect {
                         Button("重新连接") {
                             Task { await session.reconnect() }
                         }
@@ -1322,7 +1340,7 @@ struct RemoteApplicationsCatalog: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            topBand
+            if totalCount > 0 { topBand }
             if let notice, totalCount > 0 {
                 RemoteNoticeBannerView(text: notice, retry: refresh)
                     .padding(.horizontal, DFSpace.l)
@@ -1334,65 +1352,57 @@ struct RemoteApplicationsCatalog: View {
     }
 
     private var topBand: some View {
-        HStack(spacing: DFSpace.s + 2) {
-            if embedded {
-                HStack(spacing: 5) {
-                    DFIcon(.grid, size: 12.5)
+        let filtering = category != .all || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let matches = running.count + installed.count
+        return VStack(alignment: .leading, spacing: DFSpace.s) {
+            HStack(spacing: DFSpace.s) {
+                if embedded {
+                    DFIcon(.grid, size: 14)
                         .foregroundStyle(DFPalette.accent)
                     Text("远程应用")
-                        .font(DFType.caption.weight(.semibold))
-                    if totalCount > 0 {
-                        Text("·")
-                            .font(DFType.caption)
-                            .foregroundStyle(DFPalette.tertiaryText(scheme))
-                        Text("\(runningCount > 0 ? runningCount : totalCount)")
-                            .font(DFType.caption.weight(.semibold))
-                            .monospacedDigit()
-                        Text(runningCount > 0 ? "运行中" : "个应用")
-                            .font(DFType.caption)
-                            .foregroundStyle(DFPalette.secondaryText(scheme))
+                        .font(DFType.title)
+                }
+                Text(filtering ? "匹配 \(matches) / \(totalCount)" : "\(totalCount) 个应用 · \(runningCount) 个运行中")
+                    .font(DFType.detail)
+                    .monospacedDigit()
+                    .dfSecondaryText()
+                if filtering && matches > 0 {
+                    Button("清除筛选", action: clearFilters)
+                        .buttonStyle(.dfGlassSecondary(compact: true))
+                }
+                Spacer(minLength: DFSpace.s)
+                DFGlassSearchField(placeholder: "搜索应用名称或标识符", text: $query, shortcut: nil, height: 30)
+                    .frame(width: 216)
+                if !embedded {
+                    Button(action: refresh) {
+                        if isLoading {
+                            ProgressView().controlSize(.mini)
+                        } else {
+                            DFIcon(.refreshCw, size: 13.5)
+                        }
                     }
+                    .buttonStyle(.dfGlassIcon(size: 30))
+                    .disabled(isLoading)
+                    .accessibilityLabel("刷新应用")
                 }
-                .padding(.horizontal, 11)
-                .frame(height: 28)
-                .background(DFPalette.glassStageTrackFill(scheme), in: Capsule())
-                .overlay {
-                    Capsule().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
-                }
-                .fixedSize()
             }
-
-            DFGlassSearchField(placeholder: embedded ? "搜索应用…" : "搜索远程应用…", text: $query, shortcut: nil, height: 30)
-                .frame(width: embedded ? 164 : 216)
-
-            DFScrollableGlassCapsuleTrack(padding: 3, luminous: true, alignment: .trailing) {
+            DFScrollableGlassCapsuleTrack(luminous: true, activeScrollTarget: category.id) {
                 HStack(spacing: 2) {
                     ForEach(RemoteAppCategoryFilter.allCases) { item in
                         categoryChip(item, count: counts[item] ?? 0)
+                            .id(item.id)
                     }
                 }
-            }
-
-            if !embedded {
-                Button(action: refresh) {
-                    if isLoading {
-                        ProgressView().controlSize(.mini)
-                    } else {
-                        DFIcon(.refreshCw, size: 13.5)
-                    }
-                }
-                .buttonStyle(.dfGlassIcon(size: 30))
-                .background(DFPalette.glassStageTrackFill(scheme), in: Circle())
-                .overlay {
-                    Circle().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
-                }
-                .disabled(isLoading)
-                .accessibilityLabel("刷新应用")
             }
         }
         .padding(.horizontal, DFSpace.l)
         .padding(.top, DFSpace.m + 2)
         .padding(.bottom, DFSpace.s)
+    }
+
+    private func clearFilters() {
+        query = ""
+        category = .all
     }
 
     private func categoryChip(_ item: RemoteAppCategoryFilter, count: Int) -> some View {
@@ -1439,18 +1449,21 @@ struct RemoteApplicationsCatalog: View {
             }
             .frame(maxWidth: .infinity, minHeight: embedded ? 220 : nil, maxHeight: embedded ? nil : .infinity)
         } else if totalCount == 0 {
-            ContentUnavailableView {
-                Label("暂无可打开的远程应用", systemImage: "macwindow.on.rectangle")
-            } description: {
-                Text(notice ?? "点击右上角刷新，读取对端运行中和已安装的桌面应用。")
-            } actions: {
-                Button("刷新应用", action: refresh)
-                    .buttonStyle(.df(.primary))
-            }
-            .frame(maxWidth: .infinity, minHeight: embedded ? 220 : nil, maxHeight: embedded ? nil : .infinity)
+            DFEmptyState(
+                icon: .grid,
+                title: notice == nil ? "暂无可打开的远程应用" : "暂时无法读取应用列表",
+                message: notice ?? "在对方电脑上打开应用，再刷新列表。",
+                actionTitle: "刷新应用",
+                action: refresh
+            )
         } else if running.isEmpty && installed.isEmpty {
-            ContentUnavailableView.search(text: query)
-                .frame(maxWidth: .infinity, minHeight: embedded ? 220 : nil, maxHeight: embedded ? nil : .infinity)
+            DFEmptyState(
+                icon: .search,
+                title: "没有匹配的应用",
+                message: "试试其他名称或分类，或清除筛选查看全部应用。",
+                actionTitle: "清除筛选",
+                action: clearFilters
+            )
         } else if embedded {
             appsGridBody
         } else {
@@ -1684,23 +1697,30 @@ private struct RemoteHostSharingControls: View {
 
     var body: some View {
         HStack(spacing: DFSpace.s) {
+            DFIcon(.monitor, size: 14)
+                .foregroundStyle(link.sharingPaused ? DFPalette.warning : DFPalette.accent)
+            Text(link.sharingPaused ? "已暂停共享给" : "本机正在共享给")
+                .font(DFType.detail)
+                .dfSecondaryText()
+            Text(link.peerName)
+                .font(DFType.bodyMedium)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(maxWidth: 180)
             if link.sharing {
-                Button {
-                    link.stopSharing()
-                } label: {
-                    Label("停止向对方共享（\(link.sharingCount)）", systemImage: "stop.circle")
-                }
-                .buttonStyle(.df(.destructive, compact: true))
+                Button("停止共享（\(link.sharingCount)）") { link.stopSharing() }
+                    .buttonStyle(.df(.destructive, compact: true))
+                    .accessibilityLabel("停止向\(link.peerName)共享本机，共 \(link.sharingCount) 个会话")
             }
             if link.sharingPaused {
-                Button {
-                    link.allowSharing()
-                } label: {
-                    Label("恢复允许对方连接", systemImage: "play.circle")
-                }
-                .buttonStyle(.df(.primary, compact: true))
+                Button("允许重新连接") { link.allowSharing() }
+                    .buttonStyle(.dfGlassSecondary(compact: true))
+                    .accessibilityLabel("允许\(link.peerName)重新连接本机")
             }
         }
+        .padding(.horizontal, DFSpace.m)
+        .padding(.vertical, DFSpace.xs)
+        .dfGlassBlock(cornerRadius: DFRadius.card)
     }
 }
 

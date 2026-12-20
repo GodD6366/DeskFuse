@@ -11,6 +11,8 @@ struct AIIntegrationPageView: View {
     @State private var feedbackTask: Task<Void, Never>?
     @State private var timelineFilter: TimelineFilter = .all
     @State private var timelineExpanded = false
+    @State private var confirmingKeyReset = false
+    @State private var confirmingTimelineClear = false
 
     private enum TimelineFilter: String, CaseIterable {
         case all = "全部"
@@ -72,13 +74,13 @@ struct AIIntegrationPageView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DFSpace.xl) {
-                if let error = model.serviceError ?? model.actionError {
-                    DFNotice(tone: .warning, title: "AI 集成", message: error)
-                }
-
-                capabilitiesCard
-                skillsSection
                 mcpSection
+                skillsSection
+                DisclosureGroup {
+                    capabilitiesCard.padding(.top, DFSpace.s)
+                } label: {
+                    sectionTitle("查看可用能力")
+                }
                 timelineSection
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -88,6 +90,23 @@ struct AIIntegrationPageView: View {
         }
         .scrollIndicators(.never)
         .background(Color.clear)
+        .alert("重置 MCP API Key？", isPresented: $confirmingKeyReset) {
+            Button("重置", role: .destructive) { model.regenerateAPIKey() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("原密钥将失效。请重新复制配置并更新已接入的客户端。")
+        }
+        .alert("清空全部调用记录？", isPresented: $confirmingTimelineClear) {
+            Button("清空全部", role: .destructive) {
+                timelineExpanded = false
+                timelineFilter = .all
+                model.clearTimeline()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("成功和失败的记录都会被清除。此操作无法撤销。")
+        }
+        .onChange(of: timelineFilter) { _, _ in timelineExpanded = false }
         .onAppear {
             model.refreshStatus()
         }
@@ -97,7 +116,7 @@ struct AIIntegrationPageView: View {
         }
     }
 
-    // MARK: - 顶部 P0 能力概览卡片
+    // MARK: - 能力概览
 
     private var capabilitiesCard: some View {
         let columns = Array(repeating: GridItem(.flexible(minimum: 150), spacing: DFSpace.l, alignment: .topLeading), count: 3)
@@ -127,11 +146,21 @@ struct AIIntegrationPageView: View {
         .dfCard()
     }
 
-    // MARK: - 分区一：智能体技能
+    // MARK: - 智能体技能
 
     private var skillsSection: some View {
         VStack(alignment: .leading, spacing: DFSpace.m) {
-            sectionTitle("智能体技能")
+            HStack(spacing: DFSpace.m) {
+                sectionTitle("智能体技能")
+                Text(model.enabled ? "通过 deskfuse CLI 调用本机功能。" : "安装技能会同时开启本机 MCP 服务。")
+                    .font(DFType.detail).dfSecondaryText()
+                Spacer()
+                Button("刷新状态") { model.refreshStatus() }
+                    .buttonStyle(.df(.plain, compact: true))
+            }
+            if let error = model.actionError {
+                DFNotice(tone: .warning, title: "技能操作未完成", message: error)
+            }
 
             let columns = Array(repeating: GridItem(.flexible(minimum: 260), spacing: DFSpace.m, alignment: .top), count: 2)
             LazyVGrid(columns: columns, spacing: DFSpace.m) {
@@ -141,11 +170,19 @@ struct AIIntegrationPageView: View {
             }
 
             HStack(spacing: DFSpace.s) {
-                Text("其他智能体：技能统一安装在 ~/.agents/skills/deskfuse，或将安装指令粘贴给智能体。")
-                    .font(DFType.detail)
-                    .dfSecondaryText()
+                DisclosureGroup("安装位置与更新方式") {
+                    VStack(alignment: .leading, spacing: DFSpace.s) {
+                        ForEach(AIAgentTarget.allCases) { target in
+                            Text(target.summary).textSelection(.enabled)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, DFSpace.s)
+                }
+                .font(DFType.detail)
+                .dfSecondaryText()
 
-                Button(copiedFeedback == .otherAgent ? "已复制" : "复制指令") {
+                Button(copiedFeedback == .otherAgent ? "已复制" : "复制其他智能体安装指令") {
                     model.copyOtherAgentPrompt()
                     triggerCopiedFeedback(.otherAgent)
                 }
@@ -160,32 +197,25 @@ struct AIIntegrationPageView: View {
         let statusTone: DFTone = switch state {
         case .installed: .success
         case .needsUpdate: .accent
-        case .notInstalled: .warning
+        case .notInstalled: .neutral
         }
         let statusLabel: String = switch state {
-        case .installed: "已安装"
-        case .needsUpdate: "有可用更新"
+        case .installed(let version): "已安装 · \(version)"
+        case .needsUpdate(_, let version): "可更新至 \(version)"
         case .notInstalled: "未安装"
         }
 
-        return VStack(alignment: .leading, spacing: DFSpace.m) {
-            VStack(alignment: .leading, spacing: DFSpace.s) {
-                Text(target.title)
-                    .font(DFType.title)
-                    .foregroundStyle(.primary)
-
-                Text(target.summary)
-                    .font(DFType.detail)
-                    .dfSecondaryText()
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Spacer(minLength: DFSpace.xs)
-
-            HStack(spacing: DFSpace.s) {
+        return HStack(spacing: DFSpace.m) {
+            DFIcon(.terminal, size: 19)
+                .foregroundStyle(DFPalette.systemAccent)
+                .frame(width: 36, height: 36)
+                .background(DFPalette.accentSoft, in: RoundedRectangle(cornerRadius: DFRadius.row))
+            VStack(alignment: .leading, spacing: DFSpace.xs) {
+                Text(target.title).font(DFType.title)
                 statusDot(tone: statusTone, text: statusLabel)
-                Spacer(minLength: DFSpace.s)
-
+            }
+            Spacer(minLength: DFSpace.s)
+            Group {
                 switch state {
                 case .notInstalled:
                     Button("安装") {
@@ -208,7 +238,7 @@ struct AIIntegrationPageView: View {
                         }
                     } label: {
                         HStack(spacing: DFSpace.xs) {
-                            Text("已安装")
+                            Text("管理")
                             DFIcon(.chevronDown, size: 11)
                         }
                     }
@@ -223,15 +253,22 @@ struct AIIntegrationPageView: View {
             }
         }
         .padding(DFMetrics.cardPadding)
-        .frame(maxWidth: .infinity, minHeight: 136, alignment: .topLeading)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .dfCard()
     }
 
-    // MARK: - 分区二：MCP 服务器
+    // MARK: - MCP 服务器
 
     private var mcpSection: some View {
         VStack(alignment: .leading, spacing: DFSpace.m) {
-            sectionTitle("MCP 服务器")
+            HStack(spacing: DFSpace.s) {
+                sectionTitle("本地服务")
+                DFStatusPill(text: serviceStatus, tone: serviceTone)
+            }
+            if let error = model.serviceError {
+                DFNotice(tone: .warning, title: "本地服务启动失败", message: error,
+                         actionTitle: "重试", action: { model.setServiceEnabled(true, persist: false) })
+            }
 
             let columns = Array(repeating: GridItem(.flexible(minimum: 260), spacing: DFSpace.m, alignment: .top), count: 2)
             LazyVGrid(columns: columns, spacing: DFSpace.m) {
@@ -239,6 +276,18 @@ struct AIIntegrationPageView: View {
                 mcpConnectCard
             }
         }
+    }
+
+    private var serviceStatus: String {
+        if model.serviceRunning { return "运行中" }
+        if model.serviceError != nil { return "启动失败" }
+        return model.enabled ? "启动中…" : "未启用"
+    }
+
+    private var serviceTone: DFTone {
+        if model.serviceRunning { return .success }
+        if model.serviceError != nil { return .danger }
+        return model.enabled ? .accent : .neutral
     }
 
     private var mcpServerCard: some View {
@@ -259,7 +308,7 @@ struct AIIntegrationPageView: View {
                     .disabled(!runtime.preferencesLoaded)
                 }
 
-                Text("供支持 Model Context Protocol 的智能体和应用使用。它运行在本地 HTTP 端口上，能力与 deskfuse CLI 相同。")
+                Text("开启后，MCP 客户端和 deskfuse CLI 可通过本机 HTTP 服务调用 DeskFuse。")
                     .font(DFType.detail)
                     .dfSecondaryText()
                     .fixedSize(horizontal: false, vertical: true)
@@ -268,11 +317,15 @@ struct AIIntegrationPageView: View {
             Spacer(minLength: DFSpace.xs)
 
             HStack(spacing: DFSpace.s) {
-                statusDot(
-                    tone: model.serviceRunning ? .success : (model.serviceError != nil ? .danger : .neutral),
-                    text: model.serviceRunning ? model.mcpURL : (model.enabled ? "启动中…" : "未启用"),
-                    monospaced: model.serviceRunning
-                )
+                if model.serviceRunning {
+                    Text(model.mcpURL)
+                        .font(DFType.mono)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                } else {
+                    Text("服务运行后显示本机地址").font(DFType.detail).dfSecondaryText()
+                }
                 Spacer(minLength: DFSpace.s)
                 Button(copiedFeedback == .mcpURL ? "已复制" : "复制 URL") {
                     model.copyMCPURL()
@@ -294,7 +347,7 @@ struct AIIntegrationPageView: View {
                     .font(DFType.title)
                     .foregroundStyle(.primary)
 
-                Text("复制可直接用于 Claude Code、Codex 或其他 MCP 客户端的配置。配置中包含本机 MCP API Key，该 Key 拥有调用 DeskFuse 已开放能力的权限。")
+                Text("可复制 Claude Code、Codex 或通用配置。配置内含 API Key，可调用已开放的功能，请仅粘贴到可信客户端。")
                     .font(DFType.detail)
                     .dfSecondaryText()
                     .fixedSize(horizontal: false, vertical: true)
@@ -303,10 +356,8 @@ struct AIIntegrationPageView: View {
             Spacer(minLength: DFSpace.xs)
 
             HStack(spacing: DFSpace.s) {
-                statusDot(
-                    tone: model.serviceRunning ? .success : .warning,
-                    text: model.serviceRunning ? "可以接入" : "请先开启 MCP 服务器"
-                )
+                Text(model.serviceRunning ? "可连接本机服务" : "连接前需先启动服务")
+                    .font(DFType.detail).dfSecondaryText()
                 Spacer(minLength: DFSpace.s)
 
                 Menu {
@@ -327,8 +378,8 @@ struct AIIntegrationPageView: View {
                         model.copyAPIKey()
                         triggerCopiedFeedback(.mcpConfig)
                     }
-                    Button("重置 API Key", role: .destructive) {
-                        model.regenerateAPIKey()
+                    Button("重置 API Key…", role: .destructive) {
+                        confirmingKeyReset = true
                     }
                 } label: {
                     HStack(spacing: DFSpace.xs) {
@@ -350,7 +401,7 @@ struct AIIntegrationPageView: View {
         .dfCard()
     }
 
-    // MARK: - 分区三：调用时间线
+    // MARK: - 调用时间线
 
     private var filteredTimeline: [CLICallRecord] {
         switch timelineFilter {
@@ -369,7 +420,11 @@ struct AIIntegrationPageView: View {
             HStack(alignment: .center, spacing: DFSpace.s) {
                 sectionTitle("调用时间线")
                 if !model.callTimeline.isEmpty {
-                    DFBadge(text: "\(model.callTimeline.count)", tone: .neutral)
+                    DFBadge(text: "\(records.count) 条", tone: .neutral)
+                    if timelineFilter == .all {
+                        let failures = model.callTimeline.filter { !$0.ok }.count
+                        if failures > 0 { DFBadge(text: "\(failures) 条失败", tone: .danger) }
+                    }
                 }
                 Spacer(minLength: DFSpace.s)
 
@@ -380,10 +435,7 @@ struct AIIntegrationPageView: View {
                     )
                     .frame(width: 136)
 
-                    Button("清空") {
-                        timelineExpanded = false
-                        model.clearTimeline()
-                    }
+                    Button("清空全部…") { confirmingTimelineClear = true }
                     .buttonStyle(.df(.secondary, compact: true))
                 }
             }
@@ -537,14 +589,14 @@ struct AIIntegrationPageView: View {
             .foregroundStyle(DFPalette.accent)
     }
 
-    private func statusDot(tone: DFTone, text: String, monospaced: Bool = false) -> some View {
+    private func statusDot(tone: DFTone, text: String) -> some View {
         HStack(spacing: DFSpace.xs + 2) {
             Circle()
                 .fill(tone.color)
                 .frame(width: 7, height: 7)
             Text(text)
-                .font(monospaced ? DFType.mono : DFType.detail)
-                .foregroundStyle(monospaced ? Color.primary : DFPalette.secondaryText(scheme))
+                .font(DFType.detail)
+                .dfSecondaryText()
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
