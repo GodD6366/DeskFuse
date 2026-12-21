@@ -28,6 +28,11 @@ bool hasCollectionProtection(const ClipboardHistoryItem& item) {
     return item.favorite || !item.customTitle.empty() || !item.listIds.empty();
 }
 
+bool canFoldPlain(const ClipboardHistoryItem& item) {
+    return !item.textBlobFile.empty() && item.imageBlobFile.empty() && item.rtfBlobFile.empty() &&
+           item.htmlBlobFile.empty() && !hasCollectionProtection(item) && item.expectedFormats.size() <= 1;
+}
+
 std::uint64_t fallbackEpochMs() {
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -583,6 +588,7 @@ bool ClipboardHistoryStore::loadDatabase() {
     listSyncs_ = std::move(listSyncs);
     entrySyncs_ = std::move(entrySyncs);
     revision_ = revision;
+    favoriteId_.clear();
     collectionRevision_ = collectionRevision;
     cachedCollectionDigest_.clear();
     cachedMissingBlobs_.clear();
@@ -594,7 +600,8 @@ bool ClipboardHistoryStore::loadDatabase() {
 }
 
 bool ClipboardHistoryStore::saveDatabase(const ClipboardHistoryItem* changed,
-                                         std::span<const std::string> evicted) const {
+                                         std::span<const std::string> evicted,
+                                         const CollectionChanges* changes) const {
     if (!database_) return false;
     auto exec = [&](const char* sql) { return sqlite3_exec(database_, sql, nullptr, nullptr, nullptr) == SQLITE_OK; };
     if (!exec("BEGIN IMMEDIATE")) return false;
@@ -614,35 +621,40 @@ bool ClipboardHistoryStore::saveDatabase(const ClipboardHistoryItem* changed,
         sqlite3_finalize(statement);
         return done;
     };
-    // Capture, favorite and membership edits write one item. Preserve its rank unless it
-    // moved to the front. Child rows are replaced by the existing FK cascades.
-    // Import, merge and multi-item edits still commit a full snapshot.
-    const auto rows = changed ? std::span(changed, 1) : std::span(items_);
+    // Reserve ranks ahead of the old head for newly received items. A merge
+    // prepends new rows in memory but keeps every existing row in place.
+    auto rows = changed ? std::span(changed, 1) : std::span(items_);
+    if (changes && changes->hashes.empty()) rows = {};
     std::int64_t rank = 0;
     bool ok;
-    if (changed) {
-        const bool first = changed == items_.data();
-        const char* sql = first ? "SELECT COALESCE(MIN(sort_order),0)-1 FROM items"
+    if (changed || changes) {
+        const bool first = changes || changed == items_.data();
+        const char* sql = first ? "SELECT COALESCE(MIN(sort_order),0)-? FROM items"
                                 : "SELECT sort_order FROM items WHERE id=?";
         sqlite3_stmt* stmt = nullptr;
         ok = sqlite3_prepare_v2(database_, sql, -1, &stmt, nullptr) == SQLITE_OK &&
-             (first || bindText(stmt, 1, changed->id)) && sqlite3_step(stmt) == SQLITE_ROW;
+             (first ? bindInteger(stmt, 1, changes ? changes->hashes.size() : 1)
+                    : bindText(stmt, 1, changed->id)) && sqlite3_step(stmt) == SQLITE_ROW;
         if (ok) rank = sqlite3_column_int64(stmt, 0);
         sqlite3_finalize(stmt);
         auto removeItem = [&](const std::string& id) {
             return execute("DELETE FROM items WHERE id=?", [&](sqlite3_stmt* s) { return bindText(s, 1, id); });
         };
-        // Eviction only touches entries without sync metadata.
         for (const auto& id : evicted) ok = ok && removeItem(id);
-        ok = ok && removeItem(changed->id) && execute("DELETE FROM entry_syncs WHERE content_hash=?", [&](sqlite3_stmt* s) {
-            return bindText(s, 1, changed->contentHashHex);
-        });
+        if (changed) ok = ok && removeItem(changed->id);
     } else {
         ok = exec("DELETE FROM items; DELETE FROM lists; DELETE FROM list_syncs; DELETE FROM entry_syncs;");
     }
+    // REPLACE cascades old format/member rows. Reuse the persisted rank if
+    // this is an update, otherwise consume a reserved rank in display order.
+    const auto itemSql = changes
+        ? "INSERT OR REPLACE INTO items VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,"
+          "COALESCE((SELECT sort_order FROM items WHERE id=?1),?19))"
+        : "INSERT INTO items VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
     for (const auto& item : rows) {
         if (!ok) break;
-        ok = execute("INSERT INTO items VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [&](sqlite3_stmt* s) {
+        if (changes && !changes->hashes.contains(item.contentHashHex)) continue;
+        ok = execute(itemSql, [&](sqlite3_stmt* s) {
             return bindText(s, 1, item.id) && bindText(s, 2, item.kind) && bindText(s, 3, item.title) &&
                    bindText(s, 4, item.customTitle) && bindText(s, 5, item.preview) && bindText(s, 6, item.formatLabel) &&
                    bindText(s, 7, item.source) && bindInteger(s, 8, item.isRemote) && bindInteger(s, 9, item.byteCount) &&
@@ -659,13 +671,18 @@ bool ClipboardHistoryStore::saveDatabase(const ClipboardHistoryItem* changed,
     }
     for (const auto& list : lists_) {
         if (!ok || changed) break;
-        ok = execute("INSERT INTO lists VALUES(?,?,?,?,?)", [&](sqlite3_stmt* s) {
+        if (changes && !changes->listIds.contains(list.id)) continue;
+        // Do not REPLACE a list: that would cascade unrelated memberships.
+        ok = execute("INSERT INTO lists VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                     "name=excluded.name,created_at_ms=excluded.created_at_ms,"
+                     "position=excluded.position,updated_at_ms=excluded.updated_at_ms", [&](sqlite3_stmt* s) {
             return bindText(s, 1, list.id) && bindText(s, 2, list.name) && bindInteger(s, 3, list.createdAtMs) &&
                    bindInteger(s, 4, list.position) && bindInteger(s, 5, list.updatedAtMs);
         });
     }
     for (const auto& item : rows) {
         if (!ok) break;
+        if (changes && !changes->hashes.contains(item.contentHashHex)) continue;
         for (std::size_t position = 0; position < item.listIds.size(); ++position) {
             const auto& listID = item.listIds[position];
             ok = execute("INSERT INTO item_lists(item_id,list_id,position) VALUES(?,?,?)", [&](sqlite3_stmt* s) {
@@ -677,7 +694,12 @@ bool ClipboardHistoryStore::saveDatabase(const ClipboardHistoryItem* changed,
     }
     for (const auto& [_, list] : listSyncs_) {
         if (!ok || changed) break;
-        ok = execute("INSERT INTO list_syncs VALUES(?,?,?,?,?,?,?)", [&](sqlite3_stmt* s) {
+        if (changes && !changes->listIds.contains(list.id)) continue;
+        if (changes && (list.deleted || list.name.empty())) {
+            ok = execute("DELETE FROM lists WHERE id=?", [&](sqlite3_stmt* s) { return bindText(s, 1, list.id); });
+            if (!ok) break;
+        }
+        ok = execute("INSERT OR REPLACE INTO list_syncs VALUES(?,?,?,?,?,?,?)", [&](sqlite3_stmt* s) {
             return bindText(s, 1, list.id) && bindText(s, 2, list.name) && bindInteger(s, 3, list.position) &&
                    bindInteger(s, 4, list.createdAtMs) && bindInteger(s, 5, list.updatedAtMs) && bindText(s, 6, list.updatedBy) &&
                    bindInteger(s, 7, list.deleted);
@@ -687,7 +709,9 @@ bool ClipboardHistoryStore::saveDatabase(const ClipboardHistoryItem* changed,
                                       : std::pair{entrySyncs_.begin(), entrySyncs_.end()};
     for (auto it = begin; ok && it != end; ++it) {
         const auto& entry = it->second;
-        ok = execute("INSERT INTO entry_syncs VALUES(?,?,?,?,?,?,?,?,?,?,?)", [&](sqlite3_stmt* s) {
+        if (changes && changes->hashes.empty()) break;
+        if (changes && !changes->hashes.contains(entry.contentHash)) continue;
+        ok = execute("INSERT OR REPLACE INTO entry_syncs VALUES(?,?,?,?,?,?,?,?,?,?,?)", [&](sqlite3_stmt* s) {
             return bindText(s, 1, entry.contentHash) && bindText(s, 2, entry.title) && bindInteger(s, 3, entry.titleUpdatedAtMs) &&
                    bindText(s, 4, entry.titleUpdatedBy) && bindInteger(s, 5, entry.favorite) && bindInteger(s, 6, entry.favoriteUpdatedAtMs) &&
                    bindText(s, 7, entry.favoriteUpdatedBy) && bindInteger(s, 8, entry.deletedAtMs) && bindText(s, 9, entry.deletedBy) &&
@@ -952,9 +976,10 @@ void ClipboardHistoryStore::restoreCommittedState() {
     ++collectionRevision_;
 }
 
-bool ClipboardHistoryStore::save(const ClipboardHistoryItem* changed, std::span<const std::string> evicted) {
+bool ClipboardHistoryStore::save(const ClipboardHistoryItem* changed, std::span<const std::string> evicted,
+                                 const CollectionChanges* changes) {
     if (storageUnavailable_) return false;
-    if (!saveDatabase(changed, evicted)) {
+    if (!saveDatabase(changed, evicted, changes)) {
         restoreCommittedState();
         return false;
     }
@@ -1363,7 +1388,14 @@ bool ClipboardHistoryStore::toggleFavorite(const std::string& itemId, std::uint6
     it->favorite = !it->favorite;
     recordFavoriteLocked(*it, it->favorite, nowEpochMs);
     ++revision_;
-    return save(&*it);
+    if (!save(&*it)) return false;
+    // Removing protection can fold a plain card into a rich one. That also
+    // changes counts and ordering, so only publish a toggle for stable rows.
+    if (!canFoldPlain(*it) || !textPairs().contains(it->id)) {
+        favoriteRevision_ = revision_;
+        favoriteId_ = it->id;
+    }
+    return true;
 }
 
 bool ClipboardHistoryStore::deleteItem(const std::string& itemId, std::uint64_t nowEpochMs,
@@ -1521,7 +1553,9 @@ bool ClipboardHistoryStore::renameList(const std::string& listId, const std::str
     it->updatedAtMs = ts;
     recordListUpsertLocked(*it, ts);
     ++revision_;
-    return save();
+    CollectionChanges changes;
+    changes.listIds.insert(listId);
+    return save(nullptr, {}, &changes);
 }
 
 bool ClipboardHistoryStore::deleteList(const std::string& listId, std::uint64_t nowEpochMs) {
@@ -1734,14 +1768,15 @@ ClipboardCollectionMergeOutcome ClipboardHistoryStore::mergeCollectionSync(
     if (storageUnavailable_) throw std::runtime_error("剪贴板历史存储暂不可用");
     ensureBackfilledSyncMetadata();
     const auto now = nowEpochMs > 0 ? nowEpochMs : fallbackEpochMs();
-    bool changed = false;
+    CollectionChanges changes;
+    std::vector<std::string> removed;
 
     // 1. Merge lists LWW
     for (const auto& remote : remoteLists) {
         auto it = listSyncs_.find(remote.id);
         if (it == listSyncs_.end()) {
             listSyncs_[remote.id] = remote;
-            changed = true;
+            changes.listIds.insert(remote.id);
         } else if (isClipboardCollectionNewer(remote.updatedAtMs, remote.updatedBy,
                                               it->second.updatedAtMs, it->second.updatedBy)) {
             const auto created = (it->second.createdAtMs > 0 && remote.createdAtMs > 0)
@@ -1749,7 +1784,7 @@ ClipboardCollectionMergeOutcome ClipboardHistoryStore::mergeCollectionSync(
                                      : std::max(it->second.createdAtMs, remote.createdAtMs);
             it->second = remote;
             it->second.createdAtMs = created;
-            changed = true;
+            changes.listIds.insert(remote.id);
         }
     }
 
@@ -1776,6 +1811,7 @@ ClipboardCollectionMergeOutcome ClipboardHistoryStore::mergeCollectionSync(
     // 2. Merge entry sync metadata & inline payloads
     for (const auto& remote : remoteEntries) {
         if (!isHex64(remote.contentHash)) continue;
+        bool changed = false;
         auto [it, inserted] = entrySyncs_.try_emplace(remote.contentHash);
         auto& local = it->second;
         if (inserted) {
@@ -1802,7 +1838,10 @@ ClipboardCollectionMergeOutcome ClipboardHistoryStore::mergeCollectionSync(
             local.deletedBy = remote.deletedBy;
             changed = true;
         }
-        local.lastUsedMs = std::max(local.lastUsedMs, remote.lastUsedMs);
+        if (remote.lastUsedMs > local.lastUsedMs) {
+            local.lastUsedMs = remote.lastUsedMs;
+            changed = true;
+        }
 
         for (const auto& rm : remote.memberships) {
             auto mit = std::find_if(local.memberships.begin(), local.memberships.end(),
@@ -1921,6 +1960,7 @@ ClipboardCollectionMergeOutcome ClipboardHistoryStore::mergeCollectionSync(
         } else if (itemIt != items_.end()) {
             const auto localCreated = static_cast<std::int64_t>(itemIt->createdAtMs);
             if (local.deletedAtMs > 0 && local.deletedAtMs >= localCreated) {
+                removed.push_back(itemIt->id);
                 retireItemBlobs(*itemIt);
                 items_.erase(itemIt);
                 changed = true;
@@ -1939,17 +1979,21 @@ ClipboardCollectionMergeOutcome ClipboardHistoryStore::mergeCollectionSync(
                 }
             }
         }
+        if (changed) changes.hashes.insert(remote.contentHash);
     }
 
     // Re-sync every item's listIds against activeLists in case a list was newly added or deleted.
     for (auto& item : items_) {
+        if (changes.listIds.empty()) break;
         if (!isHex64(item.contentHashHex)) continue;
         auto sit = entrySyncs_.find(item.contentHashHex);
         if (sit == entrySyncs_.end()) {
+            const auto previous = item.listIds.size();
             item.listIds.erase(
                 std::remove_if(item.listIds.begin(), item.listIds.end(),
                                [&](const std::string& lid) { return !activeLists.contains(lid); }),
                 item.listIds.end());
+            if (item.listIds.size() != previous) changes.hashes.insert(item.contentHashHex);
             continue;
         }
         std::vector<std::string> rebuilt;
@@ -1958,14 +2002,15 @@ ClipboardCollectionMergeOutcome ClipboardHistoryStore::mergeCollectionSync(
         }
         if (item.listIds != rebuilt) {
             item.listIds = std::move(rebuilt);
-            changed = true;
+            changes.hashes.insert(item.contentHashHex);
         }
     }
 
+    const bool changed = !changes.hashes.empty() || !changes.listIds.empty();
     if (changed) {
         ++collectionRevision_;
         ++revision_;
-        if (!save()) throw std::runtime_error("无法保存同步的剪贴板历史");
+        if (!save(nullptr, removed, &changes)) throw std::runtime_error("无法保存同步的剪贴板历史");
     }
     return ClipboardCollectionMergeOutcome{changed, missingCollectionBlobs()};
 }
@@ -2107,7 +2152,7 @@ bool ClipboardHistoryStore::commitCollectionBlob(const std::string& contentHash,
     }
 
     ++revision_;
-    return save();
+    return save(&*it);
 }
 
 void ClipboardHistoryStore::retireItemBlobs(const ClipboardHistoryItem& item) {
@@ -2168,8 +2213,7 @@ std::map<std::string, const ClipboardHistoryItem*> ClipboardHistoryStore::textPa
     std::map<std::string, const ClipboardHistoryItem*> pairs;
     if (richByText.empty()) return pairs;
     for (const auto& item : items_) {
-        if (item.textBlobFile.empty() || !item.imageBlobFile.empty() || !item.rtfBlobFile.empty() ||
-            !item.htmlBlobFile.empty() || hasCollectionProtection(item) || item.expectedFormats.size() > 1) continue;
+        if (!canFoldPlain(item)) continue;
         if (auto meta = getBlobMeta(item.textBlobFile)) {
             auto it = richByText.find(meta->sha256Hex);
             if (it != richByText.end()) pairs.emplace(item.id, it->second);

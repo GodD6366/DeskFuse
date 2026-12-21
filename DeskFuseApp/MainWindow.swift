@@ -381,7 +381,7 @@ struct MainShellView: View {
                                 canGoForward: state.canGoForward,
                                 onBack: { withMotion(DFMotion.page) { state.goBack() } },
                                 onForward: { withMotion(DFMotion.page) { state.goForward() } },
-                                trailing: AnyView(topBarOverflowMenu)
+                                trailing: AnyView(pageActions)
                             )
                             if state.page.usesSplitPanes {
                                 DFGlassDivider()
@@ -529,13 +529,38 @@ struct MainShellView: View {
 
             CollapsedTopBarUpdatePill(updates: runtime.updates, openSheet: { state.updateSheetPresented = true })
             SidebarHealthButton(runtime: runtime, state: state, updates: runtime.updates)
-            topBarOverflowMenu
+            pageActions
         }
         .padding(.leading, DFMetrics.trafficLightsInset)
         .padding(.trailing, DFMetrics.shellInset + DFSpace.xs)
         .frame(height: 30)
         .padding(.bottom, 6)
         .zIndex(1)
+    }
+
+    private var pageActions: some View {
+        HStack(spacing: DFSpace.m) {
+            if state.page == .clipboard, runtime.preferences.isFeatureEnabled(.clipboard), runtime.isReady {
+                let active = runtime.clipboardSyncDeviceCount
+                let paused = runtime.clipboardPausedDeviceCount
+                HStack(spacing: DFSpace.xs) {
+                    Circle().fill(active > 0 ? DFPalette.success : Color.secondary)
+                        .frame(width: 7, height: 7)
+                    if active > 0 {
+                        Text("正在与 \(active) 台设备同步")
+                    } else if paused > 0 {
+                        Text("已暂停与 \(paused) 台设备同步")
+                    } else {
+                        Text("暂无可同步设备")
+                    }
+                }
+                .font(DFType.detail)
+                .dfSecondaryText()
+                .accessibilityElement(children: .combine)
+                DFGlassVerticalDivider().frame(height: DFSpace.l)
+            }
+            topBarOverflowMenu
+        }
     }
 
     private var topBarOverflowMenu: some View {

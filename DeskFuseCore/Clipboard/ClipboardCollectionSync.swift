@@ -594,22 +594,8 @@ public struct ClipboardCollectionSyncSnapshot: Sendable {
             throw ClipboardCollectionSyncError.unexpectedPage
         }
         let pageLists = cursor == 0 ? lists : []
-        let remaining = Array(entries.dropFirst(cursor))
-        if remaining.isEmpty {
-            return .page(
-                round: round,
-                cursor: cursor,
-                nextCursor: cursor,
-                digest: digest,
-                more: false,
-                lists: pageLists,
-                entries: []
-            )
-        }
         var batch: [SyncedClipboardEntry] = []
-        let limit = min(remaining.count, ClipboardCollectionSyncMessage.maximumEntriesPerPage)
-        for index in 0..<limit {
-            var candidateEntry = remaining[index]
+        for var candidateEntry in entries[cursor...].prefix(ClipboardCollectionSyncMessage.maximumEntriesPerPage) {
             let nextCount = batch.count + 1
             let more = (cursor + nextCount) < entries.count
             let candidate = ClipboardCollectionSyncMessage.page(

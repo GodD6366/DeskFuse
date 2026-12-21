@@ -100,6 +100,7 @@ public final class NativeAudioConnection {
         let startedAt: UInt64
         var phase: AudioSessionPhase = .negotiating
         var prepared = false
+        var receivedFirstPacket = false
     }
     public var onChanged: @MainActor (NativeAudioConnectionSnapshot) -> Void = { _ in } {
         didSet { lastPublishedSnapshot = nil }
@@ -241,18 +242,24 @@ public final class NativeAudioConnection {
         try observer.start(); environment = observer
     }
 
+    private func updateAudioStandby() {
+        if current { main.setAudioStandby(captureAllowed || receivingAllowed) }
+    }
+
     /// Consent is not persisted or copied to another main session. Enabling
     /// capture permits an authenticated peer's receive request to start this
     /// microphone, so callers must label that effect explicitly.
     public func setCaptureAllowed(_ allowed: Bool) {
         guard !stopped else { return }
         captureAllowed = allowed
+        updateAudioStandby()
         if !allowed { stop(.capture, reason: .authorizationRevoked) }
         changed()
     }
     public func setReceivingAllowed(_ allowed: Bool) {
         guard !stopped else { return }
         receivingAllowed = allowed
+        updateAudioStandby()
         if !allowed { stop(.playback, reason: .authorizationRevoked) }
         changed()
     }
@@ -278,7 +285,7 @@ public final class NativeAudioConnection {
         let request = try tracker.makeRequest(direction: direction, transport: transport,
             mediaSessionID: .systemRandom(), parameters: parameters, nowNanos: now())
         runs[direction] = Run(request: request, locallyRequested: true, startedAt: now())
-        DFLog.info("audio", "requested direction=\(direction) transport=\(transport)")
+        DFLog.info("audio", "requested direction=\(direction) transport=\(transport) channelOpen=\(main.audioMediaStatus.channelOpen)")
         ensurePollTimer()
         changed()
         do {
@@ -466,6 +473,10 @@ public final class NativeAudioConnection {
               let packet = try? AudioPacket.decode(bytes, parameters: parameters,
                                                    maximumPacketBytes: parameters.maximumPacketBytes),
               packet.sessionID == run.request.mediaSessionID else { return }
+        if !run.receivedFirstPacket, arrival >= run.startedAt {
+            runs[.playback]?.receivedFirstPacket = true
+            DFLog.info("audio", "first packet requestToPacketMs=\((arrival - run.startedAt) / 1_000_000)")
+        }
         if mediaQueue.count >= 64 { mediaQueue.removeFirst() }
         mediaQueue.append((packet, arrival))
         guard mediaWorker == nil else { return }
@@ -606,6 +617,7 @@ public final class NativeAudioConnection {
         guard !stopped else { return }
         stopAll(reason: .mainSessionChanged)
         stopped = true; captureAllowed = false; receivingAllowed = false
+        updateAudioStandby()
         environment?.stop(); environment = nil
         timer?.cancel(); timer = nil
         controlWorker?.cancel(); mediaWorker?.cancel()

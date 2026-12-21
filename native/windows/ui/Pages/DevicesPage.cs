@@ -974,7 +974,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         }
         else
         {
-            BuildLocalInspector(topStack, actions);
+            BuildLocalInspector(topStack);
         }
 
         Grid.SetRow(topStack, 0);
@@ -988,21 +988,6 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
 
     private void BuildPeerInspector(PeerStateInfo peer, StackPanel topStack, StackPanel actions)
     {
-        var medium = MediumFor(peer);
-        var rtt = RttFor(peer);
-        var statusText = peer.Connected
-            ? "在线 · 已连接"
-            : peer.Connecting
-                ? "正在重连"
-                : peer.WaitingForConnection
-                    ? "已配对 · 等待接入"
-                    : "离线";
-        var linkText = peer.Connected
-            ? $"{medium.Label()} · 已连接"
-            : peer.Connecting
-                ? "正在尝试恢复链路"
-                : "未连接";
-
         topStack.Children.Add(DFDeviceIcons.Create(peer.DisplayName, 104));
         topStack.Children.Add(new TextBlock
         {
@@ -1016,19 +1001,48 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             MaxLines = 2,
             Margin = new Thickness(0, 8, 0, 0),
         });
-        topStack.Children.Add(new TextBlock
-        {
-            Text = statusText,
-            FontSize = FontCaption,
-            FontWeight = FontWeights.Medium,
-            Foreground = peer.Connected
-                ? DFTheme.Brush("DFSuccessBrush")
-                : (peer.Connecting ? DFTheme.Brush("DFWarningBrush") : DFTheme.Brush("DFSecondaryTextBrush")),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            Margin = new Thickness(0, 2, 0, 0),
-        });
+        bool pending = peer.Connecting || peer.WaitingForConnection;
+        var status = peer.Connected ? "已连接" : pending ? BadgeFor(peer) ?? "连接中" : "已配对 · 未连接";
+        var tint = peer.Connected ? "DFSuccessBrush" : pending ? "DFAccentBrush" : "DFSecondaryTextBrush";
+        var fill = peer.Connected ? "DFSuccessSoftBrush" : pending ? "DFAccentSoftBrush" : "DFSubtleSurfaceBrush";
+        var pill = DFTheme.MakeStatusPill(status, tint, fill, tint);
+        pill.HorizontalAlignment = HorizontalAlignment.Center;
+        pill.Margin = new Thickness(0, 4, 0, 0);
+        topStack.Children.Add(pill);
         topStack.Children.Add(Divider(new Thickness(0, 12, 0, 12)));
 
+        if (!peer.Connected)
+        {
+            bool hasAddress = !string.IsNullOrWhiteSpace(_hostDraft) && ushort.TryParse(_portDraft, out var port) && port > 0;
+            topStack.Children.Add(new TextBlock
+            {
+                Text = peer.Connecting ? "正在连接对方，请稍候。" :
+                    peer.WaitingForConnection ? "请在对方的设备页选中这台电脑，发起连接。" :
+                    hasAddress ? "请确认对方已打开 DeskFuse。地址有变时，可在下方「链路」中更改地址。" :
+                    "请输入对方的地址和端口，或等待对方发起连接。",
+                FontSize = FontDetail,
+                Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+                TextWrapping = TextWrapping.Wrap,
+            });
+            if (!peer.Connecting)
+            {
+                actions.Children.Add(hasAddress
+                    ? ActionButton("重新连接", primary: true, () => ConnectWithDraft(peer))
+                    : ActionButton("输入地址连接…", primary: true, () => EditAddress(peer)));
+            }
+            if (!pending)
+            {
+                actions.Children.Add(ActionButton("等待对方连接", primary: false, () =>
+                {
+                    _shell.Engine.WaitForPeerConnection(peer.DeviceKey);
+                    _shell.ShowToast("已开启主会话等待端口");
+                    _shell.RefreshNow();
+                }));
+            }
+            return;
+        }
+
+        var rtt = RttFor(peer);
         topStack.Children.Add(new TextBlock
         {
             Text = "延迟",
@@ -1071,7 +1085,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
 
         topStack.Children.Add(new TextBlock
         {
-            Text = linkText,
+            Text = MediumFor(peer).Label(),
             FontSize = FontDetail,
             Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
             TextWrapping = TextWrapping.Wrap,
@@ -1083,28 +1097,15 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         remote.IsEnabled = peer.IsPrimary && _state.RemoteViewAvailable;
         actions.Children.Add(remote);
 
-        if (peer.Connected)
+        actions.Children.Add(ActionButton("断开连接", primary: false, () =>
         {
-            actions.Children.Add(ActionButton("断开", primary: false, () =>
-            {
-                _shell.Engine.DisconnectPeer(peer.DeviceKey);
-                _shell.ShowToast($"已断开与 {peer.DisplayName} 的连接");
-                _shell.RefreshNow();
-            }));
-        }
-        else
-        {
-            actions.Children.Add(ActionButton("重新连接", primary: true, () => ConnectWithDraft(peer)));
-            actions.Children.Add(ActionButton("等待对方连接", primary: false, () =>
-            {
-                _shell.Engine.WaitForPeerConnection(peer.DeviceKey);
-                _shell.ShowToast("已开启主会话等待端口");
-                _shell.RefreshNow();
-            }));
-        }
+            _shell.Engine.DisconnectPeer(peer.DeviceKey);
+            _shell.ShowToast($"已断开与 {peer.DisplayName} 的连接");
+            _shell.RefreshNow();
+        }));
     }
 
-    private void BuildLocalInspector(StackPanel topStack, StackPanel actions)
+    private void BuildLocalInspector(StackPanel topStack)
     {
         topStack.Children.Add(DFDeviceIcons.Create(_state.LocalDeviceName, 104, preferWindows: true));
         topStack.Children.Add(new TextBlock
@@ -1134,8 +1135,6 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         topStack.Children.Add(InspectorSection("键鼠协同", headline, detail));
         topStack.Children.Add(Divider(new Thickness(0, 12, 0, 12)));
         topStack.Children.Add(InspectorSection("局域网发现", DiscoveryHeadline(), "在「添加电脑」中查找附近设备"));
-
-        actions.Children.Add(ActionButton("添加电脑", primary: false, () => _shell.OpenPairDialog(), DFIconKind.Plus));
     }
 
     private UIElement InspectorSection(string caption, string headline, string detail)
@@ -1476,6 +1475,8 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
     private UIElement BuildPeerDetail(PeerStateInfo peer)
     {
         var grid = new Grid { ColumnSpacing = 12 };
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.65, GridUnitType.Star) });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.0, GridUnitType.Star) });
 
@@ -1486,6 +1487,15 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         var sideCard = BuildPeerSideCard(peer);
         Grid.SetColumn(sideCard, 1);
         grid.Children.Add(sideCard);
+        grid.SizeChanged += (_, e) =>
+        {
+            bool stacked = e.NewSize.Width < 684;
+            grid.RowSpacing = stacked ? 12 : 0;
+            Grid.SetColumnSpan(routeCard, stacked ? 2 : 1);
+            Grid.SetColumnSpan(sideCard, stacked ? 2 : 1);
+            Grid.SetColumn(sideCard, stacked ? 0 : 1);
+            Grid.SetRow(sideCard, stacked ? 1 : 0);
+        };
 
         return grid;
     }
@@ -1831,8 +1841,9 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
                 return peer.PingRttMs == 0 ? "<1 ms" : $"{peer.PingRttMs} ms";
             return MediumFor(peer).Label();
         }
-        if (peer.Connecting) return "重连中";
-        return "离线";
+        if (peer.Connecting) return "连接中";
+        if (peer.WaitingForConnection) return "等待接入";
+        return "未连接";
     }
 
     private static bool SameSubnet24(string left, string right)

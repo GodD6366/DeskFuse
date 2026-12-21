@@ -25,6 +25,7 @@ final class AppRuntime: ObservableObject {
     @Published private(set) var historyRevision = 0
     @Published private(set) var automaticHistory = false
     @Published private(set) var clipboardSyncDeviceCount = 0
+    @Published private(set) var clipboardPausedDeviceCount = 0
     @Published private(set) var historyCaptureNotice: String? {
         didSet { DFLog.change("runtime", "historyCaptureNotice", from: oldValue, to: historyCaptureNotice, level: .info) }
     }
@@ -104,7 +105,7 @@ final class AppRuntime: ObservableObject {
     }
     @Published private(set) var devices: DevicesModel?
     private(set) var workflows: NativeWorkflowSession?
-    private var localWorkflowFingerprint: String?
+    private(set) var localDeviceFingerprint: String?
     private var workflowOpening = false
     private(set) var automation: NativeWorkflowAutomationController?
     private var automationBridge: WorkflowAutomationBridge?
@@ -167,7 +168,7 @@ final class AppRuntime: ObservableObject {
                 let opened = try await HistorySession.open(directory: directory, ephemeralIdentity: ephemeral, limits: limits)
                 session = opened
                 let source = await opened.source
-                localWorkflowFingerprint = source.fingerprint
+                localDeviceFingerprint = source.fingerprint
                 // Marker reads run in the disposable helper. A timeout, an
                 // unknown reply or a generation change skips reconciliation:
                 // no materialization or protection token is released on a
@@ -281,7 +282,8 @@ final class AppRuntime: ObservableObject {
         return model
     }
 
-    func updateClipboardSyncDeviceCount(_ count: Int) {
+    func updateClipboardSyncDeviceCount(_ count: Int, paused: Int) {
+        if clipboardPausedDeviceCount != paused { clipboardPausedDeviceCount = paused }
         guard clipboardSyncDeviceCount != count else { return }
         clipboardSyncDeviceCount = count
         monitorOwnership()
@@ -297,7 +299,7 @@ final class AppRuntime: ObservableObject {
     }
     func retryWorkflows() {
         guard !stopping, workflows == nil, !workflowOpening,
-              let fingerprint = localWorkflowFingerprint else { return }
+              let fingerprint = localDeviceFingerprint else { return }
         workflowReady = false
         workflowError = nil
         Task { await openWorkflows(deviceID: fingerprint) }
@@ -1376,7 +1378,7 @@ final class HistoryModel: ObservableObject {
     var currentSearch: HistoryPagination.Query {
         HistoryPagination.Query(text: query, favorites: favorites, kind: kind, listID: listID)
     }
-    private var loadedSearch: HistoryPagination.Query?
+    @Published private(set) var loadedSearch: HistoryPagination.Query?
     private var loadedRevision: Int?
     private var loadedMetadataRevision: Int?
     private var loadedPages = 0
@@ -1462,7 +1464,7 @@ final class HistoryModel: ObservableObject {
                 batch.retain(visibleIDs)
             }
             if let preferred = pendingSelection, rows.contains(where: { $0.id == preferred }) { selection = preferred }
-            else if !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
+            else if !sameSearch || !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
             pendingSelection = nil
         } catch is CancellationError { }
         catch { if generation == searchGeneration { runtime.recordFailure(error); self.error = HistoryPresentation.recovery(error) } }

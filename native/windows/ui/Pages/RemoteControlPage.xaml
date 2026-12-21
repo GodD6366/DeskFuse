@@ -34,29 +34,44 @@
                 <Border x:Name="Stage" CornerRadius="16" Padding="12" BorderThickness="1"
                         Background="{ThemeResource DFGlassSurfaceOpaqueBrush}"
                         BorderBrush="{ThemeResource DFGlassBlockBorderBrush}" />
-                <TextBlock x:Name="Notice" TextWrapping="Wrap" Foreground="{ThemeResource DFWarningBrush}" />
+                <Grid x:Name="NoticeRow" ColumnSpacing="12" Visibility="Collapsed">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="Notice" TextWrapping="Wrap" VerticalAlignment="Center"
+                               Foreground="{ThemeResource DFWarningBrush}" />
+                    <Button x:Name="RetryCatalog" Grid.Column="1" Content="重新读取"
+                            Style="{StaticResource DFGlassPillButton}" />
+                </Grid>
                 <StackPanel x:Name="Catalog" Spacing="12" CornerRadius="16" Padding="16,14,16,16"
                             MinHeight="320" Background="{ThemeResource DFGlassSurfaceOpaqueBrush}"
                             BorderThickness="1" BorderBrush="{ThemeResource DFGlassBlockBorderBrush}">
-                    <Grid x:Name="AppTools" ColumnSpacing="10">
+                    <Grid x:Name="AppTools" ColumnSpacing="10" RowSpacing="8">
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto" />
                             <RowDefinition Height="Auto" />
                         </Grid.RowDefinitions>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
-                        <Border x:Name="AppHeading" VerticalAlignment="Center" />
-                        <Grid x:Name="SearchBox" Grid.Column="1" MaxWidth="164" HorizontalAlignment="Left">
-                            <TextBox x:Name="Search" PlaceholderText="搜索应用…" Width="164"
+                        <TextBlock Text="远程应用" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"
+                                   Foreground="{ThemeResource DFPrimaryTextBrush}" />
+                        <TextBlock x:Name="AppSummary" Grid.Column="1" FontSize="12" VerticalAlignment="Center"
+                                   Foreground="{ThemeResource DFSecondaryTextBrush}" TextTrimming="CharacterEllipsis" />
+                        <Button x:Name="ResetFilters" Grid.Column="2" Visibility="Collapsed" Content="清除筛选"
+                                Style="{StaticResource DFGlassPillButton}" />
+                        <Grid Grid.Column="3" Width="216">
+                            <TextBox x:Name="Search" PlaceholderText="搜索应用名称或标识符"
                                      Style="{StaticResource DFSearchTextBox}" Padding="30,4,4,4"
                                      AutomationProperties.Name="搜索应用名称或标识符" />
                             <Border x:Name="SearchGlyph" HorizontalAlignment="Left" Margin="10,0,0,0"
                                     IsHitTestVisible="False" />
                         </Grid>
-                        <ScrollViewer x:Name="CategoryScroll" Grid.Row="1" Grid.ColumnSpan="3"
+                        <ScrollViewer Grid.Row="1" Grid.ColumnSpan="4" HorizontalAlignment="Left"
                                       HorizontalScrollMode="Enabled" HorizontalScrollBarVisibility="Auto"
                                       VerticalScrollMode="Disabled" VerticalScrollBarVisibility="Disabled">
                             <StackPanel x:Name="Filters" Orientation="Horizontal" Spacing="2" Padding="3"
