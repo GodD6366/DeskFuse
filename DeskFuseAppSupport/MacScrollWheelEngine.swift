@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import DeskFuseCore
 import Foundation
@@ -11,17 +12,16 @@ public final class MacScrollWheelEngine {
     private var source: CFRunLoopSource?
     private var retry: Task<Void, Never>?
 
-    private var smoother = MacWheelGlide()
-    private var template: CGEvent?
-    private var targetPID: pid_t = 0
-    private var timer: DispatchSourceTimer?
+    private let clock = MacWheelClock()
+    private var target: (pid: pid_t, bundle: String?)?
+    private var wheelSource: (pid: pid_t, logitech: Bool, remote: Bool)?
 
     public init() {}
 
     public func configure(reverse: Bool, smooth: Bool) {
         MacScrollReversal.isEnabled = reverse
         MacWheelGlide.isEnabled = smooth
-        if !smooth { stopGlide() }
+        if !smooth { clock.disable() }
         retry?.cancel()
         retry = nil
         guard reverse || smooth else { return teardown() }
@@ -38,70 +38,68 @@ public final class MacScrollWheelEngine {
     /// Returns whether the event continues down the tap chain.
     private func receive(_ type: CGEventType, _ event: CGEvent) -> Bool {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            stopGlide()
             install()
             return true
         }
-        guard type == .scrollWheel,
-              !MacSyntheticInput.isSynthetic(
-                  userData: event.getIntegerValueField(.eventSourceUserData),
-                  sourcePID: event.getIntegerValueField(.eventSourceUnixProcessID))
-        else { return true }
-        guard MacScrollReversal.isMouseWheel(
-                  scrollPhase: event.getIntegerValueField(.scrollWheelEventScrollPhase),
-                  momentumPhase: event.getIntegerValueField(.scrollWheelEventMomentumPhase))
-        else { stopGlide(); return true }
+        let sourcePID = event.getIntegerValueField(.eventSourceUnixProcessID)
+        guard !MacSyntheticInput.isSynthetic(
+            userData: event.getIntegerValueField(.eventSourceUserData),
+            sourcePID: sourcePID
+        ) else { return true }
+        if type == .leftMouseDown { stopGlide(); return true }
+        if type == .flagsChanged {
+            clock.session.shift(event.flags.contains(.maskShift))
+            return true
+        }
+        guard type == .scrollWheel else { return true }
+        let smooth = MacWheelGlide.isEnabled
+        if smooth { identifySource(pid_t(truncatingIfNeeded: sourcePID)) }
+        guard MacScrollReversal.isMouseWheel(event) || (smooth && wheelSource?.logitech == true) else { return true }
+        if smooth, wheelSource?.remote == true, event.getIntegerValueField(.scrollWheelEventIsContinuous) == 1 {
+            return true
+        }
         if MacScrollReversal.isEnabled { MacScrollReversal.reverse(event) }
-        // The annotated session tap knows the receiving app; without one, deliver the step unsmoothed.
         let pid = pid_t(truncatingIfNeeded: event.getIntegerValueField(.eventTargetUnixProcessID))
-        if targetPID != pid { stopGlide() }
-        guard MacWheelGlide.isEnabled, pid > 1, let copy = event.copy() else { return true }
-        guard smoother.add(event, reversed: false, now: ProcessInfo.processInfo.systemUptime) else { return true }
-        template = copy
-        targetPID = pid
-        startGlide()
-        return false
+        guard smooth, pid > 1, !event.flags.contains(.maskCommand) else { return true }
+        if target?.pid != pid {
+            target = (pid, NSRunningApplication(processIdentifier: pid)?.bundleIdentifier)
+        }
+        if #unavailable(macOS 26.0), target?.bundle == "com.apple.dock" { return true }
+        return !clock.add(event, pid: pid, chrome: target?.bundle == "com.google.Chrome")
     }
 
-    private func startGlide() {
-        guard timer == nil else { return }
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + .milliseconds(8), repeating: .milliseconds(8), leeway: .milliseconds(1))
-        timer.setEventHandler { [weak self] in
-            MainActor.assumeIsolated { self?.postFrame() }
-        }
-        self.timer = timer
-        timer.resume()
-    }
-
-    private func postFrame() {
-        guard let delta = smoother.frame(now: ProcessInfo.processInfo.systemUptime) else {
-            if !smoother.isActive { stopGlide() }
-            return
-        }
-        guard let frame = template?.copy() else { return stopGlide() }
-        MacWheelGlide.write(delta, to: frame)
-        frame.setIntegerValueField(.eventSourceUserData, value: MacSyntheticInput.marker)
-        frame.timestamp = CGEventTimestamp(DispatchTime.now().uptimeNanoseconds)
-        frame.postToPid(targetPID)
+    // Logi Options may attach trackpad phases to a wheel. Conversely, remote
+    // controllers may already deliver continuous, smoothed scroll events.
+    private func identifySource(_ pid: pid_t) {
+        guard wheelSource?.pid != pid else { return }
+        let app = pid > 0 ? NSRunningApplication(processIdentifier: pid) : nil
+        let bundle = app?.bundleIdentifier ?? ""
+        let path = app?.executableURL?.path ?? ""
+        let remote = ["screensharingd", "ScreensharingAgent", "ARDAgent"].contains { path.contains($0) }
+            || ["com.teamviewer.TeamViewer", "com.teamviewer.TeamViewerHost", "com.anydesk.anydesk",
+                "com.parsec.www", "com.rustdesk.RustDesk", "com.microsoft.rdc.macos",
+                "com.realvnc.vncviewer", "com.tigervnc.vncviewer", "com.netease.uuremote"].contains(bundle)
+        wheelSource = (pid, bundle == "com.logitech.manager.daemon", remote)
     }
 
     package func stopGlide() {
-        timer?.cancel()
-        timer = nil
-        template = nil
-        smoother = MacWheelGlide()
+        clock.stop()
     }
 
     @discardableResult
     private func install() -> Bool {
+        defer { if tap != nil, MacWheelGlide.isEnabled { clock.enable() } }
         if let tap, CFMachPortIsValid(tap) {
             CGEvent.tapEnable(tap: tap, enable: true)
             return true
         }
         teardown()
         guard let tap = CGEvent.tapCreate(
-            tap: .cgAnnotatedSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
-            eventsOfInterest: CGEventMask(1) << CGEventType.scrollWheel.rawValue,
+            tap: .cgAnnotatedSessionEventTap, place: .tailAppendEventTap, options: .defaultTap,
+            eventsOfInterest: (CGEventMask(1) << CGEventType.scrollWheel.rawValue)
+                | (CGEventMask(1) << CGEventType.leftMouseDown.rawValue)
+                | (CGEventMask(1) << CGEventType.flagsChanged.rawValue),
             callback: { _, type, event, info in
                 guard let info else { return Unmanaged.passUnretained(event) }
                 nonisolated(unsafe) let callbackEvent = event
@@ -120,7 +118,9 @@ public final class MacScrollWheelEngine {
     }
 
     private func teardown() {
-        stopGlide()
+        clock.disable()
+        target = nil
+        wheelSource = nil
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         if let tap { CFMachPortInvalidate(tap) }
         tap = nil

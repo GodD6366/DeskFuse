@@ -41,6 +41,8 @@ SwiftUI、AppKit、Network（QUIC/TCP）、Security、Core Audio、Vision、Imag
 
 ## 参考项目
 
+macOS 本机鼠标平滑滚动参考了 Caldis 及贡献者开发的 [Mos 4.4.1](https://github.com/Caldis/Mos/tree/4.4.1/Mos/ScrollCore) 的默认行为。上游采用 [CC BY-NC 4.0](https://creativecommons.org/licenses/by-nc/4.0/)。DeskFuse 独立实现了滚轮曲线、刷新调度和事件投递，未引入 Mos 源文件。
+
 [Deskflow](https://github.com/deskflow/deskflow)（GPL-2.0）与 BlueSync 仅作为交互行为研究背景；本项目不复制其代码或测试材料，也不因此改变自身许可。来源声明不能替代对实际引入代码的逐项审查。
 
 [OpenLogi](https://github.com/AprilNEA/OpenLogi)（MIT/Apache-2.0，© AprilNEA）是 Logitech Options+ 的开源替代项目。DeskFuse 的鼠标 HID++ 支持参考了它的设备兼容列表和 feature 寻址方式（reprogrammable controls 0x1b04、UnifiedBattery 0x1004、SmartShift 0x2110），协议知识来自其公开代码里针对各 feature 的逆向说明；DeskFuse 使用自有 Swift/IOKit 实现，未复制其源码。

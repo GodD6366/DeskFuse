@@ -1,56 +1,46 @@
 import Foundation
 
-/// Turns stepped mouse-wheel ticks into an eased stream of pixel deltas (the Mos curve, with the
-/// owner's tuned step 20 / speed 3 / duration 3.9).
+/// Distance interpolation, before the wheel's per-frame peak filter.
+/// Mos settings: step 20, speed 3, duration 3.9 on a 5.2 scale.
 public struct ScrollSmoother: Sendable {
-    /// Each tick scrolls at least this many points before `speed` amplifies it.
     static let step = 20.0
     static let speed = 3.0
-    /// Share of the remaining distance covered per 1/60 s (Mos duration 3.9 → 1 − √(3.9 / 5.2)).
-    static let fractionPer60Hz = 0.134
     static let deadZone = 1.0
-
-    private var target = (y: 0.0, x: 0.0)
-    private var current = (y: 0.0, x: 0.0)
+    // 1 - sqrt(3.9 / 5.2), rounded to three decimal places.
+    static let transition = 0.134
+    private(set) var remaining = (y: 0.0, x: 0.0)
 
     public init() {}
 
     public var isIdle: Bool {
-        abs(target.y - current.y) <= Self.deadZone && abs(target.x - current.x) <= Self.deadZone
+        max(abs(remaining.y), abs(remaining.x)) <= Self.deadZone
     }
 
-    /// Adds one wheel tick in points. Reversing direction drops the unscrolled remainder so the
-    /// page turns around immediately instead of finishing the old glide first.
     public mutating func add(y: Double, x: Double) {
-        Self.accumulate(Self.amplified(y), into: &target.y, current: &current.y)
-        Self.accumulate(Self.amplified(x), into: &target.x, current: &current.x)
+        remaining.y = Self.accumulate(y, over: remaining.y)
+        remaining.x = Self.accumulate(x, over: remaining.x)
     }
 
-    /// The delta to post for a frame `elapsed` seconds after the previous one; `nil` once settled.
+    private static func accumulate(_ tick: Double, over rest: Double) -> Double {
+        guard tick != 0 else { return 0 }
+        let distance = max(abs(tick), step) * speed
+        return (tick * rest > 0 ? rest : 0) + (tick < 0 ? -distance : distance)
+    }
+
     public mutating func frame(elapsed: Double) -> (y: Double, x: Double)? {
         guard !isIdle else {
-            self = ScrollSmoother()
+            self = Self()
             return nil
         }
-        let fraction = 1 - pow(1 - Self.fractionPer60Hz, max(0, elapsed) * 60)
-        let delta = (y: (target.y - current.y) * fraction, x: (target.x - current.x) * fraction)
-        current = (current.y + delta.y, current.x + delta.x)
+        return interpolate(frameScale: max(0, elapsed) * 60)
+    }
+
+    /// During momentum shutdown the peak filter still needs the sub-point tail.
+    mutating func interpolate(frameScale: Double) -> (y: Double, x: Double) {
+        let fraction = 1 - pow(1 - Self.transition, frameScale)
+        let delta = (remaining.y * fraction, remaining.x * fraction)
+        remaining.y -= delta.0
+        remaining.x -= delta.1
         return delta
-    }
-
-    private static func amplified(_ value: Double) -> Double {
-        guard value != 0 else { return 0 }
-        return (abs(value) < step ? (value < 0 ? -step : step) : value) * speed
-    }
-
-    private static func accumulate(_ value: Double, into target: inout Double, current: inout Double) {
-        guard value != 0 else { return }
-        let remaining = target - current
-        if remaining * value < 0 {
-            target = value
-            current = 0
-        } else {
-            target += value
-        }
     }
 }
