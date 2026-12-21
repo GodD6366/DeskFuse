@@ -300,6 +300,20 @@ Bytes decodeImageToBgra(const Bytes& imageBytes, UINT& width, UINT& height) {
     return bgra;
 }
 
+bool isTemporaryClipboardImage(const std::filesystem::path& path) {
+    wchar_t temp[MAX_PATH + 1]{};
+    const auto length = GetTempPathW(static_cast<DWORD>(std::size(temp)), temp);
+    if (!length || length >= std::size(temp)) return false;
+    // GetTempPathW includes the trailing backslash, so "Temp2" cannot match "Temp".
+    const auto normalized = path.lexically_normal();
+    if (_wcsnicmp(normalized.c_str(), temp, length) != 0) return false;
+    const auto ext = normalized.extension();
+    for (const auto* image : {L".png", L".jpg", L".jpeg", L".bmp", L".tif", L".tiff", L".webp"}) {
+        if (_wcsicmp(ext.c_str(), image) == 0) return true;
+    }
+    return false;
+}
+
 Bytes imageToDib(const Bytes& png) {
     UINT width = 0, height = 0;
     Bytes bgra = decodeImageToBgra(png, width, height);
@@ -928,8 +942,7 @@ class Win32Platform final : public Platform {
             GlobalUnlock(handle);
             return out;
         };
-        // A file copy can also expose text or a preview bitmap. Never broadcast those
-        // instead of the original files when file sync is active.
+        // A regular file copy can also expose text or a preview bitmap.
         if (includeFiles && IsClipboardFormatAvailable(CF_HDROP)) {
             if (snapshot.isOwnPublication) return result;
             const auto effect = readHandle(RegisterClipboardFormatW(L"Preferred DropEffect"), 64);
@@ -952,8 +965,12 @@ class Win32Platform final : public Platform {
             }
             snapshot.files = std::move(paths);
             result.status = ClipboardReadStatus::ok;
-            return result;
+            // Screenshot tools may recycle a temporary file on the next capture.
+            // Keep the file as a fallback until we have the current bitmap.
+            if (count != 1 || !isTemporaryClipboardImage(snapshot.files.front()) ||
+                IsClipboardFormatAvailable(RegisterClipboardFormatW(L"Shell IDList Array"))) return result;
         }
+        const bool stagedImage = !snapshot.files.empty();
         auto readText = [&](UINT format) -> std::string {
             if (!IsClipboardFormatAvailable(format)) return {};
             HANDLE handle = GetClipboardData(format);
@@ -984,12 +1001,12 @@ class Win32Platform final : public Platform {
             return wideToUtf8(text);
         };
 
-        const std::string text = readText(CF_UNICODETEXT);
+        const std::string text = stagedImage ? std::string{} : readText(CF_UNICODETEXT);
         if (!text.empty()) {
             snapshot.formats["public.utf8-plain-text"] = Bytes(text.begin(), text.end());
         }
         Bytes rawRtf;
-        if (rtfFormat_ && IsClipboardFormatAvailable(rtfFormat_)) {
+        if (!stagedImage && rtfFormat_ && IsClipboardFormatAvailable(rtfFormat_)) {
             auto rtf = readHandle(rtfFormat_, kClipboardMaxMarkupFormatBytes);
             if (rtf.oversized) {
                 diagnostics.push_back("RTF 超过读取上限 (" + std::to_string(rtf.rawSize) +
@@ -1003,7 +1020,7 @@ class Win32Platform final : public Platform {
             }
         }
         Bytes rawHtml;
-        if (htmlFormat_ && IsClipboardFormatAvailable(htmlFormat_)) {
+        if (!stagedImage && htmlFormat_ && IsClipboardFormatAvailable(htmlFormat_)) {
             auto html = readHandle(htmlFormat_, kClipboardMaxMarkupFormatBytes);
             if (html.oversized) {
                 diagnostics.push_back("HTML 超过读取上限 (" + std::to_string(html.rawSize) +
@@ -1141,6 +1158,10 @@ class Win32Platform final : public Platform {
             }
         }
 
+        if (stagedImage) {
+            if (!snapshot.formats.contains("public.png")) return result;
+            snapshot.files.clear();
+        }
         if (!snapshot.formats.empty()) {
             std::vector<std::string> parts;
             if (!imageCaptureSummary.empty()) {
