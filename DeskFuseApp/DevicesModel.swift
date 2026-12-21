@@ -1087,7 +1087,10 @@ final class DevicesModel: ObservableObject {
     }
 
     func clipboardSyncStateChanged() {
-        runtime?.updateClipboardSyncDeviceCount(sessions.count(where: \.clipboardSyncActive))
+        runtime?.updateClipboardSyncDeviceCount(
+            sessions.count(where: \.clipboardSyncActive),
+            paused: sessions.count { $0.mainActive && $0.clipboardSyncPaused }
+        )
     }
 
     func createSession(_ peer: TrustedPeer) -> DevicesPeerSession? {
@@ -1808,6 +1811,9 @@ final class DevicesModel: ObservableObject {
         let wanted = !stopping && microphoneInUse && microphoneEnabled
         guard wanted else {
             microphoneRetry?.cancel(); microphoneRetry = nil
+            // Back off failures only within one continuous reader demand.
+            // The next app opening the mic should be served immediately.
+            lastMicrophoneAttemptPeerID = nil
             audioPlaybackOwner?.stopAudio(.playback)
             return
         }

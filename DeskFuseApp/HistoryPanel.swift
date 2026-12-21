@@ -96,7 +96,8 @@ final class HistoryPanelModel: ObservableObject {
     private var search = HistorySearchGeneration()
     private let pageSize = 120
     private var pagination = HistoryPagination()
-    private var loadedSearch: HistoryPagination.Query?
+    // Key only the result scrollers by the query that produced the visible rows.
+    @Published private(set) var loadedSearch: HistoryPagination.Query?
     private var loadedRevision: Int?
     private var loadedPages = 0
     private var pendingMoves: [(direction: HistoryMasonryNavigation.Direction, mode: ClipboardPresentation, extending: Bool)] = []
@@ -210,7 +211,6 @@ final class HistoryPanelModel: ObservableObject {
         self.favoritesOnly = favorites
         self.selectedKind = kind
         self.listID = listID
-        dockScrolledFromStart = false
         reload(immediate: true)
     }
 
@@ -324,11 +324,11 @@ final class HistoryPanelModel: ObservableObject {
         retryTask = nil
         let filters = currentSearch
         let revision = runtime.historyRevision
-        let filterUnchanged = filters == loadedSearch && search.actionable != nil
-        if filters != loadedSearch { batch = OrderedHistorySelection() }
-        let requestGeneration = filterUnchanged ? search.beginRefreshing() : search.begin()
+        let sameSearch = filters == loadedSearch
+        if !sameSearch { batch = OrderedHistorySelection() }
+        let requestGeneration = sameSearch && search.actionable != nil ? search.beginRefreshing() : search.begin()
         pagination.reset()
-        let pages = filters == loadedSearch ? max(1, loadedPages) : 1
+        let pages = sameSearch ? max(1, loadedPages) : 1
         let activeListID = filters.listID
 
         guard runtime.isReady, let session = runtime.session else {
@@ -400,15 +400,17 @@ final class HistoryPanelModel: ObservableObject {
                 self.rows = found
                 self.batch.retain(Set(found.map(\.id)))
                 self.totalCount = resolvedTotal ?? found.count
-                if let previewing = self.previewingID, !found.contains(where: { $0.id == previewing }) {
+                if !sameSearch {
+                    self.scrollRequestID = nil
+                    self.dockScrolledFromStart = false
+                    self.dismissBubblePreview()
+                } else if let previewing = self.previewingID, !found.contains(where: { $0.id == previewing }) {
                     self.dismissBubblePreview()
                 }
                 if let hovered = self.dockHoverMachine.activeEntryID, !found.contains(where: { $0.id == hovered }) {
                     self.dismissDockHoverPreview(suppressPointer: false)
                 }
-                if let selected = self.selection, found.contains(where: { $0.id == selected }) {
-                    // Keep the current selection across a refresh.
-                } else {
+                if !sameSearch || !found.contains(where: { $0.id == self.selection }) {
                     self.selection = found.first?.id
                 }
                 if !self.pendingMoves.isEmpty {
@@ -520,7 +522,7 @@ final class HistoryPanelModel: ObservableObject {
     func move(_ direction: HistoryMasonryNavigation.Direction, displayMode: ClipboardPresentation, extending: Bool = false) {
         dismissDockHoverPreview(suppressPointer: true)
         // Resolve early key presses against the new first page, never the previous session's rows.
-        if loadedSearch == nil && loading {
+        if loadedSearch != currentSearch && loading {
             pendingMoves.append((direction, displayMode, extending))
             return
         }
@@ -1385,7 +1387,7 @@ struct HistoryPanelView: View {
                     .scrollIndicators(.never)
                 }
             }
-            .id(model.sessionID)
+            .id(model.loadedSearch)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .onAppear {
                 if let id = model.selection { proxy.scrollTo(id) }
@@ -1582,7 +1584,7 @@ struct HistoryPanelView: View {
                         .historyInfiniteScroll(model.nextPage, axis: .horizontal, load: model.loadNextPage)
                     }
                     .scrollIndicators(.never)
-                    .id(model.sessionID)
+                    .id(model.loadedSearch)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)

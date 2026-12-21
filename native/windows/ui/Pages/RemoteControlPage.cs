@@ -40,6 +40,8 @@ public sealed partial class RemoteControlPage : UserControl, IRefreshablePage
         _shell = shell;
         InitializeComponent();
         Refresh.Click += (_, _) => RefreshCatalog();
+        RetryCatalog.Click += (_, _) => RefreshCatalog();
+        ResetFilters.Click += (_, _) => ClearFilters();
         CloseAll.Click += (_, _) =>
         {
             _shell.Engine.CloseRemoteDesktop();
@@ -54,15 +56,6 @@ public sealed partial class RemoteControlPage : UserControl, IRefreshablePage
             _shell.RefreshNow();
         };
         Search.TextChanged += (_, _) => FilterApplications();
-        AppTools.SizeChanged += (_, e) =>
-        {
-            bool wide = e.NewSize.Width >= 920;
-            Grid.SetColumn(CategoryScroll, wide ? 2 : 0);
-            Grid.SetColumnSpan(CategoryScroll, wide ? 1 : 3);
-            Grid.SetRow(CategoryScroll, wide ? 0 : 1);
-            CategoryScroll.HorizontalAlignment = wide ? HorizontalAlignment.Right : HorizontalAlignment.Left;
-            AppTools.RowSpacing = wide ? 0 : 8;
-        };
         RegisterPropertyChangedCallback(VisibilityProperty, (_, _) =>
         {
             if (Visibility == Visibility.Collapsed) ResetCatalog();
@@ -137,9 +130,10 @@ public sealed partial class RemoteControlPage : UserControl, IRefreshablePage
             : DFIcons.Make(DFIconKind.RefreshCw, 14, DFTheme.Brush("DFSecondaryTextBrush"));
         PeerTrack.Child = _state.Trusted ? BuildPeerTabs() : null;
         Notice.Text = _catalog?.Error ?? "";
-        Notice.Visibility = Visible(Notice.Text.Length > 0);
+        NoticeRow.Visibility = Visible(Available && !_loading && Notice.Text.Length > 0);
         BuildStage();
-        Catalog.Visibility = Visible(Available);
+        // A single catalog request serves both panels. Avoid a second empty or loading panel on failure.
+        Catalog.Visibility = Visible(Available && (_catalog?.Applications.Count > 0 || (!_loading && Notice.Text.Length == 0)));
         if (Available) BuildApplications();
     }
 
@@ -604,11 +598,8 @@ public sealed partial class RemoteControlPage : UserControl, IRefreshablePage
     private void BuildApplications()
     {
         var apps = _catalog?.Applications ?? new List<RemoteApplication>();
-        var running = apps.Count(a => a.ProcessID.HasValue);
-        AppHeading.Child = Heading("远程应用", _loading && apps.Count == 0 ? "正在读取" : $"{running} 运行中", running > 0);
+        AppTools.Visibility = Visible(apps.Count > 0);
         SearchGlyph.Child = DFIcons.Make(DFIconKind.Search, 14, DFTheme.Brush("DFSecondaryTextBrush"));
-        Search.IsEnabled = apps.Count > 0;
-        CategoryScroll.Visibility = Visible(apps.Count > 0);
         Filters.Children.Clear();
         foreach (var category in Categories)
         {
@@ -631,6 +622,14 @@ public sealed partial class RemoteControlPage : UserControl, IRefreshablePage
         FilterApplications();
     }
 
+    private void ClearFilters()
+    {
+        _category = "全部";
+        Search.Text = "";
+        BuildApplications();
+        Search.Focus(FocusState.Programmatic);
+    }
+
     private void FilterApplications()
     {
         var query = Search.Text.Trim();
@@ -640,6 +639,11 @@ public sealed partial class RemoteControlPage : UserControl, IRefreshablePage
              app.BundleIdentifier?.Contains(query, StringComparison.OrdinalIgnoreCase) == true)).ToList() ?? new();
         var running = matches.Where(app => app.ProcessID.HasValue).ToList();
         var installed = matches.Where(app => !app.ProcessID.HasValue).ToList();
+        var filtering = query.Length > 0 || _category != "全部";
+        AppSummary.Text = filtering
+            ? $"匹配 {matches.Count} / {apps?.Count ?? 0}"
+            : $"{matches.Count} 个应用 · {running.Count} 个运行中";
+        ResetFilters.Visibility = Visible(filtering && matches.Count > 0);
         RunningTitle.Text = $"运行中   {running.Count}";
         InstalledTitle.Text = $"已安装   {installed.Count}";
         RunningApps.ItemsSource = running;
@@ -651,18 +655,20 @@ public sealed partial class RemoteControlPage : UserControl, IRefreshablePage
         if (matches.Count > 0) return;
         if (apps is { Count: > 0 })
         {
-            var empty = Status("没有匹配的应用", "试试其他名称或分类。", icon: DFIconKind.Search);
-            empty.Children.Add(ActionButton("清除筛选", () =>
-            {
-                _category = "全部";
-                Search.Text = "";
-                BuildApplications();
-                Search.Focus(FocusState.Programmatic);
-            }));
+            var empty = Status("没有匹配的应用", "试试其他名称或分类，或清除筛选查看全部应用。", icon: DFIconKind.Search);
+            var clear = ActionButton("清除筛选", ClearFilters, true);
+            clear.HorizontalAlignment = HorizontalAlignment.Center;
+            empty.Children.Add(clear);
             AppStatus.Child = empty;
         }
-        else if (_loading) AppStatus.Child = Status("正在读取应用列表…", _state.DisplayPeerName, true);
-        else AppStatus.Child = Status("暂无可打开的远程应用", "请在对端打开应用后刷新，或检查对端是否支持独立窗口采集。", icon: DFIconKind.Grid);
+        else if (!_loading && Notice.Text.Length == 0)
+        {
+            var empty = Status("暂无可打开的远程应用", "在对方电脑上打开应用，再刷新列表。", icon: DFIconKind.Grid);
+            var refresh = ActionButton("刷新列表", RefreshCatalog);
+            refresh.HorizontalAlignment = HorizontalAlignment.Center;
+            empty.Children.Add(refresh);
+            AppStatus.Child = empty;
+        }
     }
 
     private void OpenApplication(object sender, RoutedEventArgs e)

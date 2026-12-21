@@ -402,22 +402,9 @@ struct DevicesPageView: View {
     private func peerInspector(_ peer: TrustedPeer) -> some View {
         let session = model.session(for: peer)
         let active = session?.mainActive == true
-        let reconnecting = session?.reconnecting == true
-        let medium = linkInfo(for: peer).medium
-        let transport = session?.mainSnapshot?.transport == .quic ? "QUIC" : "TCP"
-        let rtt = active ? session?.controlRoundTripMilliseconds : nil
-        let statusText: String = {
-            if active { return "在线 · 已连接" }
-            if reconnecting { return "正在重连" }
-            if session == nil { return "已配对 · 尚未建立会话" }
-            return "离线"
-        }()
-        let linkText: String = {
-            if active { return "\(medium.label) · \(transport)" }
-            if reconnecting { return "正在尝试恢复链路" }
-            return "未连接"
-        }()
-
+        let link = linkInfo(for: peer)
+        let pending = session?.busy == true || session?.hasMainAttempt == true || link.reconnecting
+        let status = active ? "已连接" : (pending ? link.badge ?? "连接中" : "已配对 · 未连接")
         return VStack(spacing: 0) {
             DeviceProductIconView(displayName: peer.name, size: 104)
             Text(peer.name)
@@ -425,41 +412,49 @@ struct DevicesPageView: View {
                 .lineLimit(2)
                 .multilineTextAlignment(.center)
                 .padding(.top, DFSpace.s)
-            Text(statusText)
-                .font(DFType.caption.weight(.medium))
-                .foregroundStyle(active ? DFPalette.success : (reconnecting ? DFPalette.warning : DFPalette.secondaryText(scheme)))
-                .padding(.top, 2)
+            DFStatusPill(text: status, tone: active ? .success : (pending ? .accent : .neutral))
+                .padding(.top, DFSpace.xs)
 
             DFGlassDivider()
                 .padding(.vertical, DFSpace.m)
 
-            Text("延迟")
-                .font(DFType.caption)
-                .dfSecondaryText()
-                .frame(maxWidth: .infinity, alignment: .leading)
-            HStack(alignment: .bottom) {
-                HStack(alignment: .firstTextBaseline, spacing: 4) {
-                    Text(rtt.map { $0 == 0 ? "<1" : "\($0)" } ?? "—")
-                        .font(rtt == nil ? DFType.metricSmall : DFType.heroMetric)
-                    if rtt != nil {
-                        Text("ms")
-                            .font(DFType.metricSmall)
-                            .foregroundStyle(DFPalette.secondaryText(scheme))
+            if active {
+                let rtt = link.rtt
+                Text("延迟")
+                    .font(DFType.caption)
+                    .dfSecondaryText()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                HStack(alignment: .bottom) {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(rtt.map { $0 == 0 ? "<1" : "\($0)" } ?? "—")
+                            .font(rtt == nil ? DFType.metricSmall : DFType.heroMetric)
+                        if rtt != nil {
+                            Text("ms")
+                                .font(DFType.metricSmall)
+                                .foregroundStyle(DFPalette.secondaryText(scheme))
+                        }
                     }
+                    Spacer(minLength: DFSpace.s)
+                    RouteLatencyBars(level: RouteLatencyBars.level(rtt: rtt, unreachable: false), scale: 1.6)
                 }
-                Spacer(minLength: DFSpace.s)
-                RouteLatencyBars(level: RouteLatencyBars.level(rtt: rtt, unreachable: !active), scale: 1.6)
+                let transport = session?.mainSnapshot?.transport == .quic ? "QUIC" : "TCP"
+                Text("\(link.medium.label) · \(transport)")
+                    .font(DFType.detail)
+                    .dfSecondaryText()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.top, DFSpace.xs)
+            } else {
+                Text(connectionHint(session))
+                    .font(DFType.detail)
+                    .dfSecondaryText()
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Text(linkText)
-                .font(DFType.detail)
-                .dfSecondaryText()
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.top, 6)
 
             Spacer(minLength: DFSpace.m)
 
             VStack(spacing: DFSpace.s) {
-                if let openRemote {
+                if active, let openRemote {
                     Button { openRemote(.remoteControl) } label: {
                         Label("远程控制", systemImage: "display")
                             .frame(maxWidth: .infinity)
@@ -467,23 +462,34 @@ struct DevicesPageView: View {
                     .buttonStyle(.dfGlassSecondary(compact: true))
                     .frame(maxWidth: .infinity)
                 }
-                if let session {
-                    if active {
-                        Button("断开") { session.disconnect() }
-                            .buttonStyle(.dfGlassSecondary(compact: true))
-                            .frame(maxWidth: .infinity)
-                    } else if session.canReconnect {
-                        Button("重新连接") { Task { await session.reconnect() } }
-                            .buttonStyle(.df(.primary, compact: true))
-                            .frame(maxWidth: .infinity)
-                    }
-                } else {
+                if let session, active {
+                    Button("断开连接") { session.disconnect() }
+                        .buttonStyle(.dfGlassSecondary(compact: true))
+                        .frame(maxWidth: .infinity)
+                } else if let session, session.canReconnect {
+                    Button("重新连接") { Task { await session.reconnect() } }
+                        .buttonStyle(.df(.primary, compact: true))
+                        .frame(maxWidth: .infinity)
+                } else if !pending {
                     Button("等待对方连接") { Task { await model.waitForConnection(to: peer) } }
                         .buttonStyle(.df(.primary, compact: true))
                         .frame(maxWidth: .infinity)
                 }
             }
         }
+    }
+
+    private func connectionHint(_ session: DevicesPeerSession?) -> String {
+        guard let session else { return "可等待对方连接，也可以在下方手动输入对方的地址。" }
+        if session.hasMainAttempt, session.mainSnapshot?.phase == .waiting {
+            return "请在对方的设备页选中这台电脑，发起连接。"
+        }
+        if session.reconnecting { return session.mainStatus }
+        if session.hasMainAttempt {
+            return session.mainSnapshot?.phase == .checkingTrust ? "正在验证双方会话…" : "正在连接对方，请稍候。"
+        }
+        if session.busy { return "正在准备连接…" }
+        return "请确认对方已打开 DeskFuse。地址有变时，可在下方「链路」中重新发现或更改地址。"
     }
 
     private var localInspector: some View {
@@ -536,17 +542,6 @@ struct DevicesPageView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-
-            Spacer(minLength: DFSpace.m)
-
-            Button { showingAdd = true } label: {
-                HStack(spacing: 5) {
-                    DFIcon(.plus, size: 12, lineWidth: 2.1)
-                    Text("添加电脑")
-                }
-            }
-            .buttonStyle(.dfGlassSecondary)
-            .frame(maxWidth: .infinity)
         }
     }
 
@@ -619,10 +614,14 @@ struct DevicesPageView: View {
             } else {
                 badge = medium.label
             }
+        } else if session?.hasMainAttempt == true && session?.mainSnapshot?.phase == .waiting {
+            badge = "等待接入"
         } else if session?.reconnecting == true {
             badge = "重连中"
+        } else if session?.hasMainAttempt == true || session?.busy == true {
+            badge = "连接中"
         } else {
-            badge = "离线"
+            badge = "未连接"
         }
         return (medium, badge, session?.reconnecting == true, active ? session?.controlRoundTripMilliseconds : nil)
     }
@@ -1620,12 +1619,8 @@ private struct UnmanagedPeerDetailView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: DFSpace.m) {
-            DFSectionLabel("开始连接", icon: .wifi)
             HStack(spacing: DFSpace.s) {
-                Button("等待对方连接") {
-                    Task { await model.waitForConnection(to: peer) }
-                }
-                .buttonStyle(.dfPrimary)
+                DFSectionLabel("连接地址", icon: .wifi)
                 Spacer()
                 Button("解除配对…", role: .destructive, action: forget)
                     .buttonStyle(.df(.destructive, compact: true))

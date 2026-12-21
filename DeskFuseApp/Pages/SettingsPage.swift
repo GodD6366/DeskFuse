@@ -116,18 +116,18 @@ struct SettingsPageView: View {
                                  select: runtime.setKeepAwake)
         }
 
-        tools
         VStack(spacing: 0) {
-            SettingsDisclosure("剪贴板历史", summary: Self.historySummary(runtime.preferences)) {
+            SettingsDisclosure("剪贴板历史", icon: .clipboard, summary: Self.historySummary(runtime.preferences)) {
                 clipboardHistorySection
             }
-            SettingsDisclosure("功能管理", summary: Self.featureSummary(runtime.preferences),
+            SettingsDisclosure("功能管理", icon: .sliders, summary: Self.featureSummary(runtime.preferences),
                                initiallyExpanded: featureTarget != nil) {
                 featureControls
             }
             .id(ScrollTarget.features)
             .onAppear { if featureTarget != nil { proxy.scrollTo(ScrollTarget.features, anchor: .top) } }
         }
+        tools
     }
 
     private var tools: some View {
@@ -395,20 +395,11 @@ struct SettingsPageView: View {
                         .buttonStyle(.df(.secondary, compact: true))
                 }
             }
-            if DeskFuseSupport.websiteURL != nil || DeskFuseSupport.releasesURL != nil || DeskFuseSupport.issuesURL != nil {
-                DFDivider()
-                DFSettingRow(title: "官方网站与支持") {
-                    Menu("更多链接") {
-                        if let url = DeskFuseSupport.websiteURL { Link("官方网站", destination: url) }
-                        if let url = DeskFuseSupport.releasesURL { Link("发行说明", destination: url) }
-                        if let url = DeskFuseSupport.issuesURL { Link("已报告的问题", destination: url) }
-                    }
-                    .fixedSize()
-                }
-            }
         }
 
-        SettingsDisclosure("故障排查与维护") {
+        let showsAudioComponents = !runtime.preferences.isFeatureEnabled(.microphone) && audioComponents != nil
+        SettingsDisclosure("故障排查与维护", icon: .settings,
+                           summary: showsAudioComponents ? "数据目录 · 旧版数据 · 音频组件" : "数据目录 · 旧版数据") {
             DFSection {
                 DFSettingRow(title: "数据目录") {
                     Button("在访达中打开") { NSWorkspace.shared.open(runtime.directory) }
@@ -432,7 +423,7 @@ struct SettingsPageView: View {
                     }
                 }
             }
-            if !runtime.preferences.isFeatureEnabled(.microphone), let audioComponents {
+            if showsAudioComponents, let audioComponents {
                 // The disabled feature page cannot present its normal driver controls.
                 AudioComponentsView(model: audioComponents)
             }
@@ -473,13 +464,15 @@ struct SettingsPageView: View {
 
 struct SettingsDisclosure<Content: View>: View {
     let title: String
+    let icon: DFLucideIcon?
     let summary: String?
     let content: Content
     @State private var expanded: Bool
 
-    init(_ title: String, summary: String? = nil, initiallyExpanded: Bool = false,
+    init(_ title: String, icon: DFLucideIcon? = nil, summary: String? = nil, initiallyExpanded: Bool = false,
          @ViewBuilder content: () -> Content) {
         self.title = title
+        self.icon = icon
         self.summary = summary
         _expanded = State(initialValue: initiallyExpanded)
         self.content = content()
@@ -494,10 +487,15 @@ struct SettingsDisclosure<Content: View>: View {
                     .padding(DFSpace.l)
             } label: {
                 HStack(spacing: DFSpace.s) {
-                    Text(title).font(DFType.body)
-                    Spacer()
+                    if let icon {
+                        DFIcon(icon, size: 15).dfSecondaryText().accessibilityHidden(true)
+                    }
+                    Text(title).font(DFType.bodyMedium).fixedSize()
+                    Spacer(minLength: DFSpace.s)
                     if let summary {
                         Text(summary).font(DFType.detail).dfSecondaryText()
+                            .multilineTextAlignment(.trailing)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .frame(minHeight: DFMetrics.cardRowHeight)
@@ -581,18 +579,25 @@ private struct PermissionsPage: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DFSpace.xl) {
+        VStack(alignment: .leading, spacing: DFSpace.l) {
             if snapshot.secureInput {
                 DFNotice(tone: .warning, title: "系统安全输入已开启",
                          message: "本机不能采集键盘输入。作为被控端时，DeskFuse 不会因此交还鼠标控制。")
             }
 
-            DFSection("系统权限", icon: .shield,
-                      footer: "核心权限（辅助功能、输入监控、屏幕录制）用于键鼠共享与远程屏幕共享；Wi-Fi 场景与麦克风会在实际使用时按需申请。") {
-                ForEach(Array(DeskFusePermission.allCases.enumerated()), id: \.element.id) { index, permission in
-                    if index > 0 { DFDivider() }
-                    permissionRow(permission)
-                }
+            let core = DeskFusePermission.onboardingCore
+            let granted = core.filter { snapshot.isGranted($0) }.count
+            HStack(spacing: DFSpace.s) {
+                DFStatusPill(text: "核心权限已生效 \(granted) / \(core.count)",
+                             tone: granted == core.count ? .success : .neutral)
+                Spacer(minLength: DFSpace.s)
+                Button("重新检查") { coordinator.refreshLive(probeFreshTCC: true) }
+                    .buttonStyle(.df(.secondary, compact: true))
+                Button("打开权限引导") { coordinator.presentOnboarding(manual: true) }
+                    .buttonStyle(.df(.secondary, compact: true))
+            }
+            if let notice = coordinator.lastNotice {
+                Text(notice).font(DFType.caption).foregroundStyle(DFPalette.warning)
             }
 
             if showsRelaunchAssist, coordinator.canRelaunchApp() {
@@ -609,41 +614,37 @@ private struct PermissionsPage: View {
                 )
             }
 
-            HStack(spacing: DFSpace.s) {
-                Button("重新检查") { coordinator.refreshLive(probeFreshTCC: true) }
-                    .buttonStyle(.dfSecondary)
-                Button("打开权限引导") { coordinator.presentOnboarding(manual: true) }
-                    .buttonStyle(.dfSecondary)
-                Spacer()
+            DFSection("核心权限 · 键鼠共享与远程屏幕", icon: .shield, padding: DFSpace.m) {
+                permissionRows(core)
             }
-
-            if let notice = coordinator.lastNotice {
-                Text(notice).font(DFType.caption).foregroundStyle(DFPalette.warning)
+            DFSection("按需授权 · Wi-Fi 场景与麦克风", icon: .lock, padding: DFSpace.m) {
+                permissionRows(DeskFusePermission.onboardingOptional)
             }
         }
         .onAppear { coordinator.beginLiveObservation() }
         .onDisappear { coordinator.endLiveObservation() }
     }
 
+    private func permissionRows(_ permissions: [DeskFusePermission]) -> some View {
+        ForEach(Array(permissions.enumerated()), id: \.element.id) { index, permission in
+            if index > 0 { DFDivider() }
+            permissionRow(permission)
+        }
+    }
+
     private func permissionRow(_ permission: DeskFusePermission) -> some View {
         let status = snapshot[permission]
         let isGuided = coordinator.guidedPermission == permission
         let isRequesting = coordinator.requestingPermissions.contains(permission)
-        let tone: DFTone = status.isGranted
-            ? .success
-            : ((status.needsRelaunchToActivate || isGuided) ? .accent : .warning)
+        let optionalPrompt = !permission.isCoreOnboarding && status == .notDetermined
+        let tone: DFTone = isGuided && !status.isGranted ? .accent : (optionalPrompt ? .neutral : status.tone)
 
         return HStack(spacing: DFSpace.m) {
             permissionIcon(status.isGranted ? .checkCircle : permission.icon, tone: tone)
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: DFSpace.xs + 2) {
-                    Text(permission.title).font(DFType.body)
-                    if permission.isCoreOnboarding {
-                        DFGlassMicroBadge("核心", tint: status.isGranted ? DFPalette.success : DFPalette.accent)
-                    }
-                }
+                Text(permission.title).font(DFType.bodyMedium)
                 Text(permission.summary)
-                    .font(DFType.tiny)
+                    .font(DFType.detail)
                     .dfSecondaryText()
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -708,8 +709,17 @@ private struct AboutHeaderCard: View {
                 Text("版本 \(updates.currentVersionLabel)")
                     .font(DFType.detail)
                     .dfSecondaryText()
+                    .textSelection(.enabled)
             }
-            Spacer()
+            Spacer(minLength: DFSpace.s)
+            if DeskFuseSupport.websiteURL != nil || DeskFuseSupport.releasesURL != nil || DeskFuseSupport.issuesURL != nil {
+                Menu("支持链接") {
+                    if let url = DeskFuseSupport.websiteURL { Link("官方网站", destination: url) }
+                    if let url = DeskFuseSupport.releasesURL { Link("发行说明", destination: url) }
+                    if let url = DeskFuseSupport.issuesURL { Link("已报告的问题", destination: url) }
+                }
+                .fixedSize()
+            }
         }
         .padding(DFMetrics.cardPadding)
         .frame(maxWidth: .infinity, alignment: .leading)

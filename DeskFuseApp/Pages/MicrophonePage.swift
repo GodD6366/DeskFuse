@@ -26,7 +26,6 @@ struct MicrophonePageView: View {
     @State private var maintenancePresented = false
     @State private var readerAppNames: [String] = []
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var effectiveSide: MicrophoneSide {
         if let previewSide = Self.galleryPreviewSide, let parsed = MicrophoneSide(rawValue: previewSide) {
@@ -69,10 +68,6 @@ struct MicrophonePageView: View {
 
     private var onlineSessions: [DevicesPeerSession] {
         model.orderedOnlineMicrophoneSessions(forProvider: effectiveSide == .provider)
-    }
-
-    private var featuredOnlineSessions: [DevicesPeerSession] {
-        Array(onlineSessions.prefix(2))
     }
 
     private var session: DevicesPeerSession? {
@@ -250,93 +245,14 @@ struct MicrophonePageView: View {
     }
 
     private var topControlsBar: some View {
-        let side = effectiveSide
-        let featured = featuredOnlineSessions
-        return HStack(spacing: DFSpace.m) {
-            if featured.count > 1 {
-                onlineSpotlightBar(side: side, featured: featured)
-            }
-            Spacer(minLength: 0)
-            DFSegmented(
-                options: [
-                    (.receiver, "使用远端麦克风"),
-                    (.provider, "共享本机麦克风"),
-                ],
-                selection: sideBinding
-            )
-            .frame(width: 248)
-        }
-    }
-
-    private func onlineSpotlightBar(side: MicrophoneSide, featured: [DevicesPeerSession]) -> some View {
-        HStack(spacing: DFSpace.xs) {
-            ForEach(Array(featured.enumerated()), id: \.element.id) { index, item in
-                let isCurrent = index == 0
-                let isStreaming = side == .provider
-                    ? item.audioSnapshot?.capture != nil
-                    : (item.audioSnapshot?.playback != nil || model.audioPlaybackOwner === item)
-                let roleTag = isCurrent
-                    ? (isStreaming ? "正在使用" : "当前设备")
-                    : "刚刚使用"
-                let dotColor: Color = isCurrent
-                    ? (isStreaming ? DFPalette.success : DFPalette.accent)
-                    : DFPalette.tertiaryText(scheme)
-
-                if side == .receiver && !isCurrent {
-                    Button {
-                        let fp = item.peer.deviceID.fingerprint
-                        selectedPeerID = fp
-                        model.selectMicrophoneSourcePeer(fp)
-                    } label: {
-                        spotlightChipContent(
-                            name: item.peer.name,
-                            roleTag: roleTag,
-                            dotColor: dotColor,
-                            isCurrent: isCurrent
-                        )
-                    }
-                    .buttonStyle(.plain)
-                } else {
-                    spotlightChipContent(
-                        name: item.peer.name,
-                        roleTag: roleTag,
-                        dotColor: dotColor,
-                        isCurrent: isCurrent
-                    )
-                }
-            }
-        }
-        .padding(.horizontal, DFSpace.xs)
-        .padding(.vertical, 3)
-        .dfGlassPill()
-    }
-
-    private func spotlightChipContent(
-        name: String,
-        roleTag: String,
-        dotColor: Color,
-        isCurrent: Bool
-    ) -> some View {
-        HStack(spacing: 5) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 6, height: 6)
-            Text(name)
-                .font(DFType.caption.weight(isCurrent ? .semibold : .regular))
-                .foregroundStyle(isCurrent ? Color.primary : DFPalette.secondaryText(scheme))
-                .lineLimit(1)
-            Text(roleTag)
-                .font(DFType.tiny.weight(.medium))
-                .foregroundStyle(isCurrent ? DFPalette.accent : DFPalette.tertiaryText(scheme))
-                .lineLimit(1)
-        }
-        .padding(.horizontal, DFSpace.s)
-        .frame(height: 24)
-        .background(
-            isCurrent ? DFPalette.glassActivePill(scheme) : Color.clear,
-            in: Capsule()
+        DFSegmented(
+            options: [
+                (.receiver, "使用远端麦克风"),
+                (.provider, "共享本机麦克风"),
+            ],
+            selection: sideBinding
         )
-        .contentShape(Capsule())
+        .frame(width: 312)
     }
 
     // MARK: - Status Model (Concise, Zero Protocol Chatter)
@@ -344,11 +260,13 @@ struct MicrophonePageView: View {
     private enum StageVisualPhase: Equatable {
         case streaming
         case silent
+        case muted
         case negotiating
         case standby
         case warning
     }
 
+    /// 同一份会话状态驱动标题、声路和两端的硬件提示。
     private struct StageStatus {
         let visual: StageVisualPhase
         let coreLabel: String
@@ -357,6 +275,8 @@ struct MicrophonePageView: View {
         let tone: DFTone
         let leftBroken: Bool
         let rightBroken: Bool
+
+        var hasSignalPath: Bool { visual == .streaming || visual == .silent }
     }
 
     private func evaluateStatus(side: MicrophoneSide, level: Double) -> StageStatus {
@@ -366,10 +286,10 @@ struct MicrophonePageView: View {
         if Self.galleryPreviewStreaming || phase == .active {
             if side == .provider, snapshot?.muted == true {
                 return StageStatus(
-                    visual: .silent,
+                    visual: .muted,
                     coreLabel: "已静音",
-                    title: "已静音",
-                    detail: nil,
+                    title: "本机麦克风已静音",
+                    detail: "对方暂时听不到你的声音",
                     tone: .warning,
                     leftBroken: false,
                     rightBroken: false
@@ -386,23 +306,20 @@ struct MicrophonePageView: View {
                     rightBroken: false
                 )
             }
-            if level > 0.02 {
-                return StageStatus(
-                    visual: .streaming,
-                    coreLabel: "\(decibels(for: level)) dB",
-                    title: side == .provider ? "正在发送声音" : "正在接收声音",
-                    detail: nil,
-                    tone: .success,
-                    leftBroken: false,
-                    rightBroken: false
-                )
+            let audible = level > 0.02
+            let detail: String
+            if side == .receiver {
+                let reader = activeReaderChipText ?? "应用正在使用"
+                detail = audible ? "\(reader)本机的 DeskFuse Mic" : "\(reader)，请对着远端麦克风说话"
+            } else {
+                detail = audible ? "\(selectedPeer?.name ?? "对方") 正在使用这台 Mac 的麦克风" : "请对着本机麦克风说话"
             }
             return StageStatus(
-                visual: .silent,
-                coreLabel: "无声音",
-                title: "已连接，暂无声音",
-                detail: "请对着麦克风说话",
-                tone: .neutral,
+                visual: audible ? .streaming : .silent,
+                coreLabel: "\(decibels(for: level)) dB",
+                title: audible ? (side == .provider ? "正在发送声音" : "正在接收声音") : "已接入，暂无声音",
+                detail: detail,
+                tone: audible ? .success : .warning,
                 leftBroken: false,
                 rightBroken: false
             )
@@ -504,12 +421,12 @@ struct MicrophonePageView: View {
             )
         }
 
-        if let error = snapshot?.error ?? session?.audioError {
+        if snapshot?.error != nil || session?.audioError != nil {
             return StageStatus(
                 visual: .warning,
                 coreLabel: "异常",
                 title: "未能传输声音",
-                detail: error,
+                detail: "请重试，或通过反馈问题提交诊断信息",
                 tone: .warning,
                 leftBroken: false,
                 rightBroken: true
@@ -557,344 +474,104 @@ struct MicrophonePageView: View {
         return min(0, max(-48, db))
     }
 
-    // MARK: - Spatial Sonic Arena
+    // MARK: - Signal path
 
     private func sonicArena(side: MicrophoneSide) -> some View {
         let snapshot = session?.audioSnapshot
         let rawLevel = Double(side == .provider ? snapshot?.captureLevel ?? 0 : snapshot?.playbackLevel ?? 0)
         let level = Self.galleryPreviewStreaming ? 0.22 : rawLevel
         let status = evaluateStatus(side: side, level: level)
-        let isMuted = side == .provider && snapshot?.muted == true
-        let shouldAnimate = !reduceMotion
-            && !Self.galleryPreviewStreaming
-            && (status.visual == .streaming || status.visual == .negotiating)
 
         return GeometryReader { proxy in
-            let size = proxy.size
-            let compact = size.width < 820 || size.height < 470
-            let cx = size.width * 0.5
-            let cy = size.height * (compact ? 0.38 : 0.40)
-            let span = min(max(size.width * 0.33, compact ? 242 : 284), 328)
-            let leftCx = cx - span
-            let rightCx = cx + span
-            let pedestalRadius: CGFloat = compact ? 46 : 52
-            let orbitRadius: CGFloat = compact ? 112 : 128
-            let needleInnerRadius: CGFloat = compact ? 70 : 80
-            let coreDiameter: CGFloat = compact ? 124 : 140
-            let nodeWidth: CGFloat = compact ? 184 : 208
+            let compact = proxy.size.width < 820 || proxy.size.height < 540
+            let diameter: CGFloat = compact ? 106 : 144
+            let nodeWidth: CGFloat = compact ? 184 : 212
+            let space = compact ? DFSpace.xl : DFSpace.xxxl
+            VStack(spacing: 0) {
+                Spacer(minLength: DFSpace.s)
+                stageCaptionCluster(status)
+                    .frame(maxWidth: 560, minHeight: compact ? 56 : 78)
+                Spacer(minLength: DFSpace.l)
+                HStack(alignment: .top, spacing: 0) {
+                    sourceHardwareNode(side: side, pedestalDiameter: diameter, status: status)
+                        .frame(width: nodeWidth)
 
-            ZStack(alignment: .topLeading) {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: !shouldAnimate)) { timeline in
-                    let time = Self.galleryPreviewStreaming
-                        ? 1.45
-                        : timeline.date.timeIntervalSinceReferenceDate
-                    Canvas(rendersAsynchronously: false) { context, canvasSize in
-                        drawSonicField(
-                            in: &context,
-                            size: canvasSize,
-                            cx: cx,
-                            cy: cy,
-                            leftCx: leftCx,
-                            rightCx: rightCx,
-                            pedestalRadius: pedestalRadius,
-                            orbitRadius: orbitRadius,
-                            needleInnerRadius: needleInnerRadius,
-                            level: level,
-                            visual: status.visual,
-                            leftBroken: status.leftBroken,
-                            rightBroken: status.rightBroken,
-                            time: time
-                        )
+                    VStack(spacing: 0) {
+                        signalPath(status, level: level)
+                            .id(side.rawValue + (selectedPeer?.deviceID.fingerprint ?? "") + model.audioDeviceUID)
+                            .frame(height: diameter)
+                            .padding(.horizontal, -(nodeWidth - diameter) / 2)
+                        Text(status.coreLabel)
+                            .font(status.hasSignalPath ? DFType.metric : DFType.title)
+                            .monospacedDigit()
+                            .frame(height: DFMetrics.controlHeight)
+                            .padding(.top, DFSpace.xl + DFSpace.xl)
+                        if status.hasSignalPath {
+                            Text(side == .receiver ? "接收电平" : "发送电平")
+                                .font(DFType.detail)
+                                .dfSecondaryText()
+                                .padding(.top, DFSpace.s)
+                        }
                     }
+                    .frame(maxWidth: .infinity)
+
+                    destinationHardwareNode(side: side, pedestalDiameter: diameter, status: status)
+                        .frame(width: nodeWidth)
                 }
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
-
-                sourceHardwareNode(
-                    side: side,
-                    pedestalDiameter: pedestalRadius * 2,
-                    status: status,
-                    isMuted: isMuted
-                )
-                .frame(width: nodeWidth)
-                .offset(x: leftCx - nodeWidth * 0.5, y: cy - pedestalRadius)
-
-                centralCoreOrb(diameter: coreDiameter, status: status, isMuted: isMuted)
-                    .frame(width: coreDiameter, height: coreDiameter)
-                    .offset(x: cx - coreDiameter * 0.5, y: cy - coreDiameter * 0.5)
-
-                destinationHardwareNode(
-                    side: side,
-                    pedestalDiameter: pedestalRadius * 2,
-                    status: status
-                )
-                .frame(width: nodeWidth)
-                .offset(x: rightCx - nodeWidth * 0.5, y: cy - pedestalRadius)
-
-                stageCaptionCluster(side: side, status: status)
-                    .frame(maxWidth: 460)
-                    .position(x: cx, y: min(size.height - (compact ? 42 : 52), cy + orbitRadius + (compact ? 64 : 74)))
+                .frame(maxWidth: DFMetrics.focusMaxWidth)
+                .padding(.horizontal, DFMetrics.pageInset)
+                .padding(.top, space)
+                Spacer(minLength: DFSpace.l)
+                stagePrimaryAction(side: side, status: status)
+                    .frame(height: DFMetrics.controlHeight)
+                Spacer(minLength: DFSpace.s)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    // MARK: - Canvas Acoustic Field Renderer
-
-    private func drawSonicField(
-        in ctx: inout GraphicsContext,
-        size: CGSize,
-        cx: CGFloat,
-        cy: CGFloat,
-        leftCx: CGFloat,
-        rightCx: CGFloat,
-        pedestalRadius: CGFloat,
-        orbitRadius: CGFloat,
-        needleInnerRadius: CGFloat,
-        level: Double,
-        visual: StageVisualPhase,
-        leftBroken: Bool,
-        rightBroken: Bool,
-        time: Double
-    ) {
-        let streaming = visual == .streaming
-        let isWarning = visual == .warning
-        let boostedLevel = min(1.0, pow(max(level, 0), 0.52) * 1.25)
-        let cadence = 0.58 + 0.26 * sin(time * 2.4) + 0.16 * sin(time * 5.1 + 0.8)
-        let voiceEnergy = streaming ? max(0.18, min(1.0, boostedLevel * cadence + boostedLevel * 0.35)) : 0
-
-        // 1. Source pedestal pickup ring during active voice
-        if streaming, !reduceMotion {
-            let pulse = (time * 0.65).truncatingRemainder(dividingBy: 1.0)
-            let pPhase = pulse < 0 ? pulse + 1 : pulse
-            let haloR = pedestalRadius + 4 + CGFloat(pPhase) * 18
-            let alpha = (1 - pPhase) * 0.24 * (0.5 + 0.5 * voiceEnergy)
-            let rect = CGRect(x: leftCx - haloR, y: cy - haloR, width: haloR * 2, height: haloR * 2)
-            ctx.stroke(Path(ellipseIn: rect), with: .color(DFPalette.accent.opacity(alpha)), lineWidth: 1.4)
-        }
-
-        // 2. Concentric sound ripples around central ring
-        if streaming {
-            for idx in 0 ..< 3 {
-                let rawPhase = reduceMotion
-                    ? Double(idx + 1) / 4.0
-                    : ((time * 0.42 + Double(idx) / 3.0).truncatingRemainder(dividingBy: 1.0))
-                let phase = rawPhase < 0 ? rawPhase + 1 : rawPhase
-                let r = needleInnerRadius - 2 + CGFloat(phase) * (orbitRadius - needleInnerRadius + 24)
-                let alpha = sin(phase * .pi) * 0.17 * (0.55 + 0.45 * voiceEnergy)
-                let color = idx.isMultiple(of: 2) ? DFPalette.accent : DFPalette.brandCyan
-                ctx.stroke(
-                    Path(ellipseIn: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)),
-                    with: .color(color.opacity(alpha)),
-                    lineWidth: 1.25
-                )
+    private func signalPath(_ status: StageStatus, level: Double) -> some View {
+        let connected = status.hasSignalPath
+        return ZStack {
+            GeometryReader { proxy in
+                Path { path in
+                    path.move(to: CGPoint(x: 0, y: proxy.size.height / 2))
+                    path.addLine(to: CGPoint(x: proxy.size.width, y: proxy.size.height / 2))
+                }
+                .stroke(style: StrokeStyle(lineWidth: 1.5, dash: connected ? [] : [3, 6]))
+                .foregroundStyle(connected ? DFPalette.accent.opacity(0.32) : DFPalette.tertiaryText(scheme).opacity(0.5))
             }
-        } else if visual == .negotiating {
-            let start = Angle.radians(reduceMotion ? 0 : time * 2.5)
-            var arc = Path()
-            arc.addArc(center: CGPoint(x: cx, y: cy), radius: orbitRadius - 4,
-                       startAngle: start, endAngle: start + .radians(.pi * 0.9), clockwise: false)
-            ctx.stroke(arc, with: .color(DFPalette.accent.opacity(0.48)),
-                       style: StrokeStyle(lineWidth: 2, lineCap: .round))
-        }
-
-        // 3. Outer orbit guide arcs
-        if isWarning {
-            for seg in 0 ..< 6 {
-                let a0 = Double(seg) / 6.0 * (.pi * 2) + 0.15
-                var arc = Path()
-                arc.addArc(center: CGPoint(x: cx, y: cy), radius: orbitRadius,
-                           startAngle: .radians(a0), endAngle: .radians(a0 + 0.74), clockwise: false)
-                ctx.stroke(arc, with: .color(DFPalette.warning.opacity(0.5)),
-                           style: StrokeStyle(lineWidth: 1.6, lineCap: .round))
-            }
-        } else {
-            for (start, end) in [(-Double.pi * 0.85, -Double.pi * 0.15), (Double.pi * 0.15, Double.pi * 0.85)] {
-                var arc = Path()
-                arc.addArc(center: CGPoint(x: cx, y: cy), radius: orbitRadius,
-                           startAngle: .radians(start), endAngle: .radians(end), clockwise: false)
-                ctx.stroke(arc, with: .color(DFPalette.line(scheme)), lineWidth: 1)
-            }
-        }
-
-        // 4. Co-axial dotted acoustic lead lines between pedestals and central ring
-        drawLeadConduit(
-            in: &ctx,
-            x1: leftCx + pedestalRadius + 10,
-            x2: cx - orbitRadius - 6,
-            y: cy,
-            broken: leftBroken,
-            streaming: streaming,
-            activeColor: DFPalette.accent,
-            time: time
-        )
-        drawLeadConduit(
-            in: &ctx,
-            x1: cx + orbitRadius + 6,
-            x2: rightCx - pedestalRadius - 10,
-            y: cy,
-            broken: rightBroken,
-            streaming: streaming,
-            activeColor: DFPalette.success,
-            time: time + 0.25
-        )
-
-        // 5. 64 radial sound-pressure needles
-        let needleCount = 64
-        let maxExcursion: CGFloat = orbitRadius - needleInnerRadius - 14
-        for idx in 0 ..< needleCount {
-            let ratio = Double(idx) / Double(needleCount)
-            let angle = ratio * (.pi * 2) - (.pi * 0.5)
-            let length: CGFloat
-
-            if streaming {
-                let w1 = sin(angle * 3 - time * 3.8)
-                let w2 = cos(angle * 5 + time * 5.2)
-                let w3 = sin(angle * 9 - time * 7.1)
-                let harmonic = max(0, 0.46 + 0.32 * w1 + 0.24 * w2 + 0.16 * w3)
-                length = 6.5 + CGFloat(harmonic * voiceEnergy) * maxExcursion
-            } else if visual == .negotiating {
-                let wave = 0.5 + 0.5 * sin(angle * 2 - time * 4.2)
-                length = 6 + CGFloat(wave) * 10
-            } else if isWarning {
-                length = idx.isMultiple(of: 8) ? 2.5 : 6
+            if connected {
+                MicrophoneLevelTrace(level: level, preview: Self.galleryPreviewStreaming)
+                    .padding(.horizontal, DFSpace.xxxl)
+                DFIcon(.arrowRight, size: 20)
+                    .foregroundStyle(DFPalette.accent)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .padding(.trailing, DFSpace.m)
+            } else if status.visual == .negotiating {
+                ProgressView().controlSize(.small)
+                    .frame(width: 58, height: 58)
+                    .background(DFPalette.glassBlockFill(scheme), in: Circle())
             } else {
-                length = 5.8
-            }
-
-            let cosA = CGFloat(cos(angle))
-            let sinA = CGFloat(sin(angle))
-            let p1 = CGPoint(x: cx + cosA * needleInnerRadius, y: cy + sinA * needleInnerRadius)
-            let p2 = CGPoint(x: cx + cosA * (needleInnerRadius + length), y: cy + sinA * (needleInnerRadius + length))
-
-            var tick = Path()
-            tick.move(to: p1)
-            tick.addLine(to: p2)
-
-            let color: Color
-            if isWarning {
-                color = DFPalette.warning.opacity(0.6)
-            } else if streaming || visual == .negotiating {
-                let norm = min(1, max(0, Double((length - 6) / max(1, maxExcursion))))
-                color = (norm > 0.52 ? DFPalette.brandCyan : DFPalette.accent)
-                    .opacity(0.38 + norm * 0.58)
-            } else {
-                color = DFPalette.line(scheme).opacity(1.4)
-            }
-
-            ctx.stroke(tick, with: .color(color), style: StrokeStyle(lineWidth: 2.0, lineCap: .round))
-        }
-    }
-
-    private func drawLeadConduit(
-        in ctx: inout GraphicsContext,
-        x1: CGFloat,
-        x2: CGFloat,
-        y: CGFloat,
-        broken: Bool,
-        streaming: Bool,
-        activeColor: Color,
-        time: Double
-    ) {
-        guard x2 > x1 + 10 else { return }
-        var line = Path()
-        line.move(to: CGPoint(x: x1, y: y))
-        line.addLine(to: CGPoint(x: x2, y: y))
-
-        let strokeColor: Color = broken
-            ? DFPalette.warning.opacity(0.58)
-            : (streaming ? activeColor.opacity(0.45) : DFPalette.line(scheme).opacity(1.5))
-
-        ctx.stroke(
-            line,
-            with: .color(strokeColor),
-            style: StrokeStyle(lineWidth: 1.4, lineCap: .round, dash: broken ? [2, 5] : [3.5, 4.5])
-        )
-
-        let endpointColor: Color = broken
-            ? DFPalette.warning
-            : (streaming ? activeColor : DFPalette.secondaryText(scheme).opacity(0.45))
-
-        for ax in [x1, x2] {
-            ctx.fill(
-                Path(ellipseIn: CGRect(x: ax - 2.4, y: y - 2.4, width: 4.8, height: 4.8)),
-                with: .color(endpointColor)
-            )
-        }
-
-        if streaming, !broken, !reduceMotion {
-            for slot in 0 ..< 2 {
-                let raw = (time * 0.85 + Double(slot) * 0.5).truncatingRemainder(dividingBy: 1.0)
-                let progress = raw < 0 ? raw + 1 : raw
-                let px = x1 + (x2 - x1) * CGFloat(progress)
-                ctx.fill(
-                    Path(ellipseIn: CGRect(x: px - 2.8, y: y - 2.8, width: 5.6, height: 5.6)),
-                    with: .color(activeColor)
-                )
+                DFIcon(status.visual == .muted ? .micOff : (status.visual == .warning ? .alert : .mic), size: 24)
+                    .foregroundStyle(status.tone.color)
+                    .frame(width: 58, height: 58)
+                    .background(DFPalette.glassBlockFill(scheme), in: Circle())
             }
         }
+        .accessibilityHidden(true)
     }
-
-    // MARK: - Central Ceramic Core Orb
-
-    private func centralCoreOrb(diameter: CGFloat, status: StageStatus, isMuted: Bool) -> some View {
-        let borderColor: Color = status.tone == .warning
-            ? DFPalette.warning.opacity(0.45)
-            : (status.visual == .streaming ? DFPalette.accent.opacity(0.28) : DFPalette.line(scheme))
-
-        let iconColor: Color = switch status.tone {
-        case .warning, .danger: DFPalette.warning
-        case .success, .accent: DFPalette.accent
-        case .neutral, .beta: DFPalette.secondaryText(scheme)
-        }
-
-        let icon: DFLucideIcon = isMuted
-            ? .micOff
-            : (status.tone == .warning ? .alert : .mic)
-
-        return VStack(spacing: DFSpace.xs) {
-            DFIcon(icon, size: 22)
-                .foregroundStyle(iconColor)
-            Text(status.coreLabel)
-                .font(status.visual == .streaming ? DFType.metricSmall : DFType.title)
-                .foregroundStyle(Color.primary)
-                .lineLimit(1)
-        }
-        .frame(width: diameter, height: diameter)
-        .background {
-            Circle()
-                .fill(DFPalette.glassSelectedBlockFill(scheme))
-                .shadow(
-                    color: status.visual == .streaming
-                        ? DFPalette.glassSelectionShadow(scheme)
-                        : DFPalette.glassHoverShadow(scheme),
-                    radius: status.visual == .streaming ? 20 : 16,
-                    y: 5
-                )
-        }
-        .overlay {
-            Circle()
-                .strokeBorder(DFPalette.glassSpecularBorder(scheme), lineWidth: 1)
-        }
-        .overlay {
-            Circle()
-                .strokeBorder(borderColor, lineWidth: status.visual == .streaming ? 1.5 : 0.75)
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(status.title)，\(status.coreLabel)")
-    }
-
-    // MARK: - Left & Right Hardware Pedestal Nodes
 
     private func sourceHardwareNode(
         side: MicrophoneSide,
         pedestalDiameter: CGFloat,
-        status: StageStatus,
-        isMuted: Bool
+        status: StageStatus
     ) -> some View {
+        let isMuted = status.visual == .muted
         let canPickPeer = side == .receiver && onlineSessions.count > 1
         let canPickAudioInput = side == .provider && !model.audioDevices.isEmpty
         let isInteractive = canPickPeer || canPickAudioInput
-        let isStreaming = status.visual == .streaming && !isMuted
+        let isStreaming = status.hasSignalPath
         let hasWarning = status.leftBroken || isMuted
 
         let titleText: String = side == .receiver
@@ -906,11 +583,11 @@ struct MicrophonePageView: View {
                 guard selectedPeer != nil else {
                     return model.peers.isEmpty ? ("尚未配对", .neutral) : ("等待设备上线", .neutral)
                 }
-                return isStreaming ? ("内置麦克风", .accent) : ("已连接", .success)
+                return ("远端麦克风", .neutral)
             } else {
                 if !Self.galleryPreviewStreaming, permission != .authorized { return ("未授权麦克风", .warning) }
                 if isMuted { return ("已静音", .warning) }
-                return model.audioDeviceUID.isEmpty ? ("系统默认", .accent) : ("指定输入", .accent)
+                return model.audioDeviceUID.isEmpty ? ("系统默认输入", .neutral) : ("\(localName)（本机）", .neutral)
             }
         }()
 
@@ -925,7 +602,7 @@ struct MicrophonePageView: View {
                         hasWarning: hasWarning,
                         badgeTone: hasWarning ? .warning : (isStreaming ? .accent : .neutral)
                     ) {
-                        sourceHardwareArtwork(side: side, size: pedestalDiameter * 0.64)
+                        sourceHardwareArtwork(side: side, size: pedestalDiameter * 0.78)
                     } badge: {
                         DFIcon(isMuted ? .micOff : .mic, size: 12)
                     }
@@ -940,16 +617,17 @@ struct MicrophonePageView: View {
                     hasWarning: hasWarning,
                     badgeTone: hasWarning ? .warning : (isStreaming ? .accent : .neutral)
                 ) {
-                    sourceHardwareArtwork(side: side, size: pedestalDiameter * 0.64)
+                    sourceHardwareArtwork(side: side, size: pedestalDiameter * 0.78)
                 } badge: {
                     DFIcon(isMuted ? .micOff : .mic, size: 12)
                 }
             }
 
             Text("声音来源")
-                .font(DFType.caption)
-                .foregroundStyle(DFPalette.tertiaryText(scheme))
-                .padding(.top, DFSpace.s + 2)
+                .font(DFType.detail)
+                .dfSecondaryText()
+                .frame(height: DFSpace.l)
+                .padding(.top, DFSpace.xl)
 
             if isInteractive {
                 Button {
@@ -965,7 +643,7 @@ struct MicrophonePageView: View {
                             .dfSecondaryText()
                     }
                     .padding(.horizontal, DFSpace.s + 2)
-                    .padding(.vertical, 3)
+                    .frame(minWidth: 138, minHeight: DFMetrics.controlHeight)
                     .background(DFPalette.glassStagePillFill(scheme), in: Capsule())
                     .overlay {
                         Capsule().strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
@@ -973,28 +651,19 @@ struct MicrophonePageView: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.dfPressScale)
-                .padding(.top, 3)
+                .padding(.top, DFSpace.s)
                 .accessibilityLabel("声音来源：\(titleText)")
             } else {
                 Text(titleText)
-                    .font(DFType.bodyMedium)
+                    .font(DFType.title)
                     .foregroundStyle(Color.primary)
                     .lineLimit(1)
-                    .padding(.top, DFSpace.xs)
+                    .frame(height: DFMetrics.controlHeight)
+                    .padding(.top, DFSpace.s)
             }
 
             nodeDotSubtitle(text: subStatus.text, tone: subStatus.tone)
-                .padding(.top, 3)
-
-            if side == .provider,
-               Self.galleryPreviewStreaming || session?.audioSnapshot?.capture == .active,
-               let session {
-                Button(isMuted ? "取消静音" : "静音") {
-                    Task { await session.setAudioMuted(!isMuted) }
-                }
-                .buttonStyle(.df(.secondary, compact: true))
                 .padding(.top, DFSpace.s)
-            }
         }
     }
 
@@ -1006,7 +675,7 @@ struct MicrophonePageView: View {
                 let peer = item.peer
                 let fp = peer.deviceID.fingerprint
                 let suffix: String = if index == 0 {
-                    (item.audioSnapshot?.playback != nil || model.audioPlaybackOwner === item) ? " · 正在使用" : " · 当前"
+                    (item.audioSnapshot?.playback == .active && item.audioSnapshot?.playbackReaderAttached == true) ? " · 正在使用" : " · 当前"
                 } else if index == 1 {
                     " · 刚刚使用"
                 } else {
@@ -1084,24 +753,24 @@ struct MicrophonePageView: View {
         pedestalDiameter: CGFloat,
         status: StageStatus
     ) -> some View {
-        let isStreaming = status.visual == .streaming
+        let isStreaming = status.hasSignalPath
         let hasWarning = status.rightBroken
         let titleText = side == .receiver
-            ? "本机 · DeskFuse Mic"
+            ? "\(localName)（本机）"
             : (selectedPeer?.name ?? (model.peers.isEmpty ? "未配对设备" : "暂无在线设备"))
 
         let subStatus: (text: String, tone: DFTone) = {
             if side == .receiver {
                 guard let audioComponents else {
-                    return ("虚拟输入", .neutral)
+                    return ("DeskFuse Mic", .neutral)
                 }
                 switch componentState {
                 case .checking:
                     return ("检测中…", .neutral)
                 case .installedCurrent:
                     return audioComponents.usesDefaultInput
-                        ? ("系统默认输入", .success)
-                        : ("可在应用内选用", .neutral)
+                        ? ("DeskFuse Mic · 系统默认", .success)
+                        : ("DeskFuse Mic", .neutral)
                 case .needsAudioRestart:
                     return ("待重启服务", .warning)
                 case .upgradeAvailable:
@@ -1128,12 +797,12 @@ struct MicrophonePageView: View {
                     DeviceProductIconView(
                         displayName: localName,
                         modelIdentifier: DeviceProductIconResolver.localModelIdentifier,
-                        size: pedestalDiameter * 0.64
+                        size: pedestalDiameter * 0.78
                     )
                 } else {
                     DeviceProductIconView(
                         displayName: selectedPeer?.name ?? "MacBook Pro",
-                        size: pedestalDiameter * 0.64
+                        size: pedestalDiameter * 0.78
                     )
                 }
             } badge: {
@@ -1141,35 +810,21 @@ struct MicrophonePageView: View {
                     .font(DFType.icon(.small, weight: .semibold))
             }
 
-            Text("接收声音")
-                .font(DFType.caption)
-                .foregroundStyle(DFPalette.tertiaryText(scheme))
-                .padding(.top, DFSpace.s + 2)
+            Text("接收设备")
+                .font(DFType.detail)
+                .dfSecondaryText()
+                .frame(height: DFSpace.l)
+                .padding(.top, DFSpace.xl)
 
             Text(titleText)
-                .font(DFType.bodyMedium)
+                .font(DFType.title)
                 .foregroundStyle(Color.primary)
                 .lineLimit(1)
-                .padding(.top, DFSpace.xs)
+                .frame(height: DFMetrics.controlHeight)
+                .padding(.top, DFSpace.s)
 
             nodeDotSubtitle(text: subStatus.text, tone: subStatus.tone)
-                .padding(.top, 3)
-
-            if side == .receiver {
-                if let readerLabel = activeReaderChipText {
-                    DFStatusPill(text: readerLabel, tone: .success)
-                        .padding(.top, DFSpace.s)
-                } else if let audioComponents,
-                          componentState == .installedCurrent,
-                          audioComponents.ready,
-                          !audioComponents.usesDefaultInput {
-                    Button("设为系统默认") {
-                        Task { await audioComponents.setDefaultInput() }
-                    }
-                    .buttonStyle(.df(.secondary, compact: true))
-                    .padding(.top, DFSpace.s)
-                }
-            }
+                .padding(.top, DFSpace.s)
         }
     }
 
@@ -1218,6 +873,10 @@ struct MicrophonePageView: View {
                 art()
             }
             .frame(width: diameter, height: diameter)
+            .background {
+                Circle().stroke(strokeColor.opacity(0.30), lineWidth: 1)
+                    .padding(-DFSpace.s)
+            }
 
             ZStack {
                 Circle()
@@ -1256,23 +915,22 @@ struct MicrophonePageView: View {
 
     // MARK: - Stage Caption & Contextual Action
 
-    private func stageCaptionCluster(side: MicrophoneSide, status: StageStatus) -> some View {
-        VStack(spacing: DFSpace.xs + 1) {
-            Text(status.title)
-                .font(DFType.pageTitle)
-                .foregroundStyle(Color.primary)
-                .multilineTextAlignment(.center)
-
+    private func stageCaptionCluster(_ status: StageStatus) -> some View {
+        VStack(spacing: DFSpace.s) {
+            HStack(spacing: DFSpace.m) {
+                Circle().fill(status.tone.color)
+                    .frame(width: 10, height: 10)
+                    .background(status.tone.softFill, in: Circle().inset(by: -5))
+                Text(status.title)
+                    .font(DFType.display)
+            }
             if let detail = status.detail {
                 Text(detail)
-                    .font(DFType.detail)
+                    .font(DFType.body)
                     .dfSecondaryText()
                     .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .lineLimit(2)
             }
-
-            stagePrimaryAction(side: side, status: status)
-                .padding(.top, DFSpace.xs)
         }
     }
 
@@ -1283,7 +941,16 @@ struct MicrophonePageView: View {
             ? snapshot?.capture == .active : snapshot?.playback == .active)
 
         if active {
-            EmptyView()
+            if side == .provider, let session {
+                let muted = snapshot?.muted == true
+                Button {
+                    Task { await session.setAudioMuted(!muted) }
+                } label: {
+                    Label(muted ? "取消静音" : "静音", systemImage: muted ? "mic" : "mic.slash")
+                        .frame(minWidth: 108)
+                }
+                .buttonStyle(.df(muted ? .primary : .secondary))
+            }
         } else if !model.microphoneEnabled {
             Button("打开设置") { navigate(.settings) }
                 .buttonStyle(.df(.secondary, compact: true))
@@ -1309,6 +976,12 @@ struct MicrophonePageView: View {
         } else if session?.mainActive != true {
             Button("前往设备") { navigate(.devices) }
                 .buttonStyle(.df(.secondary, compact: true))
+        } else if side == .receiver, status.visual == .standby, let audioComponents,
+                  componentState == .installedCurrent, audioComponents.ready, !audioComponents.usesDefaultInput {
+            Button("设为系统默认输入") {
+                Task { await audioComponents.setDefaultInput() }
+            }
+            .buttonStyle(.df(.secondary))
         } else if status.tone == .warning, let error = snapshot?.error ?? session?.audioError {
             HStack(spacing: DFSpace.s) {
                 Button("重试") { model.retryMicrophonePlayback(for: session) }
@@ -1411,6 +1084,46 @@ struct MicrophonePageView: View {
         .padding(.trailing, 7)
         .frame(height: 38)
         .dfGlassPill()
+    }
+}
+
+/// 只使用会话已发布的电平，最新值居中，向两侧展开最近的变化。
+private struct MicrophoneLevelTrace: View {
+    let level: Double
+    let preview: Bool
+    private static let radius = 26
+    @State private var samples: [Double] = []
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        Canvas { context, size in
+            let radius = Self.radius
+            let step = size.width / CGFloat(2 * radius + 1)
+            let width = min(4, step * 0.65)
+            var trace = Path()
+            for index in -radius...radius {
+                let distance = abs(index)
+                let value = samples.dropLast(distance).last ?? 0
+                let strength = min(1, sqrt(max(0, value) * 2))
+                let height = max(width, size.height * CGFloat(strength) * 0.86)
+                let x = size.width / 2 + CGFloat(index) * step
+                let rect = CGRect(x: x - width / 2, y: (size.height - height) / 2, width: width, height: height)
+                trace.addRoundedRect(in: rect, cornerSize: CGSize(width: width / 2, height: width / 2))
+            }
+            let colors = [DFPalette.accent.opacity(0.5), DFPalette.accent, DFPalette.systemAccent, DFPalette.accent.opacity(0.5)]
+            context.fill(trace, with: .linearGradient(Gradient(colors: colors), startPoint: .zero, endPoint: CGPoint(x: size.width, y: 0)))
+        }
+        .onChange(of: level, initial: true) { _, value in
+            if preview {
+                // 静态图集没有连续的采集数据，使用固定的示意电平。
+                samples = [0, 0.01, 0.03, 0.07, 0.02, 0.04, 0.12, 0.17, 0.08, 0.03, 0.05, 0.02,
+                           0.01, 0.03, 0.08, 0.12, 0.07, 0.19, 0.32, 0.21, 0.11, 0.06, 0.13, 0.08, 0.19, 0.14, value]
+            } else if reduceMotion || value == 0 {
+                samples = [value]
+            } else {
+                samples = Array(samples.suffix(Self.radius)) + [value]
+            }
+        }
     }
 }
 

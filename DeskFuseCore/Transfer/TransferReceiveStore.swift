@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 public enum TransferReceivePhase: String, Sendable { case receiving, verified, failed }
@@ -67,10 +68,9 @@ public actor TransferReceiveStore {
         // Existing sparse/incomplete jobs have promised capacity too. Include
         // missing payload and receipt records before admitting another job.
         let pending = jobs.values.reduce(UInt64(0)) { $0 + $1.remainingDiskBytes }
-        let chunks = manifest.entries.filter { $0.kind == .file }.reduce(UInt64(0)) {
-            $0 + ($1.byteCount == 0 ? 1 : ($1.byteCount - 1) / UInt64(manifest.chunkBytes) + 1)
-        }
-        try root.requireAvailable(pending + manifest.totalBytes + chunks * 44 + UInt64(manifest.entries.count) * 8192 + UInt64(TransferManifest.maximumEncodedBytes))
+        let chunks = manifest.entries.indices.reduce(UInt64(0)) { $0 + manifest.chunkCount(fileIndex: $1) }
+        let ledgerBytes = chunks * UInt64(ReceiveLedger.recordBytes)
+        try root.requireAvailable(pending + manifest.totalBytes + ledgerBytes + UInt64(manifest.entries.count) * 8192 + UInt64(TransferManifest.maximumEncodedBytes))
         let staging = ".\(manifest.transferID).admitting", directory = try root.child(staging, create: true)
         var renamed = false
         do {
@@ -132,7 +132,7 @@ public actor TransferReceiveStore {
             if progress.contains(index) {
                 try job.flushDurability()
                 guard progress.hash(index) == hash,
-                      try Self.chunkHash(job.directory, manifest: job.manifest, fileIndex: fileIndex, chunkIndex: chunkIndex) == hash else { throw TransferError.integrityFailure }
+                      try ReceiveChunkReader(job.directory, fileIndex: fileIndex).chunkHash(job.manifest, chunkIndex: chunkIndex) == hash else { throw TransferError.integrityFailure }
                 return job.status // An exact durable retransmission is idempotent.
             }
             if job.bytesSinceSpaceCheck == 0 || job.bytesSinceSpaceCheck >= 1_048_576 {
@@ -155,6 +155,8 @@ public actor TransferReceiveStore {
             job.pendingLedger.append(ReceiveLedger.record(fileIndex: fileIndex, chunkIndex: chunkIndex, hash: hash))
             job.chunksSinceSync += 1
             progress.record(index, hash: hash, bytes: bytes)
+            job.receivedBytes += UInt64(bytes.count)
+            job.receivedChunks += 1
 
             let fileComplete = progress.received == progress.count
             let nowMs = DispatchTime.now().uptimeNanoseconds / 1_000_000
@@ -174,8 +176,9 @@ public actor TransferReceiveStore {
                     try Self.verifyFile(job.directory, entry: job.manifest.entries[fileIndex], index: fileIndex)
                 }
                 progress.verified = true
+                job.verifiedFiles += 1
             }
-            if job.progress.values.allSatisfy(\.verified) {
+            if job.allVerified {
                 try job.flushDurability(nowMs: nowMs)
                 job.closeWriters()
                 job.lastFailure = nil; try? job.directory.removeFile("failure.json")
@@ -489,6 +492,7 @@ public actor TransferReceiveStore {
                 for name in legacyParts { try directory.removeFile(name) }
                 if !legacyParts.isEmpty { try directory.synchronize(); job.hasLegacyParts = false }
                 for (index, progress) in job.progress { progress.markPublished(bytes: manifest.entries[index].byteCount) }
+                job.rebuildTotals()
                 return job
             }
             // Missing/oversized private payloads invalidate their old receipts below.
@@ -510,9 +514,11 @@ public actor TransferReceiveStore {
             try directory.synchronize()
             if let data = try? directory.read("failure.json", maximum: 4096),
                let failure = try? JSONDecoder().decode(ReceiveFailure.self, from: data) { job.lastFailure = String(failure.code.prefix(1024)) }
-            let maximumRecords = job.progress.values.reduce(1024) { $0 + $1.count }
+            let maximumRecords = job.totalChunks + 1024
             guard signature.size <= ReceiveLedger.headerBytes + maximumRecords * ReceiveLedger.recordBytes else { throw TransferError.tooLarge }
             var records = 0, repair = false
+            // The transfer can interleave chunks for two files. Readers belong only to this replay.
+            var readers: [Int: ReceiveChunkReader] = [:]
             while let bytes = try log.read(upToCount: ReceiveLedger.recordBytes), !bytes.isEmpty {
                 try Task.checkCancellation()
                 guard bytes.count == ReceiveLedger.recordBytes else { repair = true; break }
@@ -524,16 +530,33 @@ public actor TransferReceiveStore {
                     guard progress.hash(index) == record.hash else { throw TransferError.integrityFailure }
                     repair = true; continue
                 }
-                if (try? chunkHash(directory, manifest: manifest, fileIndex: record.file, chunkIndex: record.chunk)) == record.hash {
+                do {
+                    let reader: ReceiveChunkReader
+                    if let cached = readers[record.file] {
+                        reader = cached
+                    } else {
+                        if readers.count == 2, let old = readers.keys.first { readers.removeValue(forKey: old) }
+                        reader = try ReceiveChunkReader(directory, fileIndex: record.file)
+                        readers[record.file] = reader
+                    }
+                    guard try reader.chunkHash(manifest, chunkIndex: record.chunk) == record.hash else {
+                        repair = true; continue
+                    }
                     let size = try manifest.chunkLength(fileIndex: record.file, chunkIndex: record.chunk)
                     progress.record(index, hash: record.hash, bytes: UInt64(size))
-                } else { repair = true }
+                    if progress.received == progress.count { readers.removeValue(forKey: record.file) }
+                } catch {
+                    readers.removeValue(forKey: record.file)
+                    if error as? TransferError == .sourceChanged { progress.reset() }
+                    repair = true
+                }
             }
             guard try TransferFileSignature(log.fileDescriptor) == signature else { throw TransferError.sourceChanged }
             for (index, progress) in job.progress where progress.received == progress.count {
                 do { try verifyFile(directory, entry: manifest.entries[index], index: index); progress.verified = true }
                 catch { progress.reset(); repair = true }
             }
+            job.rebuildTotals()
             if repair {
                 job.lastFailure = String(describing: TransferError.integrityFailure)
                 job.closeLog(); try rewriteLedger(job)
@@ -542,17 +565,6 @@ public actor TransferReceiveStore {
             }
             return job
         } catch { try? log.close(); throw error }
-    }
-    private static func chunkHash(_ directory: TransferDirectory, manifest: TransferManifest, fileIndex: Int, chunkIndex: UInt64) throws -> Data {
-        let count = try manifest.chunkLength(fileIndex: fileIndex, chunkIndex: chunkIndex)
-        let handle = try directory.openFile("\(fileIndex).part"); defer { try? handle.close() }
-        let before = try TransferFileSignature(handle.fileDescriptor)
-        let offset = chunkIndex * UInt64(manifest.chunkBytes)
-        guard before.size <= manifest.entries[fileIndex].byteCount, UInt64(before.size) >= offset + UInt64(count) else { throw TransferError.integrityFailure }
-        try handle.seek(toOffset: offset)
-        let bytes = try handle.read(upToCount: count) ?? Data()
-        guard bytes.count == count, try TransferFileSignature(handle.fileDescriptor) == before else { throw TransferError.sourceChanged }
-        return Data(SHA256.hash(data: bytes))
     }
     private static func verifyFile(_ directory: TransferDirectory, entry: TransferEntry, index: Int) throws {
         let handle = try directory.openFile("\(index).part"); defer { try? handle.close() }
@@ -582,11 +594,47 @@ public actor TransferReceiveStore {
     }
 }
 
+private final class ReceiveChunkReader {
+    private let directory: TransferDirectory
+    private let fileIndex: Int
+    private let handle: FileHandle
+    private let signature: TransferFileSignature
+    private var nextOffset: UInt64 = 0
+
+    init(_ directory: TransferDirectory, fileIndex: Int) throws {
+        self.directory = directory
+        self.fileIndex = fileIndex
+        handle = try directory.openFile("\(fileIndex).part")
+        signature = try TransferFileSignature(handle.fileDescriptor)
+    }
+    deinit { try? handle.close() }
+
+    func chunkHash(_ manifest: TransferManifest, chunkIndex: UInt64) throws -> Data {
+        let count = try manifest.chunkLength(fileIndex: fileIndex, chunkIndex: chunkIndex)
+        let offset = chunkIndex * UInt64(manifest.chunkBytes)
+        guard signature.size <= manifest.entries[fileIndex].byteCount, UInt64(signature.size) >= offset + UInt64(count) else { throw TransferError.integrityFailure }
+        if nextOffset != offset { try handle.seek(toOffset: offset) }
+        let bytes = try handle.read(upToCount: count) ?? Data()
+        // Recheck the name as well as the descriptor in case a different file replaced the part.
+        var info = stat()
+        guard bytes.count == count, try TransferFileSignature(handle.fileDescriptor) == signature,
+              fstatat(directory.descriptor, "\(fileIndex).part", &info, AT_SYMLINK_NOFOLLOW) == 0,
+              info.st_dev == signature.device, info.st_ino == signature.inode else { throw TransferError.sourceChanged }
+        nextOffset = offset + UInt64(count)
+        return Data(SHA256.hash(data: bytes))
+    }
+}
+
 private final class ReceiveJob {
     let manifest: TransferManifest
     let source: DeviceID
     let directory: TransferDirectory
     let progress: [Int: ReceiveFileProgress]
+    let totalChunks: Int
+    var receivedBytes: UInt64 = 0
+    var receivedChunks = 0
+    var verifiedFiles = 0
+    var allVerified: Bool { verifiedFiles == progress.count }
     var log: FileHandle?
     var openWriters: [Int: FileHandle] = [:]
     var writerOffsets: [Int: UInt64] = [:]
@@ -607,13 +655,25 @@ private final class ReceiveJob {
     init(manifest: TransferManifest, source: DeviceID, directory: TransferDirectory, log: FileHandle) throws {
         self.manifest = manifest; self.source = source; self.directory = directory; self.log = log
         var files: [Int: ReceiveFileProgress] = [:]
+        var total = 0
         for (index, entry) in manifest.entries.enumerated() where entry.kind == .file {
-            let chunks = entry.byteCount == 0 ? 1 : Int((entry.byteCount - 1) / UInt64(manifest.chunkBytes) + 1)
+            let chunks = Int(manifest.chunkCount(fileIndex: index))
             files[index] = ReceiveFileProgress(count: chunks)
+            total += chunks
         }
         progress = files
+        totalChunks = total
     }
     deinit { closeWriters(); closeLog() }
+    /// Recovery can discard receipts or reset whole files. Count only the surviving progress.
+    func rebuildTotals() {
+        receivedBytes = 0; receivedChunks = 0; verifiedFiles = 0
+        for file in progress.values {
+            receivedBytes += file.bytes
+            receivedChunks += file.received
+            if file.verified { verifiedFiles += 1 }
+        }
+    }
     func writerHandle(for fileIndex: Int) throws -> FileHandle {
         if let existing = openWriters[fileIndex] { return existing }
         let handle = try directory.openMutableFile("\(fileIndex).part")
@@ -663,15 +723,13 @@ private final class ReceiveJob {
     var storageBytes: UInt64 { manifest.totalBytes * (hasLegacyParts ? 2 : 1) }
     var remainingDiskBytes: UInt64 {
         if materialized { return 0 }
-        let bytes = progress.values.reduce(UInt64(0)) { $0 + $1.bytes }
-        let chunks = progress.values.reduce(0) { $0 + $1.count - $1.received }
-        return manifest.totalBytes - bytes + UInt64(chunks) * 44
+        return manifest.totalBytes - receivedBytes + UInt64(totalChunks - receivedChunks) * UInt64(ReceiveLedger.recordBytes)
     }
     var status: TransferReceiveStatus {
         TransferReceiveStatus(transferID: manifest.transferID, source: source, manifestHash: manifest.sha256,
-                              phase: blocked ? .failed : progress.values.allSatisfy(\.verified) ? .verified : .receiving,
-                              receivedBytes: progress.values.reduce(0) { $0 + $1.bytes }, totalBytes: manifest.totalBytes,
-                              receivedChunks: progress.values.reduce(0) { $0 + $1.received }, totalChunks: progress.values.reduce(0) { $0 + $1.count }, lastFailure: lastFailure,
+                              phase: blocked ? .failed : allVerified ? .verified : .receiving,
+                              receivedBytes: receivedBytes, totalBytes: manifest.totalBytes,
+                              receivedChunks: receivedChunks, totalChunks: totalChunks, lastFailure: lastFailure,
                               materialized: materialized, savedToDownloads: savedToDownloads, protectedReferences: protections.count)
     }
     func closeLog() { try? log?.close(); log = nil }

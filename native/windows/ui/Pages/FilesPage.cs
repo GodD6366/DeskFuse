@@ -19,10 +19,10 @@ public sealed class FilesPage : UserControl, IRefreshablePage
     private string? _pendingPeer;
 
     private readonly StackPanel _alerts = new() { Spacing = 12 };
-    private readonly Border _hub = new() { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(18) };
-    private readonly Border _send = new();
-    private readonly Border _split = new();
-    private readonly Border _line = new() { Height = 1 };
+    private static Border TransferCard() => new() { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(18) };
+    private readonly Border _send = TransferCard();
+    private readonly Border _mobileCard = TransferCard();
+    private readonly Border _tasks = TransferCard();
     private readonly Border _queue = new();
     private ProgressBar? _progress;
     private TextBlock? _phase;
@@ -58,26 +58,23 @@ public sealed class FilesPage : UserControl, IRefreshablePage
         top.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         top.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         top.Children.Add(_send);
-        top.Children.Add(_mobile);
-        top.Children.Add(_split);
+        _mobileCard.Child = _mobile;
+        top.Children.Add(_mobileCard);
         void Arrange(bool wide)
         {
-            Grid.SetColumn(_mobile, wide ? 1 : 0);
-            Grid.SetRow(_mobile, wide ? 0 : 1);
-            _mobile.Width = wide ? 380 : double.NaN;
-            _split.VerticalAlignment = wide ? VerticalAlignment.Stretch : VerticalAlignment.Bottom;
-            _split.HorizontalAlignment = wide ? HorizontalAlignment.Right : HorizontalAlignment.Stretch;
-            _split.Width = wide ? 1 : double.NaN;
-            _split.Height = wide ? double.NaN : 1;
+            Grid.SetColumn(_mobileCard, wide ? 1 : 0);
+            Grid.SetRow(_mobileCard, wide ? 0 : 1);
+            _mobileCard.Width = wide ? 380 : double.NaN;
+            top.ColumnSpacing = wide ? 12 : 0;
+            top.RowSpacing = wide ? 0 : 12;
         }
         Arrange(false);
         top.SizeChanged += (_, e) =>
         {
             if ((e.NewSize.Width >= 750) != (e.PreviousSize.Width >= 750)) Arrange(e.NewSize.Width >= 750);
         };
-        var hub = new StackPanel();
+        var hub = new StackPanel { Spacing = 12 };
         hub.Children.Add(top);
-        hub.Children.Add(_line);
         var tasks = new StackPanel { Spacing = 10, Padding = new Thickness(16) };
         var heading = new Grid();
         var title = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
@@ -89,12 +86,12 @@ public sealed class FilesPage : UserControl, IRefreshablePage
         tasks.Children.Add(_mobile.Inbox);
         tasks.Children.Add(_queue);
         tasks.Children.Add(_history);
-        hub.Children.Add(tasks);
-        _hub.Child = hub;
+        _tasks.Child = tasks;
+        hub.Children.Add(_tasks);
         _mobile.InboxChanged += UpdateTaskCount;
         var sections = new StackPanel();
         sections.Children.Add(_alerts);
-        sections.Children.Add(_hub);
+        sections.Children.Add(hub);
         Content = new ScrollViewer
         {
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -114,7 +111,7 @@ public sealed class FilesPage : UserControl, IRefreshablePage
         _mobile.UpdateAddresses(state);
         var peerChanged = previous.ActivePeerKey != state.ActivePeerKey ||
             previous.Connected != state.Connected || previous.TransferAvailable != state.TransferAvailable ||
-            previous.DisplayPeerName != state.DisplayPeerName ||
+            previous.PeerName != state.PeerName || previous.Trusted != state.Trusted ||
             !previous.Peers.Select(p => (p.DeviceKey, p.Name, p.Connected))
                 .SequenceEqual(state.Peers.Select(p => (p.DeviceKey, p.Name, p.Connected)));
         var a = previous.Transfer;
@@ -131,9 +128,11 @@ public sealed class FilesPage : UserControl, IRefreshablePage
 
     public void OnThemeChanged()
     {
-        _hub.Background = DFTheme.Brush("DFGlassBlockFillBrush");
-        _hub.BorderBrush = DFTheme.Brush("DFGlassBlockBorderBrush");
-        _line.Background = _split.Background = DFTheme.Brush("DFDividerBrush");
+        foreach (var card in new[] { _send, _mobileCard, _tasks })
+        {
+            card.Background = DFTheme.Brush("DFGlassBlockFillBrush");
+            card.BorderBrush = DFTheme.Brush("DFGlassBlockBorderBrush");
+        }
         _queueCount.Foreground = DFTheme.Brush("DFSecondaryTextBrush");
         _mobile.OnThemeChanged();
         Rebuild();
@@ -240,6 +239,7 @@ public sealed class FilesPage : UserControl, IRefreshablePage
         info.Children.Add(new TextBlock
         {
             Text = $"收到来自 {_state.DisplayPeerName} 的文件",
+            TextTrimming = TextTrimming.CharacterEllipsis,
             FontSize = 12,
             FontWeight = FontWeights.Medium,
             Foreground = DFTheme.Brush("DFAccentBrush"),
@@ -257,6 +257,7 @@ public sealed class FilesPage : UserControl, IRefreshablePage
             info.Children.Add(new TextBlock
             {
                 Text = t.Error,
+                TextWrapping = TextWrapping.Wrap,
                 FontSize = 12,
                 Foreground = DFTheme.Brush("DFWarningBrush"),
             });
@@ -294,18 +295,19 @@ public sealed class FilesPage : UserControl, IRefreshablePage
         var header = new Grid { MinHeight = 32, ColumnSpacing = 6 };
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         header.ColumnDefinitions.Add(new ColumnDefinition());
+        var online = _state.Peers.Where(p => p.Connected).ToList();
+        bool hasTarget = _state.Connected || (_state.Trusted && !string.IsNullOrWhiteSpace(_state.PeerName));
         var leftTitle = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
         leftTitle.Children.Add(DFIcons.Make(DFIconKind.Send, 14, DFTheme.Brush("DFAccentBrush")));
         leftTitle.Children.Add(new TextBlock
         {
-            Text = "发送文件",
+            Text = hasTarget || online.Count > 0 ? "发送到" : "发送文件",
             FontSize = 14,
             FontWeight = FontWeights.SemiBold,
             Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
         });
         header.Children.Add(leftTitle);
 
-        var online = _state.Peers.Where(p => p.Connected).ToList();
         if (online.Count > 1 || (!_state.Connected && online.Count > 0))
         {
             var menu = new MenuFlyout();
@@ -343,11 +345,11 @@ public sealed class FilesPage : UserControl, IRefreshablePage
             Grid.SetColumn(target, 1);
             header.Children.Add(target);
         }
-        else if (_state.Connected)
+        else
         {
             var peerPill = DFTheme.MakeStatusPill(
-                _state.DisplayPeerName,
-                "DFSuccessBrush", "DFSubtleSurfaceBrush", "DFPrimaryTextBrush");
+                hasTarget ? _state.DisplayPeerName : "未连接",
+                _state.Connected ? "DFSuccessBrush" : "DFSecondaryTextBrush", "DFSubtleSurfaceBrush", "DFPrimaryTextBrush");
             peerPill.HorizontalAlignment = HorizontalAlignment.Right;
             Grid.SetColumn(peerPill, 1);
             if (peerPill.Child is StackPanel panel && panel.Children.Last() is TextBlock name)
@@ -357,26 +359,12 @@ public sealed class FilesPage : UserControl, IRefreshablePage
             }
             header.Children.Add(peerPill);
         }
-        else
-        {
-            var goBtn = new Button
-            {
-                Style = DFTheme.Style("DFSecondaryButton"),
-                Content = "前往设备",
-                HorizontalAlignment = HorizontalAlignment.Right,
-                Padding = new Thickness(12, 4, 12, 4),
-                MinHeight = 28,
-                FontSize = 12,
-            };
-            goBtn.Click += (_, _) => _shell.Navigate(NavPage.Devices);
-            Grid.SetColumn(goBtn, 1);
-            header.Children.Add(goBtn);
-        }
         sendSection.Children.Add(header);
 
         // Drag-and-Drop Zone
         var peerKey = _state.ActivePeerKey;
-        var dropTitle = new TextBlock { Text = "拖入文件或文件夹", FontSize = 13, FontWeight = FontWeights.SemiBold,
+        var idleTitle = CanSendNow ? "拖入文件或文件夹" : "暂时无法发送文件";
+        var dropTitle = new TextBlock { Text = idleTitle, FontSize = 13, FontWeight = FontWeights.SemiBold,
             HorizontalAlignment = HorizontalAlignment.Center };
         var dropZone = new Button
         {
@@ -385,14 +373,13 @@ public sealed class FilesPage : UserControl, IRefreshablePage
             Background = _dragHighlighted ? DFTheme.Brush("DFAccentSoftBrush") : DFTheme.Brush("DFStageBackgroundBrush"),
             BorderBrush = _dragHighlighted ? DFTheme.Brush("DFAccentBrush") : DFTheme.Brush("DFDashedBorderBrush"),
             BorderThickness = new Thickness(_dragHighlighted ? 2 : 1.5),
-            AllowDrop = true, IsEnabled = _pendingPeer == null,
+            AllowDrop = CanSendNow, IsEnabled = CanSendNow,
             Padding = new Thickness(16),
         };
-        AutomationProperties.SetName(dropZone, CanSendNow ? "选择文件或拖入文件夹" : "前往设备");
+        AutomationProperties.SetName(dropZone, CanSendNow ? "选择文件或拖入文件夹" : idleTitle);
         dropZone.Click += async (_, _) =>
         {
             if (CanSendNow) SendSelection(peerKey, await _shell.PickOpenFilesAsync());
-            else _shell.Navigate(NavPage.Devices);
         };
         dropZone.DragOver += (_, e) =>
         {
@@ -416,14 +403,14 @@ public sealed class FilesPage : UserControl, IRefreshablePage
         dropZone.DragLeave += (_, _) =>
         {
             _dragHighlighted = false;
-            dropTitle.Text = "拖入文件或文件夹";
+            dropTitle.Text = idleTitle;
             dropZone.Background = DFTheme.Brush("DFStageBackgroundBrush");
             dropZone.BorderBrush = DFTheme.Brush("DFDashedBorderBrush");
         };
         dropZone.Drop += async (_, e) =>
         {
             _dragHighlighted = false;
-            dropTitle.Text = "拖入文件或文件夹";
+            dropTitle.Text = idleTitle;
             dropZone.Background = DFTheme.Brush("DFStageBackgroundBrush");
             dropZone.BorderBrush = DFTheme.Brush("DFDashedBorderBrush");
             if (!CanSendNow || !e.DataView.Contains(StandardDataFormats.StorageItems)) return;
@@ -446,17 +433,29 @@ public sealed class FilesPage : UserControl, IRefreshablePage
         dropStack.Children.Add(new TextBlock
         {
             Text = _pendingPeer != null ? "正在切换当前设备…" :
-                CanSendNow ? "点击或拖入 · 确认接收后保存到对方下载文件夹" :
-                !_state.Connected ? "请先在设备页连接另一台电脑" :
-                !_state.TransferAvailable ? "当前设备未开启文件传输" : "请先完成当前传输任务",
+                CanSendNow ? "接收后保存到对方的下载文件夹" :
+                !_state.Connected ? (online.Count > 0 ? "请在上方选择已连接的电脑" : "请先在设备页连接另一台电脑") :
+                !_state.TransferAvailable ? "当前设备的文件传输不可用" : "请先完成当前传输任务",
             FontSize = 12, Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
             TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap,
         });
         dropZone.Content = dropStack;
         sendSection.Children.Add(dropZone);
 
-        // Send footer bar
-        var sendFooter = new Grid();
+        if (!_state.Connected && _pendingPeer == null)
+        {
+            var goBtn = new Button
+            {
+                Style = DFTheme.Style("DFPrimaryCtaButton"),
+                Content = "前往设备",
+                HorizontalAlignment = HorizontalAlignment.Right,
+            };
+            goBtn.Click += (_, _) => _shell.Navigate(NavPage.Devices);
+            sendSection.Children.Add(goBtn);
+            return sendSection;
+        }
+
+        var sendFooter = new Grid { ColumnSpacing = 8 };
         sendFooter.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         sendFooter.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         sendFooter.Children.Add(new TextBlock
@@ -650,7 +649,7 @@ public sealed class FilesPage : UserControl, IRefreshablePage
             wrap.Children.Add(new Border { Height = 1, Background = DFTheme.Brush("DFDividerBrush") });
         }
 
-        var row = new Grid { Padding = new Thickness(4, 11, 4, 11) };
+        var row = new Grid { Padding = new Thickness(4, 11, 4, 11), ColumnSpacing = 8 };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -709,19 +708,9 @@ public sealed class FilesPage : UserControl, IRefreshablePage
             openBtn.Click += (_, _) => _shell.OpenFolderInExplorer(pathCopy);
             right.Children.Add(openBtn);
         }
-        else
-        {
-            var tag = rec.Phase == "completed" ? "已完成" : (rec.Phase == "declined" ? "已终止" : "未完成");
-            right.Children.Add(new TextBlock
-            {
-                Text = tag,
-                FontSize = 12,
-                Foreground = rec.Phase == "completed" ? DFTheme.Brush("DFSuccessBrush") : DFTheme.Brush("DFTertiaryTextBrush"),
-            });
-        }
         if (rec.CanResend)
         {
-            var retry = new Button { Content = "重发", Style = DFTheme.Style("DFGlassPillButton"), IsEnabled = CanSendNow };
+            var retry = new Button { Content = "重发", Style = DFTheme.Style("DFSecondaryButton"), IsEnabled = CanSendNow };
             retry.Click += (_, _) => ConfirmHistoryAction(rec, true);
             right.Children.Add(retry);
         }

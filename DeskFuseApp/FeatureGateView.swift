@@ -74,7 +74,7 @@ extension NativeFeature {
         case .microphone:
             [
                 "应用读取麦克风时才传输，音频不会保存",
-                "两台 Mac 需先在“设备”中完成配对",
+                "两台 Mac 在“设备”中配对后，通过主连接共享麦克风，无需蓝牙配对",
             ]
         case .mouse:
             [

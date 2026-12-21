@@ -883,15 +883,22 @@ class GdiDisplayCapturer {
         SetStretchBltMode(memDc_, COLORONCOLOR);
     }
 
-    bool capture(std::vector<std::uint8_t>& nv12Out) {
-        if (!screenDc_ || !memDc_ || !bits_) return false;
+    CaptureStatus capture(std::vector<std::uint8_t>& nv12Out, bool forceKey) {
+        if (!screenDc_ || !memDc_ || !bits_) return CaptureStatus::failed;
         const bool copied = (width_ == display_.width && height_ == display_.height)
             ? (BitBlt(memDc_, 0, 0, width_, height_, screenDc_, display_.x, display_.y, SRCCOPY) != FALSE)
             : (StretchBlt(memDc_, 0, 0, width_, height_, screenDc_,
                           display_.x, display_.y, display_.width, display_.height, SRCCOPY) != FALSE);
-        if (!copied) return false;
-        convertBgraToNv12BT709(static_cast<const std::uint32_t*>(bits_), width_, height_, nv12Out);
-        return true;
+        if (!copied || !GdiFlush()) return CaptureStatus::failed;
+        const auto* pixels = static_cast<const std::uint32_t*>(bits_);
+        const auto count = static_cast<std::size_t>(width_) * height_;
+        if (!forceKey && previous_.size() == count &&
+            std::memcmp(previous_.data(), pixels, count * sizeof(*pixels)) == 0) {
+            return CaptureStatus::unchanged;
+        }
+        convertBgraToNv12BT709(pixels, width_, height_, nv12Out);
+        previous_.assign(pixels, pixels + count);
+        return CaptureStatus::updated;
     }
 
     void reset() {
@@ -912,6 +919,7 @@ class GdiDisplayCapturer {
             screenDc_ = nullptr;
         }
         bits_ = nullptr;
+        std::vector<std::uint32_t>().swap(previous_);
     }
 
   private:
@@ -923,6 +931,7 @@ class GdiDisplayCapturer {
     HBITMAP bitmap_ = nullptr;
     HGDIOBJ oldBitmap_ = nullptr;
     void* bits_ = nullptr;
+    std::vector<std::uint32_t> previous_;
 };
 
 // GPU-accelerated DXGI Desktop Duplication + D3D11 VideoProcessor BGRA -> NV12 downscale.
@@ -2186,7 +2195,7 @@ void RemoteHost::captureLoop(DeviceId peer, Display display, std::string session
                             // Seed first frame immediately even on a completely static desktop.
                             try {
                                 gdi.configure(display, targetWidth, targetHeight);
-                                if (gdi.capture(nv12)) {
+                                if (gdi.capture(nv12, true) == CaptureStatus::updated) {
                                     hasCachedFrame = true;
                                     shouldEncode = true;
                                 }
@@ -2204,15 +2213,15 @@ void RemoteHost::captureLoop(DeviceId peer, Display display, std::string session
                     useDxgi = false;
                     gdi.configure(display, targetWidth, targetHeight);
                     if (log_) log_("DXGI 采集切换到 GDI 回退路径", "WARN", "remote-host");
-                    if (gdi.capture(nv12)) {
-                        hasCachedFrame = true;
-                        shouldEncode = true;
-                    }
                 }
-            } else {
-                if (gdi.capture(nv12)) {
+            }
+            if (!app && !useDxgi) {
+                const auto status = gdi.capture(nv12, forceKey);
+                if (status == CaptureStatus::updated) {
                     hasCachedFrame = true;
                     shouldEncode = true;
+                } else if (forceKey) {
+                    keyFrameRequested_ = true;
                 }
             }
 
@@ -2259,7 +2268,8 @@ void RemoteHost::captureLoop(DeviceId peer, Display display, std::string session
                         // Never send a non-keyframe as frame #1; request IDR immediately.
                         keyFrameRequested_ = true;
                     }
-                } else if (forceKey) {
+                } else if (forceKey || (!app && !useDxgi)) {
+                    // GDI may suppress all subsequent duplicates. Retry an unproduced frame.
                     keyFrameRequested_ = true;
                 }
             }
