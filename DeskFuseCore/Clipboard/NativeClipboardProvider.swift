@@ -82,11 +82,16 @@ public final class NativeClipboardPublication {
     private var eager = false
 
     public convenience init(materialized: MaterializedClipboard, pasteboard: NSPasteboard) throws {
-        if materialized.fitsProviderCache { try self.init(prepared: materialized.providerCache(), pasteboard: pasteboard) }
-        else { try self.init(eager: materialized, pasteboard: pasteboard) }
+        // A chat draft can outlive the next copy, which invalidates the old provider.
+        // Hand AppKit the verified image bytes even for small screenshots.
+        if !materialized.fitsProviderCache || materialized.bytes["public.png"] != nil || materialized.bytes["public.tiff"] != nil {
+            try self.init(eager: materialized, pasteboard: pasteboard)
+        } else {
+            try self.init(prepared: materialized.providerCache(), pasteboard: pasteboard)
+        }
     }
     private init(eager value: MaterializedClipboard, pasteboard: NSPasteboard) throws {
-        provider = NativeClipboardProvider(prepared: try value.providerCache())
+        provider = NativeClipboardProvider(prepared: try PreparedClipboard(offer: value.offer))
         entryID = value.offer.entryID; offer = value.offer; board = pasteboard; deadlineStart = .now
         // Explicitly non-promised writing: AppKit consumes all verified values
         // during this one writeObjects operation. No large cache/provider is
