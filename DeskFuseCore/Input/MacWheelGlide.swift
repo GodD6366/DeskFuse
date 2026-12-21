@@ -1,8 +1,8 @@
 import CoreGraphics
 import Foundation
 
-/// Shared by the annotated local tap and the earlier cross-screen capture tap.
-/// Each tap owns its glide. Only the preference is shared across threads.
+/// Distance-preserving glide for cross-screen input.
+/// The display-driven local wheel shares the preference and raw axis decoding.
 package struct MacWheelGlide: Sendable {
     private static let enabled = Mutex(false)
     package static var isEnabled: Bool {
@@ -57,18 +57,23 @@ package struct MacWheelGlide: Sendable {
 
     package init() {}
 
-    package mutating func add(_ event: CGEvent, reversed: Bool, now: TimeInterval) -> Bool {
-        guard MacScrollReversal.isMouseWheel(event) else { return false }
+    package static func displacement(_ event: CGEvent) -> SIMD2<Double>? {
         func points(_ point: CGEventField, _ fixed: CGEventField, _ line: CGEventField) -> Double {
             let value = event.getDoubleValueField(point)
             if value != 0 { return value }
             let lines = event.getDoubleValueField(fixed)
             return lines != 0 ? lines : Double(event.getIntegerValueField(line))
         }
-        let sign = reversed ? -1.0 : 1.0
-        let y = sign * points(.scrollWheelEventPointDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis1, .scrollWheelEventDeltaAxis1)
-        let x = sign * points(.scrollWheelEventPointDeltaAxis2, .scrollWheelEventFixedPtDeltaAxis2, .scrollWheelEventDeltaAxis2)
-        guard x.isFinite, y.isFinite, x != 0 || y != 0 else { return false }
+        let y = points(.scrollWheelEventPointDeltaAxis1, .scrollWheelEventFixedPtDeltaAxis1, .scrollWheelEventDeltaAxis1)
+        let x = points(.scrollWheelEventPointDeltaAxis2, .scrollWheelEventFixedPtDeltaAxis2, .scrollWheelEventDeltaAxis2)
+        guard x.isFinite, y.isFinite, x != 0 || y != 0 else { return nil }
+        return SIMD2(x, y)
+    }
+
+    package mutating func add(_ event: CGEvent, reversed: Bool, now: TimeInterval) -> Bool {
+        guard MacScrollReversal.isMouseWheel(event), let tick = Self.displacement(event) else { return false }
+        let x = reversed ? -tick.x : tick.x
+        let y = reversed ? -tick.y : tick.y
         if !isActive || now - lastTick >= 0.45 {
             self = Self()
             lastFrame = now
