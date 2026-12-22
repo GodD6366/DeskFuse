@@ -643,7 +643,7 @@ private struct PermissionsPage: View {
             permissionIcon(status.isGranted ? .checkCircle : permission.icon, tone: tone)
             VStack(alignment: .leading, spacing: 2) {
                 Text(permission.title).font(DFType.bodyMedium)
-                Text(permission.summary)
+                Text(permission.displaySummary(operatingSystemVersion: coordinator.guideController.operatingSystemVersion))
                     .font(DFType.detail)
                     .dfSecondaryText()
                     .fixedSize(horizontal: false, vertical: true)

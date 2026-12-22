@@ -43,11 +43,27 @@ struct PermissionPromptView: View {
         return displayed.filter { snapshot[$0] == .grantedPendingRelaunch }
     }
 
-    private var showsDragTip: Bool {
-        missingPrimary.contains { $0.supportsFloatingGuide && !snapshot[$0].isGrantedInSystemSettings }
-            || (request.isOnboarding && optionalExpanded && DeskFusePermission.onboardingOptional.contains {
-                $0.supportsFloatingGuide && !snapshot[$0].isGrantedInSystemSettings
-            })
+    private var guideOperatingSystemVersion: OperatingSystemVersion {
+        coordinator.guideController.operatingSystemVersion
+    }
+
+    private var missingGuidedPermissions: [DeskFusePermission] {
+        let displayed = request.isOnboarding
+            ? (primaryPermissions + (optionalExpanded ? DeskFusePermission.onboardingOptional : []))
+            : primaryPermissions
+        return displayed.filter {
+            $0.supportsFloatingGuide && !snapshot[$0].isGrantedInSystemSettings
+        }
+    }
+
+    private var showsFloatingGuideTip: Bool {
+        !missingGuidedPermissions.isEmpty
+    }
+
+    private var usesPickerGuideInTip: Bool {
+        missingGuidedPermissions.contains {
+            $0.usesPickerGuide(operatingSystemVersion: guideOperatingSystemVersion)
+        }
     }
 
     private var showsRelaunchAssist: Bool {
@@ -95,6 +111,7 @@ struct PermissionPromptView: View {
                                 PermissionPromptCardRow(
                                     permission: permission,
                                     status: snapshot[permission],
+                                    operatingSystemVersion: guideOperatingSystemVersion,
                                     isGuided: coordinator.guidedPermission == permission,
                                     isRequesting: coordinator.requestingPermissions.contains(permission),
                                     isEmphasizedNext: permission == (firstUnresolvedPrimary ?? firstMissingPrimary),
@@ -117,8 +134,8 @@ struct PermissionPromptView: View {
                         optionalPermissionsSection
                     }
 
-                    if showsDragTip {
-                        dragGuideTipStrip
+                    if showsFloatingGuideTip {
+                        floatingGuideTipStrip
                     }
 
                     if showsRelaunchAssist {
@@ -304,6 +321,7 @@ struct PermissionPromptView: View {
                         PermissionPromptCardRow(
                             permission: permission,
                             status: snapshot[permission],
+                            operatingSystemVersion: guideOperatingSystemVersion,
                             isGuided: coordinator.guidedPermission == permission,
                             isRequesting: coordinator.requestingPermissions.contains(permission),
                             isEmphasizedNext: false,
@@ -327,12 +345,16 @@ struct PermissionPromptView: View {
 
     // MARK: - Helpful Strips
 
-    private var dragGuideTipStrip: some View {
-        HStack(alignment: .top, spacing: DFSpace.s + 2) {
-            DFIcon(.arrowUp, size: 14, lineWidth: 2.0)
+    private var floatingGuideTipStrip: some View {
+        let pickerMode = usesPickerGuideInTip
+        let tipMessage = pickerMode
+            ? "点击「前往授权」后，系统设置下方会自动贴靠悬浮引导卡——按引导开启列表开关或点按「+」添加 DeskFuse（支持一键拷贝 App 路径并在选取窗口按 ⇧⌘G 粘贴），授完权会自动返回。"
+            : "点击「前往授权」后，系统设置下方会自动贴靠悬浮引导卡——按住 DeskFuse 图标向上拖入权限列表，或直接开启列表中已有开关，授完权会自动返回。"
+        return HStack(alignment: .top, spacing: DFSpace.s + 2) {
+            DFIcon(pickerMode ? .plusCircle : .arrowUp, size: 14, lineWidth: 2.0)
                 .foregroundStyle(DFPalette.systemAccent)
                 .padding(.top, 2)
-            Text("点击「前往授权」后，系统设置下方会自动贴靠悬浮引导卡——按住 DeskFuse 图标向上拖入权限列表，或直接开启列表中已有开关，授完权会自动返回。")
+            Text(tipMessage)
                 .font(DFType.caption)
                 .dfSecondaryText()
                 .fixedSize(horizontal: false, vertical: true)
@@ -448,6 +470,7 @@ struct PermissionPromptView: View {
 private struct PermissionPromptCardRow: View {
     let permission: DeskFusePermission
     let status: DeskFusePermissionStatus
+    var operatingSystemVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
     let isGuided: Bool
     let isRequesting: Bool
     let isEmphasizedNext: Bool
@@ -486,7 +509,7 @@ private struct PermissionPromptCardRow: View {
                     }
                 }
 
-                Text(permission.summary)
+                Text(permission.displaySummary(operatingSystemVersion: operatingSystemVersion))
                     .font(DFType.caption)
                     .dfSecondaryText()
                     .fixedSize(horizontal: false, vertical: true)
@@ -521,10 +544,13 @@ private struct PermissionPromptCardRow: View {
                     .dfSecondaryText()
             }
         } else if isGuided {
+            let waitingLabel = permission.usesPickerGuide(operatingSystemVersion: operatingSystemVersion)
+                ? "等待授权…"
+                : "等待拖入…"
             Button(action: onRefocusGuide) {
                 HStack(spacing: DFSpace.xs) {
                     DFIcon(.external, size: 11.5)
-                    Text("等待拖入…")
+                    Text(waitingLabel)
                 }
             }
             .buttonStyle(.df(.secondary, compact: true))

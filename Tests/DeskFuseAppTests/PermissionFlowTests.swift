@@ -98,7 +98,7 @@ struct PermissionFlowTests {
         #expect(pendingRelaunch.permissionsPendingRelaunch == [.inputMonitoring, .screenRecording])
     }
 
-    @Test("Floating drag guide applies only to drag-capable privacy panes")
+    @Test("Floating guide capabilities, PrivacySecurity extension deeplinks, and Accessibility rename across macOS versions")
     func floatingGuideCapabilitiesMatchSystemSettings() {
         #expect(DeskFusePermission.accessibility.supportsFloatingGuide == true)
         #expect(DeskFusePermission.inputMonitoring.supportsFloatingGuide == true)
@@ -106,10 +106,189 @@ struct PermissionFlowTests {
         #expect(DeskFusePermission.location.supportsFloatingGuide == false)
         #expect(DeskFusePermission.microphone.supportsFloatingGuide == false)
 
+        #expect(
+            DeskFusePermission.accessibility.settingsURL.absoluteString
+                == "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Accessibility"
+        )
+        #expect(
+            DeskFusePermission.inputMonitoring.settingsURL.absoluteString
+                == "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ListenEvent"
+        )
+        #expect(
+            DeskFusePermission.screenRecording.settingsURL.absoluteString
+                == "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture"
+        )
+        #expect(
+            DeskFusePermission.location.settingsURL.absoluteString
+                == "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_LocationServices"
+        )
+        #expect(
+            DeskFusePermission.microphone.settingsURL.absoluteString
+                == "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Microphone"
+        )
+
         let macOS15 = OperatingSystemVersion(majorVersion: 15, minorVersion: 4, patchVersion: 0)
+        let macOS26 = OperatingSystemVersion(majorVersion: 26, minorVersion: 5, patchVersion: 0)
         let macOS27 = OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)
+        let macOS272 = OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 1)
+        let macOS273 = OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
+        let macOS28 = OperatingSystemVersion(majorVersion: 28, minorVersion: 0, patchVersion: 0)
+
         #expect(DeskFusePermission.accessibility.settingsDisplayTitle(operatingSystemVersion: macOS15) == "辅助功能")
-        #expect(DeskFusePermission.accessibility.settingsDisplayTitle(operatingSystemVersion: macOS27) == "设备控制与数据访问")
+        #expect(DeskFusePermission.accessibility.settingsDisplayTitle(operatingSystemVersion: macOS26) == "辅助功能")
+        #expect(DeskFusePermission.accessibility.settingsDisplayTitle(operatingSystemVersion: macOS27) == "设备控制和数据访问")
+        #expect(DeskFusePermission.accessibility.settingsDisplayTitle(operatingSystemVersion: macOS272) == "设备控制和数据访问")
+        #expect(DeskFusePermission.accessibility.settingsDisplayTitle(operatingSystemVersion: macOS273) == "系统与App保护覆盖")
+        #expect(DeskFusePermission.accessibility.settingsDisplayTitle(operatingSystemVersion: macOS28) == "系统与App保护覆盖")
+
+        #expect(DeskFusePermission.usesDeviceControlAndDataAccessTitle(operatingSystemVersion: macOS26) == false)
+        #expect(DeskFusePermission.usesDeviceControlAndDataAccessTitle(operatingSystemVersion: macOS27) == true)
+        #expect(DeskFusePermission.usesDeviceControlAndDataAccessTitle(operatingSystemVersion: macOS272) == true)
+        #expect(DeskFusePermission.usesDeviceControlAndDataAccessTitle(operatingSystemVersion: macOS273) == false)
+        #expect(DeskFusePermission.usesSystemAndAppProtectionOverrideTitle(operatingSystemVersion: macOS272) == false)
+        #expect(DeskFusePermission.usesSystemAndAppProtectionOverrideTitle(operatingSystemVersion: macOS273) == true)
+        #expect(DeskFusePermission.usesSystemAndAppProtectionOverrideTitle(operatingSystemVersion: macOS28) == true)
+
+        #expect(DeskFusePermission.accessibility.displaySummary(operatingSystemVersion: macOS15) == DeskFusePermission.accessibility.summary)
+        #expect(DeskFusePermission.accessibility.displaySummary(operatingSystemVersion: macOS27).contains("设备控制和数据访问"))
+        #expect(DeskFusePermission.accessibility.displaySummary(operatingSystemVersion: macOS273).contains("系统与App保护覆盖"))
+        #expect(DeskFusePermission.inputMonitoring.displaySummary(operatingSystemVersion: macOS273) == DeskFusePermission.inputMonitoring.summary)
+    }
+
+    @Test("Picker guidance activates strictly on macOS 27.3+ for floating-guide permissions", arguments: DeskFusePermission.allCases)
+    func pickerGuidanceVersionAndPaneBoundaries(_ permission: DeskFusePermission) {
+        func guide(_ major: Int, _ minor: Int, _ patch: Int = 0) -> DeskFusePermission.PickerGuide? {
+            permission.pickerGuide(
+                operatingSystemVersion: OperatingSystemVersion(majorVersion: major, minorVersion: minor, patchVersion: patch)
+            )
+        }
+
+        #expect(guide(26, 5) == nil)
+        #expect(guide(27, 2, 1) == nil)
+
+        let expectedUsesPicker = permission.supportsFloatingGuide
+        #expect((guide(27, 3) != nil) == expectedUsesPicker)
+        #expect((guide(27, 4) != nil) == expectedUsesPicker)
+        #expect((guide(28, 0) != nil) == expectedUsesPicker)
+    }
+
+    @Test("Picker instructions reference the exact macOS 27.3 controls and preserve literal app names")
+    func pickerInstructionsIdentifyControlsAndLiteralAppName() throws {
+        let macOS273 = OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
+        let appName = "DeskFuse **测试**"
+        let expectedCues: [DeskFusePermission: [String]] = [
+            .accessibility: ["系统与App保护覆盖", "最近请求", "选取App…"],
+            .inputMonitoring: ["输入监控", "+"],
+            .screenRecording: ["上方的录屏列表", "上方的“+”"],
+        ]
+
+        for (permission, cues) in expectedCues {
+            let guide = try #require(permission.pickerGuide(operatingSystemVersion: macOS273))
+            let attributed = guide.instructions(appName: appName)
+            for cue in cues {
+                #expect(attributed.range(of: cue) != nil, "Missing \(cue) for \(permission)")
+            }
+            let appRange = try #require(attributed.range(of: appName))
+            #expect(attributed[appRange].inlinePresentationIntent == .stronglyEmphasized)
+        }
+    }
+
+    @Test("Copy App Path writes plain file path to pasteboard and ignores non-file URLs")
+    func pickerCopiesPlainAppFilePath() throws {
+        let appURL = URL(fileURLWithPath: "/Applications/DeskFuse 测试.app")
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+
+        #expect(PermissionGuideAppPathCopyView.copyPath(appURL, to: pasteboard) == true)
+        #expect(pasteboard.string(forType: .string) == appURL.path)
+
+        let remoteURL = try #require(URL(string: "https://example.com/DeskFuse.app"))
+        #expect(PermissionGuideAppPathCopyView.copyPath(remoteURL, to: pasteboard) == false)
+        #expect(pasteboard.string(forType: .string) == appURL.path)
+    }
+
+    @Test("Picker floating panel header keeps identical height when System Settings focus changes")
+    func pickerHeaderHeightStaysStableOnFocusChange() throws {
+        _ = NSApplication.shared
+        let macOS273 = OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
+        let appURL = URL(fileURLWithPath: "/Applications/DeskFuse.app")
+
+        for permission in DeskFusePermission.onboardingCore {
+            let guide = try #require(permission.pickerGuide(operatingSystemVersion: macOS273))
+            let controller = PermissionFlowGuideController(
+                operatingSystemVersion: macOS273,
+                appBundleURLResolver: { appURL }
+            )
+            controller.currentPermission = permission
+
+            for width in [240.0, 340.0, 420.0, 470.0] {
+                func measureHeight(frontmost: Bool) -> CGFloat {
+                    controller.isSettingsFrontmost = frontmost
+                    let header = PermissionGuidePanelView(controller: controller)
+                        .guidingHeader(guide: guide)
+                        .frame(width: width - (DFSpace.m * 2))
+                    let hosting = NSHostingView(rootView: header)
+                    hosting.layoutSubtreeIfNeeded()
+                    return hosting.fittingSize.height
+                }
+
+                let focused = measureHeight(frontmost: true)
+                let unfocused = measureHeight(frontmost: false)
+                #expect(focused > 0)
+                #expect(abs(unfocused - focused) < 0.5, "Header height shifted for \(permission) at \(width)pt")
+            }
+        }
+    }
+
+    @Test("Floating guide panel constrains wrapped height in macOS 27.3 picker mode and retargets launch frames")
+    func floatingPanelMeasuresWrappedPickerHeightAndRetargetsLaunch() {
+        _ = NSApplication.shared
+        let macOS273 = OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
+        let appURL = URL(fileURLWithPath: "/Applications/DeskFuse.app")
+        let controller = PermissionFlowGuideController(
+            operatingSystemVersion: macOS273,
+            appBundleURLResolver: { appURL }
+        )
+        controller.currentPermission = .accessibility
+
+        let panel = PermissionGuideFloatingPanel(controller: controller)
+        defer { panel.close() }
+
+        let narrowHeight = panel.measuredPanelHeight(for: 250)
+        let wideHeight = panel.measuredPanelHeight(for: 520)
+        #expect(narrowHeight > wideHeight, "Wrapped narrow picker panel should grow vertically rather than clip")
+
+        let anchor = CGPoint(x: 120, y: 400)
+        let initialSettings = CGRect(x: 100, y: 370, width: 700, height: 640)
+        let movedSettings = CGRect(x: 100, y: 290, width: 700, height: 640)
+        panel.prepareLaunch(from: anchor, to: initialSettings)
+        panel.snap(to: movedSettings)
+        #expect(panel.launchFrame(at: 1) == panel.targetFrame(for: movedSettings))
+    }
+
+    @Test("Floating guide panel renders cleanly in light and dark modes for both drag and picker flows", arguments: [NSAppearance.Name.aqua, .darkAqua])
+    func floatingGuidePanelViewRendersInDragAndPickerModes(appearance: NSAppearance.Name) {
+        _ = NSApplication.shared
+        let appURL = URL(fileURLWithPath: "/Applications/DeskFuse.app")
+        let versions = [
+            OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0),
+            OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0),
+        ]
+
+        for version in versions {
+            for permission in DeskFusePermission.onboardingCore {
+                let controller = PermissionFlowGuideController(
+                    operatingSystemVersion: version,
+                    appBundleURLResolver: { appURL }
+                )
+                controller.currentPermission = permission
+                let hosting = NSHostingView(rootView: PermissionGuidePanelView(controller: controller).frame(width: 440))
+                hosting.appearance = NSAppearance(named: appearance)
+                hosting.layoutSubtreeIfNeeded()
+                #expect(hosting.fittingSize.width >= 400)
+                #expect(hosting.fittingSize.height >= 64)
+            }
+        }
     }
 
     // MARK: - Onboarding Policy
@@ -353,18 +532,29 @@ struct PermissionFlowTests {
             microphone: .denied,
             screenRecording: .notDetermined
         )
-        let coordinator = PermissionCoordinator(
-            snapshotProvider: { missing },
-            authorizeHandler: { _, _ in }
-        )
-        coordinator.canRelaunchApp = { true }
-        let request = PermissionPromptRequest(kind: .onboarding(manual: false))
-        let hosting = NSHostingView(rootView: PermissionPromptView(coordinator: coordinator, request: request))
-        hosting.appearance = NSAppearance(named: appearance)
-        hosting.frame = NSRect(x: 0, y: 0, width: 560, height: 564)
-        hosting.layoutSubtreeIfNeeded()
-        #expect(hosting.fittingSize.width >= 500)
-        #expect(hosting.fittingSize.height >= 450)
-        coordinator.teardown()
+        let versions = [
+            OperatingSystemVersion(majorVersion: 26, minorVersion: 0, patchVersion: 0),
+            OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0),
+        ]
+        for version in versions {
+            let guideController = PermissionFlowGuideController(
+                operatingSystemVersion: version,
+                appBundleURLResolver: { URL(fileURLWithPath: "/Applications/DeskFuse.app") }
+            )
+            let coordinator = PermissionCoordinator(
+                snapshotProvider: { missing },
+                guideController: guideController,
+                authorizeHandler: { _, _ in }
+            )
+            coordinator.canRelaunchApp = { true }
+            let request = PermissionPromptRequest(kind: .onboarding(manual: false))
+            let hosting = NSHostingView(rootView: PermissionPromptView(coordinator: coordinator, request: request))
+            hosting.appearance = NSAppearance(named: appearance)
+            hosting.frame = NSRect(x: 0, y: 0, width: 560, height: 564)
+            hosting.layoutSubtreeIfNeeded()
+            #expect(hosting.fittingSize.width >= 500)
+            #expect(hosting.fittingSize.height >= 450)
+            coordinator.teardown()
+        }
     }
 }

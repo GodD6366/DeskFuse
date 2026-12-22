@@ -107,13 +107,23 @@ enum DeskFusePermission: String, CaseIterable, Identifiable, Hashable, Sendable 
         }
     }
 
-    /// Title displayed inside System Settings privacy lists and the floating drag guide.
+    /// Title displayed inside System Settings privacy lists and the floating guide.
+    ///
+    /// System Settings labels Accessibility as "辅助功能" before macOS 27,
+    /// "设备控制和数据访问" on macOS 27.0 through 27.2, and
+    /// "系统与App保护覆盖" on macOS 27.3 and later.
     func settingsDisplayTitle(
         operatingSystemVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
     ) -> String {
         switch self {
         case .accessibility:
-            operatingSystemVersion.majorVersion >= 27 ? "设备控制与数据访问" : "辅助功能"
+            if Self.usesSystemAndAppProtectionOverrideTitle(operatingSystemVersion: operatingSystemVersion) {
+                "系统与App保护覆盖"
+            } else if Self.usesDeviceControlAndDataAccessTitle(operatingSystemVersion: operatingSystemVersion) {
+                "设备控制和数据访问"
+            } else {
+                "辅助功能"
+            }
         case .inputMonitoring:
             "输入监控"
         case .location:
@@ -123,6 +133,79 @@ enum DeskFusePermission: String, CaseIterable, Identifiable, Hashable, Sendable 
         case .screenRecording:
             "录屏与系统录音"
         }
+    }
+
+    static func usesDeviceControlAndDataAccessTitle(
+        operatingSystemVersion version: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
+    ) -> Bool {
+        version.majorVersion == 27 && version.minorVersion < 3
+    }
+
+    static func usesSystemAndAppProtectionOverrideTitle(
+        operatingSystemVersion version: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
+    ) -> Bool {
+        (version.majorVersion, version.minorVersion) >= (27, 3)
+    }
+
+    /// Summary shown in permission prompts and settings, appending the renamed
+    /// System Settings page title on macOS 27+ when it differs from `title`.
+    func displaySummary(
+        operatingSystemVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
+    ) -> String {
+        guard self == .accessibility else { return summary }
+        let systemTitle = settingsDisplayTitle(operatingSystemVersion: operatingSystemVersion)
+        guard systemTitle != title else { return summary }
+        return "\(summary)在当前 macOS 系统设置中显示为「\(systemTitle)」。"
+    }
+
+    /// macOS 27.3+ app-picker guidance for privacy panes where System Settings
+    /// no longer accepts dragging `.app` bundles into the permission list.
+    struct PickerGuide: Equatable, Sendable {
+        let template: String
+
+        /// Replaces `%@` with the literal app name using strong emphasis so app
+        /// names containing Markdown characters are never mangled.
+        func instructions(appName: String) -> AttributedString {
+            var text = AttributedString(template)
+            if let placeholder = text.range(of: "%@") {
+                var name = AttributedString(appName)
+                name.inlinePresentationIntent = .stronglyEmphasized
+                text.replaceSubrange(placeholder, with: name)
+            }
+            return text
+        }
+    }
+
+    /// Returns picker guidance on macOS 27.3+ for panes that use the floating guide.
+    /// A `nil` result keeps the drag-and-drop card on macOS < 27.3 (and system-prompt
+    /// behavior for panes without a floating guide).
+    func pickerGuide(
+        operatingSystemVersion version: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
+    ) -> PickerGuide? {
+        guard (version.majorVersion, version.minorVersion) >= (27, 3) else { return nil }
+
+        switch self {
+        case .accessibility:
+            return PickerGuide(
+                template: "在“系统与App保护覆盖”中点按“+”。从“最近请求”中选择 %@，或点按“选取App…”。"
+            )
+        case .inputMonitoring:
+            return PickerGuide(
+                template: "在“输入监控”中打开 %@ 旁的开关。如果列表中没有此 App，请点按“+”添加。"
+            )
+        case .screenRecording:
+            return PickerGuide(
+                template: "在上方的录屏列表中打开 %@ 旁的开关。如果列表中没有此 App，请点按上方的“+”添加。"
+            )
+        case .location, .microphone:
+            return nil
+        }
+    }
+
+    func usesPickerGuide(
+        operatingSystemVersion version: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
+    ) -> Bool {
+        pickerGuide(operatingSystemVersion: version) != nil
     }
 
     var summary: String {
@@ -171,11 +254,12 @@ enum DeskFusePermission: String, CaseIterable, Identifiable, Hashable, Sendable 
     }
 
     var settingsURL: URL {
-        URL(string: "x-apple.systempreferences:com.apple.preference.security?\(settingsPane)")!
+        URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?\(settingsPane)")!
     }
 
-    /// True for System Settings privacy panes that accept dragging the `.app` bundle
-    /// into the permission list (PermissionFlow floating guide workflow).
+    /// True for System Settings privacy panes that display the PermissionFlow
+    /// floating authorization guide (drag-and-drop on macOS < 27.3, app-picker
+    /// guidance with Copy App Path on macOS 27.3+).
     var supportsFloatingGuide: Bool {
         switch self {
         case .accessibility, .inputMonitoring, .screenRecording:

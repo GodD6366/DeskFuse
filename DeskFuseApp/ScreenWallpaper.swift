@@ -108,9 +108,8 @@ final class ScreenWallpaper: ObservableObject {
     }
 
     func requestCaptureAccess() {
-        if !CGRequestScreenCaptureAccess(),
-           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-            NSWorkspace.shared.open(url)
+        if !CGRequestScreenCaptureAccess() {
+            NSWorkspace.shared.open(DeskFusePermission.screenRecording.settingsURL)
         }
         captureAllowed = ScreenCaptureAccessState.isGranted
     }
