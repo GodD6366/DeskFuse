@@ -57,7 +57,10 @@ public final class MacPointerMonitor: Sendable {
                 let context = Unmanaged<Context>.fromOpaque(info).takeUnretainedValue()
                 if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
                     if let tap = context.tap { CGEvent.tapEnable(tap: tap, enable: true) }
-                } else {
+                } else if !MacSyntheticInput.isSynthetic(
+                    userData: event.getIntegerValueField(.eventSourceUserData),
+                    sourcePID: event.getIntegerValueField(.eventSourceUnixProcessID)
+                ) {
                     let location = event.location
                     let dx = event.getDoubleValueField(.mouseEventDeltaX)
                     let dy = event.getDoubleValueField(.mouseEventDeltaY)

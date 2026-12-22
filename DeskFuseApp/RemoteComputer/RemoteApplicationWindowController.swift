@@ -22,7 +22,10 @@ final class RemoteAppWindowModel: ObservableObject {
     @Published var isConnecting = true
     @Published var failureMessage: String?
     @Published var failureCode: RemoteFailureCode = .generic
-    @Published var inputPermitted = true
+    @Published var inputPermitted = false
+    @Published var controlPaused = false
+    var canControl: Bool { isStreaming && inputPermitted && !controlPaused && applicationState == .active }
+    var controlsVisible: Bool { controlPaused || controlsRevealed || capsuleHovered || menuOpen || !isStreaming }
     @Published var quality: RemoteQualityPreset = .ultra
     @Published var supports4K = false
     @Published var stats = RemoteStreamStats()
@@ -210,7 +213,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
 
     func focus() {
         present()
-        computerSession?.focusWindow(sessionID: sessionID)
+        if model.canControl { computerSession?.focusWindow(sessionID: sessionID) }
     }
 
     func reconnect() {
@@ -220,6 +223,8 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
         model.failureCode = .generic
         model.isConnecting = true
         model.isStreaming = false
+        model.inputPermitted = false
+        updateInputState()
         model.applicationState = .active
         canvasView.resetDisplay()
         startStreaming()
@@ -269,6 +274,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
                 guard let self else { return }
                 self.computerSession?.requestKeyFrame(sessionID: self.sessionID)
             },
+            onToggleControl: { [weak self] in self?.toggleControl() },
             onMinimize: { [weak self] in self?.window?.miniaturize(nil) },
             onCloseWindow: { [weak self] in self?.window?.close() }
         )
@@ -319,13 +325,13 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
     // MARK: - Streaming & Input Wiring
 
     private func configureCanvasCallbacks() {
+        canvasView.isInputEnabled = false
         canvasView.bindSession(computerSession, sessionID: sessionID, owner: self)
         canvasView.onLocalShortcut = { [weak self] shortcut in
             guard let self else { return false }
             switch shortcut {
             case .releaseControl:
-                self.canvasView.releaseAllLocalState()
-                self.window?.makeFirstResponder(nil)
+                if !self.model.controlPaused { self.toggleControl() }
                 return true
             case .closeWindow:
                 self.window?.close()
@@ -348,7 +354,24 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
         }
     }
 
-    private func updateHoverReveal(nearTop: Bool) {
+    private func updateInputState() {
+        guard canvasView.isInputEnabled != model.canControl else { return }
+        canvasView.isInputEnabled = model.canControl
+        if !model.canControl { canvasView.releaseAllLocalState() }
+    }
+
+    private func toggleControl() {
+        guard model.isStreaming, model.inputPermitted else { return }
+        model.controlPaused.toggle()
+        updateInputState()
+        window?.makeFirstResponder(canvasView)
+        if model.canControl {
+            computerSession?.focusWindow(sessionID: sessionID)
+            updateHoverReveal(nearTop: false)
+        }
+    }
+
+    private func updateHoverReveal(nearTop: Bool, hideDelay: Duration = .milliseconds(360)) {
         if nearTop || model.capsuleHovered {
             hideControlsTask?.cancel()
             hideControlsTask = nil
@@ -358,7 +381,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
         } else if model.controlsRevealed && !model.menuOpen && !model.capsuleHovered {
             hideControlsTask?.cancel()
             hideControlsTask = Task { @MainActor [weak self] in
-                do { try await Task.sleep(for: .milliseconds(360)) } catch { return }
+                do { try await Task.sleep(for: hideDelay) } catch { return }
                 guard let self, !self.model.menuOpen, !self.model.capsuleHovered else { return }
                 self.model.controlsRevealed = false
             }
@@ -385,6 +408,9 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
                 guard let self else { return }
                 if !self.model.isStreaming {
                     self.model.isStreaming = true
+                    self.updateInputState()
+                    self.model.controlsRevealed = true
+                    self.updateHoverReveal(nearTop: false, hideDelay: .seconds(3))
                     self.model.isConnecting = false
                     self.model.failureMessage = nil
                     self.model.failureCode = .generic
@@ -408,6 +434,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
                 }
                 self.model.isConnecting = false
                 self.model.isStreaming = false
+                self.updateInputState()
                 self.model.failureMessage = message
                 self.model.failureCode = code
             },
@@ -415,6 +442,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
                 guard let self else { return }
                 self.model.isConnecting = false
                 self.model.isStreaming = false
+                self.updateInputState()
                 self.model.failureMessage = "远程应用会话已结束。"
                 self.model.failureCode = .generic
             }
@@ -439,6 +467,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
         model.showsMenuBar = meta.showsMenuBar
         model.hasMenuBar = meta.hasMenuBar
         model.applicationState = meta.applicationState
+        updateInputState()
         if let wid = meta.windowID { model.activeWindowID = wid }
         if let windows = meta.availableWindows { model.availableWindows = windows }
         if let radius = meta.windowCornerRadius {
@@ -623,7 +652,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
     func windowDidBecomeKey(_ notification: Notification) {
         window?.makeFirstResponder(canvasView)
         updateStreamPauseState()
-        computerSession?.focusWindow(sessionID: sessionID)
+        if model.canControl { computerSession?.focusWindow(sessionID: sessionID) }
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -659,6 +688,7 @@ private struct RemoteAppWindowOverlayView: View {
     let onDismissCrossApp: () -> Void
     let onSelectQuality: (RemoteQualityPreset) -> Void
     let onRefreshKeyFrame: () -> Void
+    let onToggleControl: () -> Void
     let onMinimize: () -> Void
     let onCloseWindow: () -> Void
     @Environment(\.colorScheme) private var scheme
@@ -690,9 +720,9 @@ private struct RemoteAppWindowOverlayView: View {
             VStack(spacing: DFSpace.xs) {
                 floatingCapsule
                     .padding(.top, DFSpace.s)
-                    .opacity((model.controlsRevealed || model.capsuleHovered || model.menuOpen || !model.isStreaming) ? 1 : 0)
-                    .animation(DFMotion.snappy, value: model.controlsRevealed || model.capsuleHovered || model.menuOpen || !model.isStreaming)
-                    .allowsHitTesting(model.controlsRevealed || model.capsuleHovered || model.menuOpen || !model.isStreaming)
+                    .opacity(model.controlsVisible ? 1 : 0)
+                    .animation(DFMotion.snappy, value: model.controlsVisible)
+                    .allowsHitTesting(model.controlsVisible)
 
                 if let hint = model.crossAppHint, model.isStreaming {
                     crossAppBanner(hint)
@@ -796,6 +826,7 @@ private struct RemoteAppWindowOverlayView: View {
             HStack(spacing: DFSpace.s) {
                 Button("新建 / 唤起窗口", action: onActivateOrNewWindow)
                     .buttonStyle(.df(.primary, compact: true))
+                    .disabled(model.controlPaused || !model.inputPermitted)
                 Button("结束远程会话", action: onCloseWindow)
                     .buttonStyle(.df(.secondary, compact: true))
             }
@@ -840,6 +871,19 @@ private struct RemoteAppWindowOverlayView: View {
         .environment(\.colorScheme, .dark)
     }
 
+    private func capsuleAction(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(DFType.caption.weight(.medium))
+                .padding(.horizontal, DFSpace.s)
+                .frame(height: 24)
+                .background(Color.primary.opacity(0.08), in: Capsule())
+                .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+    }
+
     private var floatingCapsule: some View {
         HStack(spacing: DFSpace.xs) {
             RemoteWindowDragHandle(
@@ -847,10 +891,10 @@ private struct RemoteAppWindowOverlayView: View {
                 title: model.appName,
                 subtitle: model.peerName
             )
-            .fixedSize(horizontal: true, vertical: false)
             .frame(height: 26)
+            .layoutPriority(-1)
 
-            if model.isStreaming && model.stats.fps > 0 {
+            if model.isStreaming && model.stats.fps > 0 && !model.controlPaused {
                 Text("\(model.stats.fps) FPS")
                     .font(DFType.tiny.weight(.medium))
                     .monospacedDigit()
@@ -858,7 +902,7 @@ private struct RemoteAppWindowOverlayView: View {
                     .padding(.horizontal, DFSpace.xs)
             }
 
-            if model.isStreaming && (model.hasMenuBar || model.showsMenuBar) {
+            if model.canControl && (model.hasMenuBar || model.showsMenuBar) {
                 Button(action: onToggleMenuBar) {
                     HStack(spacing: 4) {
                         Image(systemName: "menubar.rectangle")
@@ -881,8 +925,12 @@ private struct RemoteAppWindowOverlayView: View {
                 .accessibilityLabel(model.showsMenuBar ? "隐藏远程菜单栏" : "显示远程菜单栏")
             }
 
+            if model.isStreaming && model.inputPermitted {
+                capsuleAction(model.controlPaused ? "恢复控制" : "暂停控制 ⌃⌥Esc", action: onToggleControl)
+            }
+
             Menu {
-                if model.hasMenuBar || model.showsMenuBar {
+                if model.canControl && (model.hasMenuBar || model.showsMenuBar) {
                     Button {
                         onToggleMenuBar()
                     } label: {
@@ -895,7 +943,7 @@ private struct RemoteAppWindowOverlayView: View {
                     Divider()
                 }
 
-                if model.availableWindows.count > 1 {
+                if model.canControl && model.availableWindows.count > 1 {
                     Section("置前应用窗口") {
                         ForEach(model.availableWindows) { win in
                             Button {
@@ -981,7 +1029,9 @@ private struct RemoteAppWindowOverlayView: View {
             .fixedSize()
             .accessibilityLabel("远程应用选项")
 
-            if model.seamlessNativeChrome {
+            if model.controlPaused {
+                capsuleAction("关闭窗口 ⌃⌥⌘W", action: onCloseWindow)
+            } else if model.seamlessNativeChrome {
                 Button(action: onCloseWindow) {
                     Image(systemName: "xmark")
                         .font(DFType.tiny.weight(.bold))

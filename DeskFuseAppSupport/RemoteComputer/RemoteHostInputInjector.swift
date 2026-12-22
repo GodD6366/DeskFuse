@@ -100,6 +100,7 @@ public final class RemoteHostInputInjector: @unchecked Sendable {
         var heldButtons: Set<UInt8> = []
         var heldKeys: Set<UInt16> = []
         var lastPoint: CGPoint = .zero
+        var cursorReturnPoint: CGPoint?
     }
 
     private let queue = DispatchQueue(label: "cc.godd.deskfuse.v2.remote-input", qos: .userInteractive)
@@ -263,6 +264,7 @@ public final class RemoteHostInputInjector: @unchecked Sendable {
             return
         }
 
+        rememberPhysicalCursor(in: &state)
         state.lastPoint = point
         if case let .application(pid, _, _, _, _) = state.target, event.action == .down {
             onApplicationInteraction?(sessionID, pid)
@@ -304,7 +306,7 @@ public final class RemoteHostInputInjector: @unchecked Sendable {
     }
 
     private func handleScrollLocked(sessionID: UUID, event: RemoteScrollEvent) {
-        guard AXIsProcessTrusted(), let state = sessions[sessionID] else { return }
+        guard AXIsProcessTrusted(), var state = sessions[sessionID] else { return }
         guard event.deltaX.isFinite, event.deltaY.isFinite,
               let targetBounds = resolveBounds(for: state.target),
               let point = RemoteVideoViewport.quartzPoint(
@@ -325,6 +327,8 @@ public final class RemoteHostInputInjector: @unchecked Sendable {
             wheel2: clampedX,
             wheel3: 0
         ) else { return }
+        rememberPhysicalCursor(in: &state)
+        sessions[sessionID] = state
         cgEvent.location = point
         cgEvent.flags = CGEventFlags(rawValue: event.modifiers)
         cgEvent.setIntegerValueField(.scrollWheelEventIsContinuous, value: event.continuous ? 1 : 0)
@@ -418,6 +422,21 @@ public final class RemoteHostInputInjector: @unchecked Sendable {
         post(up)
     }
 
+    // A remote app lives on a display connected only at a corner. Keep a way back
+    // without moving a cursor that has already returned or moved to another app.
+    private func rememberPhysicalCursor(in state: inout SessionState) {
+        guard case .application = state.target, state.cursorReturnPoint == nil,
+              let point = CGEvent(source: nil)?.location else { return }
+        var display = CGMainDisplayID(), count: UInt32 = 0
+        if CGGetDisplaysWithPoint(point, 1, &display, &count) == .success, count > 0,
+           !RemoteVirtualDisplayManager.isDeskFuseVirtualDisplay(display) {
+            state.cursorReturnPoint = point
+        } else {
+            let main = CGDisplayBounds(CGMainDisplayID())
+            state.cursorReturnPoint = CGPoint(x: main.midX, y: main.midY)
+        }
+    }
+
     private func releaseHeldInputsLocked(sessionID: UUID) {
         guard var state = sessions[sessionID] else { return }
         for button in state.heldButtons {
@@ -436,6 +455,15 @@ public final class RemoteHostInputInjector: @unchecked Sendable {
         }
         state.heldButtons.removeAll()
         state.heldKeys.removeAll()
+        if let point = state.cursorReturnPoint,
+           case let .application(_, _, _, displayID, _) = state.target,
+           RemoteVirtualDisplayManager.isApplicationDisplay(displayID),
+           let current = CGEvent(source: nil)?.location, CGDisplayBounds(displayID).contains(current),
+           let move = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved,
+                              mouseCursorPosition: point, mouseButton: .left) {
+            post(move)
+        }
+        state.cursorReturnPoint = nil
         sessions[sessionID] = state
     }
 
