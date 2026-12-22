@@ -1,0 +1,77 @@
+name: DeskFuse cloud package
+on:
+  push:
+    branches: [dfcloud-artifacts]
+
+permissions: {}
+jobs:
+  publish:
+    name: Verify and upload development ZIP
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Fetch one signed object and verify the package
+        id: package
+        env:
+          OBJECT_URL: ${{ secrets[format('DFCLOUD_{0}', github.sha)] }}
+        shell: python
+        run: |
+          import hashlib, json, os, re, sys, time, urllib.parse, urllib.request, zipfile
+          from pathlib import Path
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args):
+                  return None
+
+          def require(condition, message):
+              if not condition:
+                  sys.exit(message)
+
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
+          message = event["head_commit"]["message"].strip()
+          match = re.fullmatch(r"Publish (DeskFuse-dev-([a-f0-9]{12})-\d{8}T\d{6}Z\.zip)\n\nSource: ([a-f0-9]{40})\nSHA256: ([a-f0-9]{64})\nBytes: (\d{1,10})", message)
+          require(match, "Invalid package metadata")
+          name, short, sha, digest, size = match.groups()
+          size = int(size)
+          require(sha.startswith(short) and 0 < size <= 1024**3, "Invalid source or size")
+          url = os.environ.pop("OBJECT_URL", "")
+          require(url, "Missing temporary URL. Publish again with dfcloud.")
+          parts = urllib.parse.urlsplit(url)
+          require(parts.scheme == "https" and parts.netloc == "cloud-agent-artifacts.s3.us-east-1.amazonaws.com", "Unexpected storage host")
+          client = urllib.request.build_opener(NoRedirect())
+          for attempt in range(3):
+              try:
+                  with client.open(url, timeout=60) as response, open(name, "wb") as out:
+                      require(response.status == 200 and int(response.headers["Content-Length"]) == size, "Size mismatch")
+                      h = hashlib.sha256()
+                      while chunk := response.read(262144):
+                          require(out.tell() + len(chunk) <= size, "Oversized object")
+                          out.write(chunk)
+                          h.update(chunk)
+                      if out.tell() == size and h.hexdigest() == digest:
+                          break
+              except Exception:
+                  pass  # Network exception messages can contain a signed URL.
+              time.sleep(2)
+          else:
+              sys.exit("Download or digest verification failed")
+          with zipfile.ZipFile(name) as archive:
+              require(sum(i.file_size for i in archive.infolist()) < 2 * 1024**3, "Oversized archive")
+              require("DeskFuse Native Dev.app/Contents/MacOS/DeskFuseNativeApp" in archive.namelist(), "Missing app")
+              require(archive.testzip() is None, "Corrupt ZIP")
+              for entry in archive.infolist():
+                  require(not re.search(r"(^|/)(\.env|\.git|credentials|\.npmrc|\.netrc|id_rsa|[^/]+\.(p12|key|p8))($|/)", entry.filename), "Unexpected credential file")
+                  require(not re.search(rb"gh[pousr]_[A-Za-z0-9]{35,}|github_pat_[\w]{65,}|(?:key|xai|crsr)-[a-zA-Z0-9_-]{45,}|X-Amz-Signature=[a-fA-F0-9]{60}", archive.read(entry)), "Potential credential in ZIP")
+          print("Verified", name, size, digest)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"path={name}", file=output)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print(f"Development build · ad-hoc signed · [source {short}](https://github.com/GodD6366/DeskFuse/commit/{sha})\n\nSHA-256 `{digest}`", file=summary)
+
+      - name: Store the original ZIP for seven days
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: ${{ steps.package.outputs.path }}
+          archive: false
+          if-no-files-found: error
+          retention-days: 7
