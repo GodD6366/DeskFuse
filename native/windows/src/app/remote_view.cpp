@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <map>
 #include <mfapi.h>
@@ -385,7 +386,8 @@ struct RemoteViewWindow::Impl {
     std::uint64_t lastSequence = 0;
     std::uint64_t lastKeyFrameRequestMs = 0;
     std::uint64_t lastMouseMoveSentMs = 0;
-    int button = -1;
+    unsigned heldButtons = 0;
+    bool trackingLeave = false;
     bool fullScreen = false;
     int panX = 0, panY = 0;
     RemoteViewScale windowScale = RemoteViewScale::fit, fullScale = RemoteViewScale::adaptive;
@@ -405,6 +407,7 @@ struct RemoteViewWindow::Impl {
     bool handlingFullScreenKey = false;
     WINDOWPLACEMENT windowedPlacement{sizeof(WINDOWPLACEMENT)};
     HWND menuButton = nullptr, fullButton = nullptr, statusButton = nullptr;
+    HWND controlButton = nullptr, closeButton = nullptr;
     std::wstring surfaceTitle;
     COLORREF titleTint = CLR_INVALID;
     bool emptyWindows = false;
@@ -522,9 +525,14 @@ struct RemoteViewWindow::Impl {
             if (auto region = CreateRoundRectRgn(0, 0, w + 1, h + 1, h, h))
                 if (!SetWindowRgn(control, region, TRUE)) DeleteObject(region);
         };
-        const int start = (client.right - px(304)) / 2;
-        place(menuButton, start, px(10), px(216));
-        place(fullButton, start + px(222), px(10), px(82));
+        const int extra = application() ? px(152) : 0;
+        const int menuWidth = std::clamp(int(client.right) - px(100) - extra, px(82), px(216));
+        const int start = (client.right - menuWidth - px(88) - extra) / 2;
+        const int next = start + menuWidth + px(6);
+        place(menuButton, start, px(10), menuWidth);
+        place(fullButton, next, px(10), px(82));
+        place(controlButton, next + px(88), px(10), px(82));
+        place(closeButton, next + px(176), px(10), px(58));
         place(statusButton, (client.right - px(144)) / 2, client.bottom / 2 + px(70), px(144));
     }
 
@@ -552,9 +560,10 @@ struct RemoteViewWindow::Impl {
             Ellipse(dc, px(14), px(13), px(22), px(21));
             const auto label = receivedSurface && !canControl() ? L"仅查看" :
                 application() ? caption(target.name) : caption(target.peerName);
-            drawText(dc, label.empty() ? L"DeskFuse" : label, {px(30), 0, r.right - px(80), r.bottom},
-                     fg, 13, FW_SEMIBOLD, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-            drawText(dc, L"菜单", {r.right - px(68), 0, r.right - px(31), r.bottom}, fg, 13, FW_NORMAL);
+            if (r.right >= px(150))
+                drawText(dc, label.empty() ? L"DeskFuse" : label, {px(30), 0, r.right - px(80), r.bottom},
+                         fg, 13, FW_SEMIBOLD, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            drawText(dc, L"菜单", {r.right - px(60), 0, r.right - px(27), r.bottom}, fg, 13, FW_NORMAL);
             SelectObject(dc, GetStockObject(DC_PEN));
             SetDCPenColor(dc, fg);
             const POINT chevron[] = {{r.right - px(24), px(15)}, {r.right - px(20), px(19)},
@@ -568,11 +577,17 @@ struct RemoteViewWindow::Impl {
         RestoreDC(dc, saved);
     }
 
+    bool canHideControls() const {
+        return decoder.hasFrame && !emptyWindows && !pinned && !(application() && viewOnly);
+    }
+
     void revealControls() const {
         if (!menuButton || !fullButton) return;
         ShowWindow(menuButton, SW_SHOWNOACTIVATE);
         ShowWindow(fullButton, SW_SHOWNOACTIVATE);
-        if (decoder.hasFrame && !emptyWindows && !pinned) SetTimer(window, hideControls, 2400, nullptr);
+        if (controlButton) ShowWindow(controlButton, SW_SHOWNOACTIVATE);
+        if (closeButton) ShowWindow(closeButton, SW_SHOWNOACTIVATE);
+        if (canHideControls()) SetTimer(window, hideControls, 2400, nullptr);
     }
 
     bool coverMonitor() {
@@ -612,6 +627,12 @@ struct RemoteViewWindow::Impl {
         if (session != Uuid{}) send(type, {{"sessionID", uuidString(session)}});
     }
 
+    void releaseControl() {
+        heldButtons = 0;
+        if (GetCapture() == window) ReleaseCapture();
+        if (tracking) sessionCommand("releaseInput");
+    }
+
     void updateTitle() {
         auto label = surfaceTitle;
         if (label.empty()) label = application() ? caption(target.name) : virtualSurface() ? L"虚拟显示器" : L"远程桌面";
@@ -621,6 +642,10 @@ struct RemoteViewWindow::Impl {
         if (receivedSurface && !canControl()) title += L"（仅查看）";
         SetWindowTextW(window, title.c_str());
         if (menuButton) InvalidateRect(menuButton, nullptr, FALSE);
+        if (controlButton) {
+            EnableWindow(controlButton, allowed);
+            SetWindowTextW(controlButton, !allowed ? L"仅查看" : viewOnly ? L"恢复控制" : L"暂停控制");
+        }
         if (statusButton) {
             SetWindowTextW(statusButton, emptyWindows ? L"新建或唤起窗口" : L"重新连接");
             ShowWindow(statusButton, !tracking || (emptyWindows && canControl()) ? SW_SHOWNOACTIVATE : SW_HIDE);
@@ -682,7 +707,8 @@ struct RemoteViewWindow::Impl {
             AppendMenuW(size, MF_GRAYED, 0, L"按住 Alt 滚动可平移画面");
         if (ready) {
             const auto security = submenu(L"安全");
-            AppendMenuW(security, checked(!canControl()) | (allowed ? 0 : MF_GRAYED), onlyView, L"仅查看");
+            AppendMenuW(security, checked(!canControl()) | (allowed ? 0 : MF_GRAYED), onlyView,
+                        application() && canControl() ? L"暂停控制\tCtrl+Alt+Esc" : L"仅查看");
             AppendMenuW(security, canControl() ? MF_STRING : MF_GRAYED, lockScreen, L"锁定远端屏幕");
             AppendMenuW(submenu(L"工具"), MF_STRING, refresh, L"刷新画面");
         }
@@ -691,7 +717,7 @@ struct RemoteViewWindow::Impl {
         AppendMenuW(menu, MF_STRING, enterFull, fullScreen ? L"退出全屏\tAlt+Enter" : L"进入全屏\tAlt+Enter");
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         if (!tracking) AppendMenuW(menu, MF_STRING, reconnect, L"重新连接");
-        AppendMenuW(menu, MF_STRING, disconnect, L"退出远控");
+        AppendMenuW(menu, MF_STRING, disconnect, application() ? L"关闭远程窗口\tAlt+F4" : L"退出远控");
         RECT client{};
         GetClientRect(window, &client);
         POINT anchor{client.right / 2, px(50)};
@@ -717,8 +743,11 @@ struct RemoteViewWindow::Impl {
         if (!tracking || !receivedSurface) return;
         if (id == onlyView && allowed) {
             viewOnly = !viewOnly;
-            if (viewOnly) sessionCommand("releaseInput");
+            if (viewOnly) releaseControl();
+            else if (application()) sessionCommand("focusWindow");
             updateTitle();
+            KillTimer(window, hideControls);
+            revealControls();
         } else if (id == lockScreen && canControl()) {
             send("systemShortcut", {{"sessionID", uuidString(session)}, {"shortcut", "lockScreen"}});
         } else if (id == refresh) {
@@ -767,7 +796,7 @@ struct RemoteViewWindow::Impl {
         surfaceTitle.clear();
         emptyWindows = false;
         decoder.reset(); session = {}; request = randomUuid();
-        allowed = receivedSurface = false; button = -1; tracking = needKeyFrame = true;
+        allowed = receivedSurface = false; heldButtons = 0; tracking = needKeyFrame = true;
         lastKeyFrameRequestMs = 0; lastMouseMoveSentMs = 0;
         paused = false;
         status = application() ? L"正在准备远程应用窗口…" : L"正在连接远程桌面…";
@@ -796,7 +825,7 @@ struct RemoteViewWindow::Impl {
         if (tracking && notify) {
             sessionCommand("releaseInput"); sessionCommand("stop");
         }
-        tracking = allowed = receivedSurface = supports4K = emptyWindows = false; button = -1;
+        tracking = allowed = receivedSurface = supports4K = emptyWindows = false; heldButtons = 0;
         if (quality == 0) quality = 1;
         if (GetCapture() == window) ReleaseCapture();
         decoder.reset(); session = {};
@@ -848,9 +877,7 @@ struct RemoteViewWindow::Impl {
                     if (empty != emptyWindows) {
                         emptyWindows = empty;
                         if (empty) {
-                            sessionCommand("releaseInput");
-                            button = -1;
-                            if (GetCapture() == window) ReleaseCapture();
+                            releaseControl();
                             KillTimer(window, 1);
                             KillTimer(window, hideControls);
                         } else if (!decoder.hasFrame) {
@@ -880,14 +907,16 @@ struct RemoteViewWindow::Impl {
                         fitWindow(width->asDouble(), height->asDouble());
                 }
                 supports4K = flag(*metadata, "supports4K");
+                const bool wasAllowed = allowed;
                 allowed = flag(*metadata, "inputPermitted"); receivedSurface = true;
+                if (wasAllowed && !allowed) releaseControl();
                 if (firstSurface) sessionCommand("requestKeyFrame");
                 if (const auto* id = metadata->find("displayID"); id && id->isInteger()) activeDisplay = id->asU32();
                 updateTitle();
             }
         } else if (const auto* dragged = json->find("appWindowDragged"); dragged && application() &&
                    parseUuid(field(*dragged, "sessionID")) == session && canControl() &&
-                   !fullScreen && button == 0 && GetCapture() == window && (GetKeyState(VK_LBUTTON) < 0)) {
+                   !fullScreen && heldButtons == 1 && GetCapture() == window && (GetKeyState(VK_LBUTTON) < 0)) {
             // The host has restored the app's position. Continue this left drag on the local window.
             POINT pt{};
             if (GetCursorPos(&pt)) {
@@ -968,7 +997,10 @@ struct RemoteViewWindow::Impl {
     }
 
     void mouse(UINT message, LPARAM param, WPARAM wheel = 0) {
-        if (!tracking || !decoder.hasFrame || emptyWindows) return;
+        if (!tracking || !decoder.hasFrame || emptyWindows) {
+            if (heldButtons) releaseControl();
+            return;
+        }
         // Wheel messages can be routed to the focused viewer even above a child button.
         const bool scroll = message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL;
         POINT point{GET_X_LPARAM(param), GET_Y_LPARAM(param)};
@@ -993,13 +1025,22 @@ struct RemoteViewWindow::Impl {
             }
         }
         if (!canControl()) return;
+        if (application() && !trackingLeave) {
+            TRACKMOUSEEVENT leave{sizeof(leave), TME_LEAVE, window, 0};
+            trackingLeave = TrackMouseEvent(&leave) != FALSE;
+        }
         if (message == WM_MOUSEMOVE) {
             const auto now = GetTickCount64();
             if (now - lastMouseMoveSentMs < 8) return;
             lastMouseMoveSentMs = now;
         }
         const auto rect = picture();
-        if (rect.right == rect.left || rect.bottom == rect.top || (button < 0 && !PtInRect(&rect, point))) return;
+        if (rect.right == rect.left || rect.bottom == rect.top) {
+            if (heldButtons) releaseControl();
+            return;
+        }
+        const bool outside = !PtInRect(&rect, point);
+        if (!heldButtons && outside) return;
         const auto x = std::clamp(double(point.x - rect.left) / (rect.right - rect.left), 0.0, 1.0);
         const auto y = std::clamp(double(point.y - rect.top) / (rect.bottom - rect.top), 0.0, 1.0);
         Json::Object event{{"x", x}, {"y", y}, {"modifiers", modifiers()}};
@@ -1012,13 +1053,20 @@ struct RemoteViewWindow::Impl {
             const bool move = message == WM_MOUSEMOVE;
             const bool up = message == WM_LBUTTONUP || message == WM_RBUTTONUP || message == WM_MBUTTONUP;
             const bool twice = message == WM_LBUTTONDBLCLK || message == WM_RBUTTONDBLCLK || message == WM_MBUTTONDBLCLK;
-            const int which = move ? std::max(button, 0) : (message >= WM_MBUTTONDOWN ? 2 : message >= WM_RBUTTONDOWN ? 1 : 0);
-            event.emplace("action", move ? (button < 0 ? 0 : 3) : (up ? 2 : 1));
+            const int which = move ? (heldButtons ? std::countr_zero(heldButtons) : 0)
+                                   : (message >= WM_MBUTTONDOWN ? 2 : message >= WM_RBUTTONDOWN ? 1 : 0);
+            const unsigned mask = 1u << which;
+            event.emplace("action", move ? (heldButtons ? 3 : 0) : (up ? 2 : 1));
             event.emplace("button", which); event.emplace("clickCount", twice ? 2 : 1);
-            if (!move && !up) { SetFocus(window); button = which; SetCapture(window); }
-            if (up) { button = -1; if (GetCapture() == window) ReleaseCapture(); }
+            if (!move && !up) { SetFocus(window); heldButtons |= mask; SetCapture(window); }
+            if (up) {
+                if (!(heldButtons & mask)) return;
+                heldButtons &= ~mask;
+                if (!heldButtons && GetCapture() == window) ReleaseCapture();
+            }
         }
         send(scroll ? "scroll" : "mouse", {{"sessionID", uuidString(session)}, {"event", std::move(event)}});
+        if (application() && outside && !heldButtons) releaseControl();
     }
 
     LRESULT dispatch(UINT message, WPARAM key, LPARAM param) {
@@ -1027,8 +1075,7 @@ struct RemoteViewWindow::Impl {
                 if ((key & 0xfff0) == menuCommand) { showMenu(); return 0; }
                 break;
             case WM_ENTERMENULOOP:
-                if (tracking) sessionCommand("releaseInput");
-                button = -1;
+                releaseControl();
                 return 0;
             case WM_EXITMENULOOP: revealControls(); return 0;
             case WM_COMMAND:
@@ -1038,6 +1085,8 @@ struct RemoteViewWindow::Impl {
                     SetFocus(window);
                     if (control == menuButton) showMenu();
                     else if (control == fullButton) handleMenu(enterFull);
+                    else if (control == controlButton) handleMenu(onlyView);
+                    else if (control == closeButton) handleMenu(disconnect);
                     else if (control == statusButton) handleMenu(emptyWindows ? activateApplication : reconnect);
                 } else handleMenu(LOWORD(key));
                 return 0;
@@ -1074,7 +1123,7 @@ struct RemoteViewWindow::Impl {
                 if (tracking && receivedSurface) {
                     if (paused != (key == SIZE_MINIMIZED)) {
                         paused = !paused;
-                        if (paused) sessionCommand("releaseInput");
+                        if (paused) releaseControl();
                         send("setStreamPaused", {{"sessionID", uuidString(session)}, {"paused", paused}});
                         if (!paused) sessionCommand("requestKeyFrame");
                     }
@@ -1096,10 +1145,12 @@ struct RemoteViewWindow::Impl {
                     GetCursorPos(&pt);
                     if (GetCapture() || IsChild(window, WindowFromPoint(pt))) return 0;
                     KillTimer(window, hideControls);
-                    if (!pinned && decoder.hasFrame && !emptyWindows) {
+                    if (canHideControls()) {
                         if (IsChild(window, GetFocus())) SetFocus(window);
                         ShowWindow(menuButton, SW_HIDE);
                         ShowWindow(fullButton, SW_HIDE);
+                        if (controlButton) ShowWindow(controlButton, SW_HIDE);
+                        if (closeButton) ShowWindow(closeButton, SW_HIDE);
                     }
                 } else if (key == 2) {
                     KillTimer(window, 2);
@@ -1112,13 +1163,14 @@ struct RemoteViewWindow::Impl {
             case WM_CLOSE: end(L"", true); DestroyWindow(window); return 0;
             case WM_KILLFOCUS:
                 handlingFullScreenKey = false;
-                if (tracking) sessionCommand("releaseInput");
-                button = -1;
-                if (GetCapture() == window) ReleaseCapture();
+                releaseControl();
                 return 0;
+            case WM_CANCELMODE:
+                if (heldButtons) releaseControl();
+                break;
             case WM_CAPTURECHANGED:
-                if (button >= 0 && tracking) sessionCommand("releaseInput");
-                button = -1;
+                if (heldButtons && tracking) sessionCommand("releaseInput");
+                heldButtons = 0;
                 return 0;
             case WM_PAINT: {
                 PAINTSTRUCT paint{};
@@ -1158,8 +1210,12 @@ struct RemoteViewWindow::Impl {
                 }
                 EndPaint(window, &paint); return 0;
             }
+            case WM_MOUSELEAVE:
+                trackingLeave = false;
+                if (application() && !heldButtons && canControl()) releaseControl();
+                return 0;
             case WM_MOUSEMOVE:
-                if (button < 0 && GET_Y_LPARAM(param) < px(8) && !IsWindowVisible(menuButton))
+                if (!heldButtons && GET_Y_LPARAM(param) < px(application() ? 44 : 8) && !IsWindowVisible(menuButton))
                     revealControls();
                 [[fallthrough]];
             case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
@@ -1167,6 +1223,10 @@ struct RemoteViewWindow::Impl {
             case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MBUTTONDBLCLK:
             case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: mouse(message, param, key); return 0;
             case WM_KEYDOWN: case WM_KEYUP: case WM_SYSKEYDOWN: case WM_SYSKEYUP:
+                if (application() && key == VK_ESCAPE && GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) < 0) {
+                    if (canControl() && (message == WM_KEYDOWN || message == WM_SYSKEYDOWN)) handleMenu(onlyView);
+                    return 0;
+                }
                 if (key == 'M' && message == WM_SYSKEYDOWN && (param & (1 << 29))) {
                     if (!(param & (1 << 30))) showMenu();
                     return 0;
@@ -1246,6 +1306,10 @@ void RemoteViewWindow::show(bool enterFullScreen) {
         };
         view.menuButton = button(L"远控菜单 (Alt+M)", Impl::menuCommand);
         view.fullButton = button(L"全屏", Impl::enterFull);
+        if (view.application()) {
+            view.controlButton = button(L"暂停控制", Impl::onlyView);
+            view.closeButton = button(L"关闭", Impl::disconnect);
+        }
         view.statusButton = button(L"重新连接", Impl::reconnect);
         view.applyTheme();
         view.fitWindow(1088, 680);

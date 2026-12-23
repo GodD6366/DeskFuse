@@ -99,7 +99,7 @@ public final class NativeWifiEnvironmentObserver: NSObject, CLLocationManagerDel
 
     @discardableResult
     public static func openLocationSettings() -> Bool {
-        guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices") else {
+        guard let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_LocationServices") else {
             return false
         }
         return NSWorkspace.shared.open(url)

@@ -366,6 +366,12 @@ public enum ClipboardCaptureWire {
         return prefixes.contains { lower == $0 || lower.hasPrefix($0 + ".") }
     }
 
+    private static func isStagedImageCandidate(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        return (ext.isEmpty || rasterExtensions.contains(ext))
+            && !url.pathComponents.contains { $0.lowercased() == "group.com.apple.coreservices.useractivityd" }
+    }
+
     /// Detects Feishu/Lark staged image files (e.g. `LarkShell` cache or
     /// temporary `img_v3_*` files) even when the user switches windows before
     /// the clipboard poll observes the copy.
@@ -374,12 +380,9 @@ public enum ClipboardCaptureWire {
         temporaryDirectory: URL = FileManager.default.temporaryDirectory,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> Bool {
-        guard let resolved = resolvedLocalFileURL(url) else { return false }
-        let ext = resolved.pathExtension.lowercased()
-        guard ext.isEmpty || rasterExtensions.contains(ext) else { return false }
+        guard let resolved = resolvedLocalFileURL(url), isStagedImageCandidate(resolved) else { return false }
         let parts = resolved.path.split(separator: "/", omittingEmptySubsequences: true).map { $0.lowercased() }
         guard !parts.isEmpty else { return false }
-        if parts.contains("group.com.apple.coreservices.useractivityd") { return false }
         let feishuDirs: Set<String> = [
             "larkshell", "feishu", "lark", "com.electron.lark", "com.bytedance.feishu", "com.bytedance.lark",
         ]
@@ -441,7 +444,12 @@ public enum ClipboardCaptureWire {
 
         let singleFile = resolvedFiles.count == 1 && fileURLs.count <= 1 ? resolvedFiles.first : nil
         let images = items.filter { item in item.types.contains { rasterTypes.contains($0.rawValue) } }
-        let preferInline = isFeishuBundleID(sourceAppID) || (sourceAppID != "com.apple.finder" && singleFile.map { isFeishuCachedImageFile($0) } == true)
+        // Screenshot tools may overwrite or remove the same temporary path on
+        // every capture. Prefer the bitmap belonging to this pasteboard change.
+        let stagedImage = singleFile.map { url in
+            (isStagedImageCandidate(url) && isTemporaryClipboardFile(url)) || isFeishuCachedImageFile(url)
+        } ?? false
+        let preferInline = isFeishuBundleID(sourceAppID) || (sourceAppID != "com.apple.finder" && stagedImage)
         if preferInline {
             guard images.count <= 1, resolvedFiles.count <= 1 else { throw ClipboardCaptureError.multipleItems }
         }

@@ -7,27 +7,41 @@ import DeskFuseCore
 import QuartzCore
 import SwiftUI
 
-// MARK: - PermissionFlow-inspired Floating Drag Authorization Controller
+// MARK: - PermissionFlow-compatible Floating Authorization Controller
 
-/// Opens a macOS System Settings privacy pane and, for drag-supported panes
+/// Opens a macOS System Settings privacy pane and, for floating-guide panes
 /// (Accessibility, Input Monitoring, Screen Recording), displays a non-activating
-/// floating panel docked beneath System Settings' content area so users can drag
-/// `DeskFuse.app` directly into the system permission list.
+/// floating panel docked beneath System Settings' content area:
+/// - macOS < 27.3: drag-and-drop card to drag `DeskFuse.app` directly into the list.
+/// - macOS 27.3+: app-picker guidance with one-click Copy App Path (`⇧⌘G` paste flow),
+///   matching `PermissionFlow` v3.1.0.
 @MainActor
 final class PermissionFlowGuideController: ObservableObject {
     private static let systemSettingsBundleIdentifier = "com.apple.systempreferences"
+    private static let systemSettingsApplicationURL = URL(fileURLWithPath: "/System/Applications/System Settings.app")
 
-    @Published private(set) var currentPermission: DeskFusePermission?
-    @Published private(set) var isSettingsFrontmost = false
+    let operatingSystemVersion: OperatingSystemVersion
+
+    @Published var currentPermission: DeskFusePermission?
+    @Published var isSettingsFrontmost = false
     @Published private(set) var isDraggingApp = false
     @Published private(set) var isAwaitingSettingsWindow = false
     @Published private(set) var isGrantedCelebration = false
     @Published private(set) var grantedRequiresRelaunch = false
-    @Published private(set) var appBundleURL: URL?
+    @Published var appBundleURL: URL? {
+        didSet {
+            guard oldValue != appBundleURL,
+                  let panel, panel.isVisible, !isAwaitingSettingsWindow,
+                  currentPickerGuide != nil, let frame = tracker.currentFrame else { return }
+            panel.rebuildContent()
+            panel.snap(to: frame)
+        }
+    }
 
     var onPermissionGranted: ((DeskFusePermission) -> Void)?
     var onGuideClosed: (() -> Void)?
 
+    private let appBundleURLResolver: @MainActor () -> URL?
     private let tracker = SystemSettingsWindowTracker()
     private var panel: PermissionGuideFloatingPanel?
     private var pendingLaunchSourceFrame: CGRect?
@@ -36,8 +50,13 @@ final class PermissionFlowGuideController: ObservableObject {
     private var grantWatchTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
 
-    init() {
-        appBundleURL = Self.resolveHostAppBundleURL()
+    init(
+        operatingSystemVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
+        appBundleURLResolver: @escaping @MainActor () -> URL? = { PermissionFlowGuideController.resolveHostAppBundleURL() }
+    ) {
+        self.operatingSystemVersion = operatingSystemVersion
+        self.appBundleURLResolver = appBundleURLResolver
+        self.appBundleURL = appBundleURLResolver()
         updateFrontmostAppState()
         bindTrackerCallbacks()
         observeFrontmostApplication()
@@ -47,8 +66,12 @@ final class PermissionFlowGuideController: ObservableObject {
         currentPermission != nil && panel != nil
     }
 
+    var currentPickerGuide: DeskFusePermission.PickerGuide? {
+        currentPermission?.pickerGuide(operatingSystemVersion: operatingSystemVersion)
+    }
+
     /// Opens the target System Settings privacy pane and starts the floating
-    /// drag-and-drop guide for supported panes.
+    /// guide for supported panes.
     func authorize(
         _ permission: DeskFusePermission,
         sourceFrameInScreen: CGRect? = nil
@@ -59,7 +82,7 @@ final class PermissionFlowGuideController: ObservableObject {
         currentPermission = permission
         isGrantedCelebration = false
         grantedRequiresRelaunch = false
-        appBundleURL = Self.resolveHostAppBundleURL()
+        appBundleURL = appBundleURLResolver()
         pendingLaunchSourceFrame = sourceFrameInScreen
 
         Self.openSystemSettings(url: permission.settingsURL)
@@ -299,6 +322,10 @@ final class PermissionFlowGuideController: ObservableObject {
     }
 
     private static func openSystemSettings(url: URL) {
+        NSWorkspace.shared.openApplication(
+            at: systemSettingsApplicationURL,
+            configuration: NSWorkspace.OpenConfiguration()
+        ) { @Sendable _, _ in }
         NSWorkspace.shared.open(url)
         activateSystemSettings()
     }
@@ -595,16 +622,17 @@ private final class SystemSettingsWindowTracker {
 // MARK: - Floating Non-Activating Guide Panel
 
 @MainActor
-private final class PermissionGuideFloatingPanel: NSPanel {
+final class PermissionGuideFloatingPanel: NSPanel {
     private weak var guideController: PermissionFlowGuideController?
     private let hostingView: NSHostingView<AnyView>
     private let sizingView: NSHostingView<AnyView>
+    private var sizingWidth: CGFloat?
 
     private let initialPanelWidth: CGFloat = 420
     private let sidebarWidth: CGFloat = 230
     private let screenInset: CGFloat = 12
     private let minimumPanelHeight: CGFloat = 88
-    private let sizingHeightLimit: CGFloat = 2048
+    private let sizingHeightLimit: CGFloat = 4096
 
     private let animationDuration: TimeInterval = 0.62
     private let animationResponse: Double = 0.62
@@ -616,7 +644,7 @@ private final class PermissionGuideFloatingPanel: NSPanel {
     private var launchAnchor = CGPoint.zero
     private var launchFromFrame = NSRect.zero
     private var launchToFrame = NSRect.zero
-    private var isAnimatingLaunch = false
+    private var launchSettingsFrame: CGRect?
 
     isolated deinit {
         launchTimer?.invalidate()
@@ -677,11 +705,11 @@ private final class PermissionGuideFloatingPanel: NSPanel {
         let view = AnyView(PermissionGuidePanelView(controller: guideController))
         hostingView.rootView = view
         sizingView.rootView = view
+        sizingWidth = nil
     }
 
     func showWaiting(anchoredAt sourceFrameInScreen: CGRect?) {
         stopLaunchAnimation()
-        isAnimatingLaunch = false
         let size = CGSize(width: initialPanelWidth, height: measuredPanelHeight(for: initialPanelWidth))
         let panelFrame: CGRect
         if let sourceFrameInScreen, !sourceFrameInScreen.isEmpty {
@@ -695,19 +723,15 @@ private final class PermissionGuideFloatingPanel: NSPanel {
 
     func present(from sourceFrameInScreen: CGRect, to settingsFrame: CGRect) {
         stopLaunchAnimation()
-        let destination = targetFrame(for: settingsFrame)
 
         if sourceFrameInScreen.isEmpty || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            isAnimatingLaunch = false
-            place(at: destination, alpha: 1)
+            place(at: targetFrame(for: settingsFrame), alpha: 1)
             return
         }
 
         let alreadyVisible = isVisible && alphaValue > 0.01
-        isAnimatingLaunch = true
-        launchAnchor = CGPoint(x: sourceFrameInScreen.midX, y: sourceFrameInScreen.midY)
-        launchToFrame = destination
-        launchFromFrame = launchSourceFrame(size: destination.size, anchor: launchAnchor)
+        let anchor = CGPoint(x: sourceFrameInScreen.midX, y: sourceFrameInScreen.midY)
+        prepareLaunch(from: anchor, to: settingsFrame)
 
         guard alreadyVisible else {
             alphaValue = 0
@@ -724,6 +748,13 @@ private final class PermissionGuideFloatingPanel: NSPanel {
         startLaunchTimer()
     }
 
+    func prepareLaunch(from anchor: CGPoint, to settingsFrame: CGRect) {
+        launchSettingsFrame = settingsFrame
+        launchAnchor = anchor
+        launchToFrame = targetFrame(for: settingsFrame)
+        launchFromFrame = launchSourceFrame(size: launchToFrame.size, anchor: anchor)
+    }
+
     func setDraggingPassthrough(_ isDragging: Bool) {
         ignoresMouseEvents = isDragging
         alphaValue = isDragging ? 0.72 : 1.0
@@ -736,7 +767,8 @@ private final class PermissionGuideFloatingPanel: NSPanel {
 
     func snap(to settingsFrame: CGRect) {
         let target = targetFrame(for: settingsFrame)
-        if isAnimatingLaunch {
+        if launchSettingsFrame != nil {
+            launchSettingsFrame = settingsFrame
             launchToFrame = target
             return
         }
@@ -751,18 +783,17 @@ private final class PermissionGuideFloatingPanel: NSPanel {
     }
 
     override func close() {
-        isAnimatingLaunch = false
         stopLaunchAnimation()
         super.close()
     }
 
-    private func targetFrame(for settingsFrame: CGRect) -> CGRect {
+    func targetFrame(for settingsFrame: CGRect) -> CGRect {
         let screenFrame = NSScreen.screens
             .first(where: { $0.frame.intersects(settingsFrame) })?
             .visibleFrame ?? settingsFrame
 
         let contentMinX = settingsFrame.minX + sidebarWidth
-        let availableContentWidth = max(280, settingsFrame.width - sidebarWidth)
+        let availableContentWidth = max(240, settingsFrame.width - sidebarWidth)
         let width = min(availableContentWidth, screenFrame.width - (screenInset * 2))
         let height = measuredPanelHeight(for: width)
 
@@ -844,7 +875,7 @@ private final class PermissionGuideFloatingPanel: NSPanel {
     }
 
     private func beginVisibleLaunchAnimation() {
-        guard isAnimatingLaunch, launchTimer == nil, !Task.isCancelled else { return }
+        guard launchSettingsFrame != nil, launchTimer == nil, !Task.isCancelled else { return }
         launchRevealTask = nil
         launchFromFrame = launchSourceFrame(size: launchToFrame.size, anchor: launchAnchor)
         place(at: launchFromFrame, alpha: initialAlpha)
@@ -863,7 +894,14 @@ private final class PermissionGuideFloatingPanel: NSPanel {
         launchTimer = timer
     }
 
-    private func measuredPanelHeight(for width: CGFloat) -> CGFloat {
+    func measuredPanelHeight(for width: CGFloat) -> CGFloat {
+        // fittingSize otherwise reports the ideal, unwrapped text height.
+        // Constrain only the picker guide and reset when returning to a drag card.
+        let guideWidth = guideController?.currentPickerGuide == nil ? nil : width
+        if sizingWidth != guideWidth {
+            sizingWidth = guideWidth
+            sizingView.rootView = AnyView(hostingView.rootView.frame(width: guideWidth))
+        }
         sizingView.setFrameSize(NSSize(width: width, height: sizingHeightLimit))
         sizingView.layoutSubtreeIfNeeded()
         return max(minimumPanelHeight, sizingView.fittingSize.height)
@@ -872,7 +910,6 @@ private final class PermissionGuideFloatingPanel: NSPanel {
     private func stepLaunchAnimation() {
         let elapsed = max(0, CACurrentMediaTime() - launchStartTime)
         if elapsed >= animationDuration {
-            isAnimatingLaunch = false
             stopLaunchAnimation()
             alphaValue = 1
             setFrame(launchToFrame, display: true)
@@ -881,10 +918,11 @@ private final class PermissionGuideFloatingPanel: NSPanel {
 
         let progress = springProgress(at: elapsed)
         alphaValue = initialAlpha + ((1 - initialAlpha) * progress)
-        setFrame(curvedFrame(from: launchFromFrame, to: launchToFrame, progress: progress), display: true)
+        setFrame(launchFrame(at: progress), display: true)
     }
 
     private func stopLaunchAnimation() {
+        launchSettingsFrame = nil
         launchTimer?.invalidate()
         launchTimer = nil
         launchRevealTask?.cancel()
@@ -897,7 +935,9 @@ private final class PermissionGuideFloatingPanel: NSPanel {
         return min(max(progress, 0), 1)
     }
 
-    private func curvedFrame(from: CGRect, to: CGRect, progress: CGFloat) -> CGRect {
+    func launchFrame(at progress: CGFloat) -> CGRect {
+        let from = launchFromFrame
+        let to = launchToFrame
         let size = CGSize(
             width: from.width + ((to.width - from.width) * progress),
             height: from.height + ((to.height - from.height) * progress)
@@ -1132,7 +1172,7 @@ private struct PermissionGuideAppDragCard: View {
 
 // MARK: - Floating Guide Panel Content View
 
-private struct PermissionGuidePanelView: View {
+struct PermissionGuidePanelView: View {
     @ObservedObject var controller: PermissionFlowGuideController
     @Environment(\.colorScheme) private var scheme
 
@@ -1158,10 +1198,13 @@ private struct PermissionGuidePanelView: View {
     }
 
     private var loadingContent: some View {
-        HStack(spacing: DFSpace.s + 2) {
+        let paneTitle = controller.currentPermission?.settingsDisplayTitle(
+            operatingSystemVersion: controller.operatingSystemVersion
+        ) ?? "权限"
+        return HStack(spacing: DFSpace.s + 2) {
             ProgressView()
                 .controlSize(.small)
-            Text("正在打开「\(controller.currentPermission?.settingsDisplayTitle() ?? "权限")」系统设置…")
+            Text("正在打开「\(paneTitle)」系统设置…")
                 .font(DFType.body)
                 .foregroundStyle(.primary)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1192,45 +1235,20 @@ private struct PermissionGuidePanelView: View {
     }
 
     private var guidingContent: some View {
-        VStack(alignment: .leading, spacing: DFSpace.s) {
-            HStack(alignment: .top, spacing: DFSpace.s) {
-                PermissionGuideDirectionArrow(isDragging: controller.isDraggingApp)
-                    .padding(.top, 2)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(headerTitle)
-                        .font(DFType.body)
-                        .foregroundStyle(.primary)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .multilineTextAlignment(.leading)
-
-                    Text("若列表中已有 DeskFuse，直接打开右侧开关即可。")
-                        .font(DFType.caption)
-                        .dfSecondaryText()
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                HStack(spacing: DFSpace.xs) {
-                    if !controller.isSettingsFrontmost {
-                        Button {
-                            controller.reopenCurrentSettingsPane()
-                        } label: {
-                            DFIcon(.settings, size: 14, lineWidth: 1.8)
-                        }
-                        .buttonStyle(.dfGlassIcon(size: 26))
-                        .accessibilityLabel("切回系统设置")
-                    }
-                    closeButton
-                }
-                .layoutPriority(1)
-            }
+        let guide = controller.currentPickerGuide
+        return VStack(alignment: .leading, spacing: DFSpace.s) {
+            guidingHeader(guide: guide)
 
             if let appURL = controller.appBundleURL {
-                PermissionGuideAppDragItemView(url: appURL) { isDragging in
-                    controller.setPanelDragging(isDragging)
+                if guide == nil {
+                    PermissionGuideAppDragItemView(url: appURL) { isDragging in
+                        controller.setPanelDragging(isDragging)
+                    }
+                    .frame(maxWidth: .infinity)
+                } else if appURL.isFileURL {
+                    PermissionGuideAppPathCopyView(url: appURL)
+                        .id(appURL)
                 }
-                .frame(maxWidth: .infinity)
             } else {
                 HStack(spacing: DFSpace.s) {
                     DFIcon(.info, size: 14)
@@ -1248,6 +1266,56 @@ private struct PermissionGuidePanelView: View {
         }
     }
 
+    func guidingHeader(guide: DeskFusePermission.PickerGuide?) -> some View {
+        HStack(alignment: .top, spacing: DFSpace.s) {
+            if guide != nil {
+                DFIcon(.plusCircle, size: 15, lineWidth: 2.0)
+                    .foregroundStyle(DFPalette.systemAccent)
+                    .padding(.top, 2)
+            } else {
+                PermissionGuideDirectionArrow(isDragging: controller.isDraggingApp)
+                    .padding(.top, 2)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(headerTitle(for: guide))
+                    .font(DFType.body)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
+
+                if guide == nil {
+                    Text("若列表中已有 DeskFuse，直接打开右侧开关即可。")
+                        .font(DFType.caption)
+                        .dfSecondaryText()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: DFSpace.xs) {
+                if !controller.isSettingsFrontmost {
+                    reopenSettingsButton
+                } else if guide != nil {
+                    // Changing focus doesn't move Settings or trigger a new panel measurement.
+                    reopenSettingsButton.hidden()
+                }
+                closeButton
+            }
+            .layoutPriority(1)
+        }
+    }
+
+    private var reopenSettingsButton: some View {
+        Button {
+            controller.reopenCurrentSettingsPane()
+        } label: {
+            DFIcon(.settings, size: 14, lineWidth: 1.8)
+        }
+        .buttonStyle(.dfGlassIcon(size: 26))
+        .accessibilityLabel("切回系统设置")
+    }
+
     private var closeButton: some View {
         Button {
             controller.closePanel(returnToPreviousApp: true)
@@ -1258,19 +1326,98 @@ private struct PermissionGuidePanelView: View {
         .accessibilityLabel("关闭引导并返回 DeskFuse")
     }
 
-    private var headerTitle: AttributedString {
-        let paneName = controller.currentPermission?.settingsDisplayTitle() ?? "权限"
-        let markdown: String
-        if let appURL = controller.appBundleURL {
-            let appName = FileManager.default.displayName(atPath: appURL.path)
-            markdown = "将 **\(appName)** 拖到上方列表中以允许 **\(paneName)**。"
-        } else {
-            markdown = "请在上方列表中开启 **DeskFuse** 的 **\(paneName)** 权限。"
+    private var appDisplayName: String {
+        guard let appURL = controller.appBundleURL else { return "DeskFuse" }
+        return FileManager.default.displayName(atPath: appURL.path)
+    }
+
+    private func headerTitle(for guide: DeskFusePermission.PickerGuide?) -> AttributedString {
+        if let guide {
+            return guide.instructions(appName: appDisplayName)
         }
-        return (try? AttributedString(
-            markdown: markdown,
-            options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        )) ?? AttributedString(markdown)
+        let paneName = controller.currentPermission?.settingsDisplayTitle(
+            operatingSystemVersion: controller.operatingSystemVersion
+        ) ?? "权限"
+        if controller.appBundleURL != nil {
+            return Self.emphasizedTemplate("将 %@ 拖到上方列表中以允许 %@。", arguments: [appDisplayName, paneName])
+        } else {
+            return Self.emphasizedTemplate("请在上方列表中开启 %@ 的 %@ 权限。", arguments: ["DeskFuse", paneName])
+        }
+    }
+
+    private static func emphasizedTemplate(_ template: String, arguments: [String]) -> AttributedString {
+        var text = AttributedString(template)
+        for argument in arguments {
+            guard let placeholder = text.range(of: "%@") else { break }
+            var emphasized = AttributedString(argument)
+            emphasized.inlinePresentationIntent = .stronglyEmphasized
+            text.replaceSubrange(placeholder, with: emphasized)
+        }
+        return text
+    }
+}
+
+/// Copies the app bundle path on click so users can press `⇧⌘G` and paste in
+/// macOS 27.3+'s System Settings app picker.
+struct PermissionGuideAppPathCopyView: View {
+    let url: URL
+    @State private var copied: Bool?
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: DFSpace.s) {
+                copyButton
+                pasteHint
+                    .frame(idealWidth: 160, maxWidth: .infinity, alignment: .leading)
+            }
+            VStack(alignment: .leading, spacing: DFSpace.xs) {
+                copyButton
+                pasteHint
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .task(id: copied) {
+            guard copied != nil else { return }
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled {
+                copied = nil
+            }
+        }
+    }
+
+    private var copyButton: some View {
+        Button {
+            copied = Self.copyPath(url, to: .general)
+        } label: {
+            HStack(spacing: DFSpace.xs + 1) {
+                DFIcon(copied == true ? .check : .copy, size: 12, lineWidth: 1.9)
+                    .foregroundStyle(copied == true ? DFPalette.success : DFPalette.systemAccent)
+                Text(buttonTitle)
+            }
+        }
+        .buttonStyle(.dfGlassSecondary(compact: true))
+        .fixedSize()
+    }
+
+    private var pasteHint: some View {
+        Text("在文件选取窗口中按 ⇧⌘G，粘贴路径。")
+            .font(DFType.caption)
+            .dfSecondaryText()
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var buttonTitle: String {
+        switch copied {
+        case true: "已拷贝"
+        case false: "拷贝失败"
+        case nil: "拷贝 App 路径"
+        }
+    }
+
+    static func copyPath(_ url: URL, to pasteboard: NSPasteboard) -> Bool {
+        guard url.isFileURL else { return false }
+        pasteboard.clearContents()
+        return pasteboard.setString(url.path, forType: .string)
     }
 }
 
