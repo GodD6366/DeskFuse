@@ -519,6 +519,12 @@ private final class MacTapContext {
             input = auxiliary
         case .keyDown, .keyUp:
             let key = UInt16(clamping: event.getIntegerValueField(.keyboardEventKeycode))
+            // Reclaim here, before the shared keyboard can forward the shortcut into a viewer.
+            if !synthetic, type == .keyDown, key == kVK_Escape,
+               event.flags.contains([.maskControl, .maskAlternate, .maskCommand]) {
+                buffer.stop(.emergency)
+                return nil
+            }
             if !synthetic, type == .keyDown, key == kVK_F1 || key == kVK_F2 {
                 brightnessKeys.observeFunctionKey(key, now: Self.now)
             }
