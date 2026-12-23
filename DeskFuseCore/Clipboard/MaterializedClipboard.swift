@@ -13,13 +13,14 @@ public struct MaterializedClipboard: Sendable {
     public var byteCount: Int { bytes.values.reduce(0) { $0 + $1.count } }
     public var fitsProviderCache: Bool { byteCount <= PreparedClipboard.maximumCacheBytes }
 
-    public init(source: DeviceID, bytes: [String: Data]) throws {
+    public init(source: DeviceID, bytes: [String: Data], concealed: Bool = false) throws {
         try Self.checkSize(bytes)
         let representations = try bytes.map { type, value in
             try ClipboardRepresentation(type: type, blobID: UUID(), byteCount: value.count, sha256: Data(SHA256.hash(data: value)),
                                         inlineBytes: type == "public.utf8-plain-text" && value.count <= 16 * 1024 ? value : nil)
         }
-        offer = try ClipboardOffer(entryID: UUID(), source: source, representations: representations, retentionMilliseconds: 600_000)
+        offer = try ClipboardOffer(entryID: UUID(), source: source, representations: representations,
+                                   retentionMilliseconds: concealed ? 60_000 : 600_000, concealed: concealed)
         self.bytes = bytes
     }
     public init(offer: ClipboardOffer, bytes: [String: Data]) throws {

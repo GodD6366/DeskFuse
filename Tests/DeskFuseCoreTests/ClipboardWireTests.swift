@@ -90,4 +90,32 @@ struct ClipboardWireTests {
         #expect(throws: ControlProtocolError.tooLarge) { try limited.clipboard(oversized) }
         #expect(throws: ControlProtocolError.tooLarge) { try limited.receive(.clipboard(binding, oversized), now: 4) }
     }
+
+    @Test func concealedOfferRoundTripsAndOmitsFieldWhenFalse() throws {
+        let regular = try LocalClipboardSnapshot(source: source, bytes: ["public.utf8-plain-text": Data("plain".utf8)])
+        let regularEncoded = try ClipboardWireMessage.offer(regular.offer).encoded()
+        let regularJSON = try #require(JSONSerialization.jsonObject(with: regularEncoded.dropFirst(9)) as? [String: Any])
+        #expect(regularJSON["concealed"] == nil)
+        guard case let .offer(decodedRegular) = try ClipboardWireMessage.decode(regularEncoded) else {
+            Issue.record("expected regular offer")
+            return
+        }
+        #expect(!decodedRegular.concealed)
+
+        let secret = try LocalClipboardSnapshot(
+            source: source,
+            bytes: ["public.utf8-plain-text": Data("1password-token".utf8)],
+            retentionMilliseconds: 60_000,
+            concealed: true
+        )
+        let secretEncoded = try ClipboardWireMessage.offer(secret.offer).encoded()
+        let secretJSON = try #require(JSONSerialization.jsonObject(with: secretEncoded.dropFirst(9)) as? [String: Any])
+        #expect(secretJSON["concealed"] as? Bool == true)
+        guard case let .offer(decodedSecret) = try ClipboardWireMessage.decode(secretEncoded) else {
+            Issue.record("expected concealed offer")
+            return
+        }
+        #expect(decodedSecret == secret.offer)
+        #expect(decodedSecret.concealed)
+    }
 }

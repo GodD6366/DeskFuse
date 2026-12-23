@@ -190,6 +190,7 @@ static void testClipboard() {
     offer.contentHash = computeClipboardContentHash(offer);
     CHECK(offer.valid());
     const auto json = encodeClipboardOffer(offer);
+    CHECK(json.find("\"concealed\"") == std::string::npos);
     std::string error;
     auto decoded = decodeClipboardOffer(json, &error);
     CHECK(decoded.has_value());
@@ -198,17 +199,38 @@ static void testClipboard() {
         CHECK(decoded->entryId == offer.entryId);
         CHECK(decoded->source == offer.source);
         CHECK(decoded->contentHash == offer.contentHash);
+        CHECK(!decoded->concealed);
         CHECK(decoded->representations.size() == 1);
         CHECK(decoded->representations[0].inlineBytes == representation.inlineBytes);
     }
 
+    ClipboardOffer concealedOffer = offer;
+    concealedOffer.concealed = true;
+    concealedOffer.retentionMilliseconds = 60000;
+    const auto concealedJson = encodeClipboardOffer(concealedOffer);
+    CHECK(concealedJson.find("\"concealed\":true") != std::string::npos);
+    auto decodedConcealed = decodeClipboardOffer(concealedJson, &error);
+    CHECK(decodedConcealed.has_value());
+    if (decodedConcealed) {
+        CHECK(decodedConcealed->concealed);
+        CHECK(decodedConcealed->contentHash == offer.contentHash);
+    }
+    auto malformedJson = concealedJson;
+    const auto pos = malformedJson.find("\"concealed\":true");
+    CHECK(pos != std::string::npos);
+    if (pos != std::string::npos) {
+        malformedJson.replace(pos, std::string("\"concealed\":true").size(), "\"concealed\":\"yes\"");
+        CHECK(!decodeClipboardOffer(malformedJson, &error).has_value());
+    }
+
     ClipboardMessage message;
     message.kind = ClipboardKind::offer;
-    message.offer = offer;
+    message.offer = concealedOffer;
     const auto bytes = encodeClipboardMessage(message);
     const auto messageDecoded = decodeClipboardMessage(bytes);
     CHECK(messageDecoded.kind == ClipboardKind::offer);
     CHECK(messageDecoded.offer.entryId == offer.entryId);
+    CHECK(messageDecoded.offer.concealed);
 }
 
 static void testMux() {
@@ -2562,6 +2584,10 @@ class MockClipboardPlatform final : public Platform {
         return {};
     }
     bool writeClipboard(const std::map<std::string, Bytes>& formats) override {
+        return writeClipboard(formats, false);
+    }
+    bool writeClipboard(const std::map<std::string, Bytes>& formats, bool concealed) override {
+        if (onWriteConcealed) onWriteConcealed(formats, concealed);
         if (onWrite) onWrite(formats);
         return true;
     }
@@ -2582,6 +2608,7 @@ class MockClipboardPlatform final : public Platform {
     std::atomic_int imageFingerprintCalls = 0;
     std::function<ClipboardReadResult()> onRead;
     std::function<void(const std::map<std::string, Bytes>&)> onWrite;
+    std::function<void(const std::map<std::string, Bytes>&, bool)> onWriteConcealed;
     std::vector<std::string> logs;
 
   private:
@@ -2589,6 +2616,156 @@ class MockClipboardPlatform final : public Platform {
 };
 
 }  // namespace
+
+static void testEngineConcealedClipboardSyncWithoutHistory() {
+    using namespace std::chrono_literals;
+    const auto base =
+        std::filesystem::temp_directory_path() / ("dfw_clip_concealed_" + uuidString(randomUuid()));
+    std::filesystem::create_directories(base);
+    const std::string inlineSecret = "1password-inline-secret";
+    const std::string largeSecret(24 * 1024, 'S');
+    const std::string normalText = "regular-public-clipboard";
+
+    struct ReceivedWrite {
+        std::string text;
+        bool concealed = false;
+    };
+    std::mutex writesMutex;
+    std::vector<ReceivedWrite> writes;
+
+    MockClipboardPlatform sender((base / "sender").string());
+    MockClipboardPlatform receiver((base / "receiver").string());
+
+    sender.onRead = [&]() {
+        const auto current = sender.serial.load();
+        if (current == 2) {
+            return ClipboardReadResult{
+                .status = ClipboardReadStatus::ok,
+                .snapshot = {.serial = 2,
+                             .formats = {{"public.utf8-plain-text", Bytes(inlineSecret.begin(), inlineSecret.end())}},
+                             .isConcealed = true},
+            };
+        }
+        if (current == 3) {
+            return ClipboardReadResult{
+                .status = ClipboardReadStatus::ok,
+                .snapshot = {.serial = 3,
+                             .formats = {{"public.utf8-plain-text", Bytes(largeSecret.begin(), largeSecret.end())}},
+                             .isConcealed = true},
+            };
+        }
+        if (current == 4) {
+            return ClipboardReadResult{
+                .status = ClipboardReadStatus::ok,
+                .snapshot = {.serial = 4,
+                             .formats = {{"public.utf8-plain-text", Bytes(normalText.begin(), normalText.end())}},
+                             .isConcealed = false},
+            };
+        }
+        return ClipboardReadResult{};
+    };
+    receiver.onWriteConcealed = [&](const std::map<std::string, Bytes>& formats, bool concealed) {
+        const auto it = formats.find("public.utf8-plain-text");
+        if (it == formats.end()) return;
+        std::lock_guard lock(writesMutex);
+        writes.push_back({std::string(it->second.begin(), it->second.end()), concealed});
+    };
+
+    const auto waitFor = [](const auto& predicate) {
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!predicate()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(10ms);
+        }
+        return true;
+    };
+    const auto historyCount = [](const Engine& engine) -> std::size_t {
+        auto parsed = Json::parse(engine.historyJson());
+        if (!parsed || !parsed->find("items")) return 999;
+        return parsed->find("items")->asArray().size();
+    };
+
+    const auto run = [&] {
+        Engine outgoing(sender, sender.dataDirectory());
+        Engine incoming(receiver, receiver.dataDirectory());
+        outgoing.start();
+        incoming.start();
+        incoming.post({.kind = EngineCommand::Kind::startPairingWindow});
+        std::uint16_t pairingPort = 0;
+        const bool pairingOpened = waitFor([&] {
+            pairingPort = incoming.snapshot().pairingListenPort;
+            return pairingPort != 0;
+        });
+        CHECK(pairingOpened);
+        if (!pairingOpened) return;
+        outgoing.post({.kind = EngineCommand::Kind::pair, .host = "127.0.0.1", .port = pairingPort});
+        std::optional<PendingPairRequest> request;
+        const bool pairingRequested = waitFor([&] {
+            request = incoming.snapshot().pendingPairRequest;
+            return request.has_value();
+        });
+        CHECK(pairingRequested);
+        if (!pairingRequested) return;
+        incoming.post({.kind = EngineCommand::Kind::approvePairing, .auxText = request->contextHex});
+        const bool connected =
+            waitFor([&] { return outgoing.snapshot().connected && incoming.snapshot().connected; });
+        CHECK(connected);
+        if (!connected) return;
+
+        // 1. Inline concealed password transfers with concealed=true and zero history on both peers.
+        sender.serial = 2;
+        CHECK(waitFor([&] {
+            std::lock_guard lock(writesMutex);
+            return writes.size() == 1;
+        }));
+        {
+            std::lock_guard lock(writesMutex);
+            CHECK(writes.size() == 1);
+            if (writes.size() == 1) {
+                CHECK(writes[0].text == inlineSecret);
+                CHECK(writes[0].concealed);
+            }
+        }
+        CHECK(historyCount(outgoing) == 0);
+        CHECK(historyCount(incoming) == 0);
+
+        // 2. Non-inline (>16 KiB) concealed payload transfers over main pull/chunk with zero history.
+        sender.serial = 3;
+        CHECK(waitFor([&] {
+            std::lock_guard lock(writesMutex);
+            return writes.size() == 2;
+        }));
+        {
+            std::lock_guard lock(writesMutex);
+            CHECK(writes.size() == 2);
+            if (writes.size() == 2) {
+                CHECK(writes[1].text == largeSecret);
+                CHECK(writes[1].concealed);
+            }
+        }
+        CHECK(historyCount(outgoing) == 0);
+        CHECK(historyCount(incoming) == 0);
+
+        // 3. Regular clipboard item still records history on both peers and writes with concealed=false.
+        sender.serial = 4;
+        CHECK(waitFor([&] {
+            std::lock_guard lock(writesMutex);
+            return writes.size() == 3;
+        }));
+        {
+            std::lock_guard lock(writesMutex);
+            CHECK(writes.size() == 3);
+            if (writes.size() == 3) {
+                CHECK(writes[2].text == normalText);
+                CHECK(!writes[2].concealed);
+            }
+        }
+        CHECK(historyCount(outgoing) == 1);
+        CHECK(historyCount(incoming) == 1);
+    };
+    run();
+    std::filesystem::remove_all(base);
+}
 
 static void testEngineReusesAutomaticClipboardFingerprint() {
     using namespace std::chrono_literals;
@@ -4120,6 +4297,7 @@ int main(int argc, char** argv) {
     testClipboardCollectionSyncWireAndDigestVector();
     testClipboardHistoryCollectionSyncBatchDeleteAndMigration();
     testEngineClipboardBusyRetryAndLimits();
+    testEngineConcealedClipboardSyncWithoutHistory();
     testEngineReusesAutomaticClipboardFingerprint();
     testClipboard5KRealWorldScenariosAndDibToPng();
     testPhase5PerfRegressions();

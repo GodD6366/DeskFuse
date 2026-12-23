@@ -162,6 +162,7 @@ macOS 复用已认证的主连接。启用麦克风共享且双方已协商 Audi
 ### 5.1 不可变 Offer
 
 - ClipboardOffer 含 entry_id、来源、格式版本、各 representation 的 MIME/UTI、长度、SHA-256、blob_id、可用性及 `retention_ms`；小文本 <=16KiB 可内联。
+- 双方协商 `clipboardConcealed`（`1 << 31`）与 `clipboard` 后，密码管理器等敏感剪贴板内容可携带可选字段 `"concealed": true` 跨设备传输（未协商该能力时不得发送，避免旧版对端落盘入历史）。敏感 Offer 仅限主通道内存传输（总大小 <=1 MiB，不走 Bulk 落盘），两端均不写入剪贴板历史数据库，接收端写入系统剪贴板时必须附带对应平台的隐藏/排除历史标记（macOS：`org.nspasteboard.ConcealedType` + `org.nspasteboard.TransientType`；Windows：`CanIncludeInClipboardHistory = 0` + `CanUploadToCloudClipboard = 0` + `ExcludeClipboardContentFromMonitorProcessing = 1`）。
 - `blob_id` 对应不可变格式快照；后续复制不修改旧内容。跨端规范化格式清单和 content_hash 算法在 schema 中固定，不对未物化内容伪造 hash。
 - BlobPull 先返回状态（OK/Expired/Unavailable/Denied/Cancelled）、长度和哈希，再发送字节。按实际请求者和当前会话授权；知道 blob_id 不等于有访问权。
 - 保留、GC、限时渲染、离线 UI、OCR 和本地文件引用转换详见 [ADR-005](ADR-005-clipboard-lazy-fetch-and-local-store.md)。禁止把源机器 file URL 直接发布成目标端可用文件。

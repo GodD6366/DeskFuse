@@ -19,6 +19,7 @@ struct ClipboardSnapshot {
     std::uint64_t serial = 0;
     std::map<std::string, Bytes> formats;
     bool isOwnPublication = false;
+    bool isConcealed = false;
     std::vector<std::filesystem::path> files;
 };
 
@@ -98,6 +99,10 @@ class Platform {
     virtual bool clipboardContainsFiles() { return false; }
     virtual bool writeClipboardFiles(const std::vector<std::filesystem::path>&, std::uint64_t) { return false; }
     virtual bool writeClipboard(const std::map<std::string, Bytes>& formats) = 0;
+    virtual bool writeClipboard(const std::map<std::string, Bytes>& formats, bool concealed) {
+        (void)concealed;
+        return writeClipboard(formats);
+    }
     virtual Bytes imagePixelHash(const Bytes& imageBytes, ImageShiftSignature* = nullptr) {
         (void)imageBytes;
         return {};

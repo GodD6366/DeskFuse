@@ -575,4 +575,55 @@ printf '%s' '{"version":1,"text":"done","truncated":false,"error":null,"resident
         let after = try await session.rows(query: "", favorites: false).map(\.id)
         #expect(after.first == refID)
     }
+
+    @Test @MainActor func concealedClipboardCapturesWithoutHistoryAndPublishesConcealedMarkers() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("deskfuse-v2-concealed-test-\(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let session = try await HistorySession.open(
+            directory: directory, ephemeralIdentity: true, workerExecutable: workerExecutable,
+            clipboardWorkerExecutable: ClipboardCaptureWorkerClient.resolveExecutable(near: workerExecutable))
+
+        let board = NSPasteboard(name: .init("DeskFuse-v2-concealed-test-\(UUID())"))
+        defer { board.releaseGlobally() }
+        let item = NSPasteboardItem()
+        item.setString("1password-demo-secret", forType: .string)
+        item.setData(Data(), forType: .init("org.nspasteboard.ConcealedType"))
+        item.setData(Data(), forType: .init("com.agilebits.onepassword"))
+        board.prepareLocalContents()
+        #expect(board.writeObjects([item]))
+
+        // Regular history capture still refuses concealed items and records nothing.
+        await #expect(throws: ClipboardCaptureError.sensitive) {
+            try await session.capture(pasteboardName: board.name.rawValue, expectedChangeCount: board.changeCount)
+        }
+        #expect(try await session.statistics().entries == 0)
+
+        // Concealed capture reads via worker without writing to history storage.
+        let concealed = try await session.captureConcealed(
+            pasteboardName: board.name.rawValue,
+            expectedChangeCount: board.changeCount,
+            automaticSync: true
+        )
+        #expect(concealed.offer.concealed)
+        #expect(concealed.bytes["public.utf8-plain-text"] == Data("1password-demo-secret".utf8))
+        #expect(try await session.statistics().entries == 0)
+
+        // Reference LocalClipboardCapture also honors allowSensitive.
+        let refCapture = LocalClipboardCapture()
+        let refSnapshot = try await refCapture.capture(name: board.name.rawValue, source: session.source, allowSensitive: true)
+        #expect(refSnapshot.offer.concealed)
+        #expect(refSnapshot.bytes["public.utf8-plain-text"] == Data("1password-demo-secret".utf8))
+
+        // Publishing concealed content to macOS pasteboard preserves ConcealedType, TransientType and origin marker.
+        let targetBoard = NSPasteboard(name: .init("DeskFuse-v2-concealed-pub-\(UUID())"))
+        defer { targetBoard.releaseGlobally() }
+        let publication = try NativeClipboardPublication(materialized: concealed, pasteboard: targetBoard)
+        #expect(publication.stillOwnsClipboard)
+        #expect(targetBoard.string(forType: .string) == "1password-demo-secret")
+        let publishedTypes = Set((targetBoard.types ?? []).map(\.rawValue))
+        #expect(publishedTypes.contains("org.nspasteboard.ConcealedType"))
+        #expect(publishedTypes.contains("org.nspasteboard.TransientType"))
+        #expect(publishedTypes.contains("cc.godd.deskfuse.origin"))
+        try await session.close()
+    }
 }

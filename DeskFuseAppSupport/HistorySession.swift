@@ -288,6 +288,32 @@ public actor HistorySession {
         return historyID
     }
 
+    /// Captures a concealed/sensitive pasteboard snapshot solely in memory for
+    /// cross-device synchronization without writing it to history storage.
+    public func captureConcealed(pasteboardName: String, expectedChangeCount: Int? = nil, sourceAppID: String? = nil,
+                                 automaticSync: Bool = false) async throws -> MaterializedClipboard {
+        try await acquireCaptureGate()
+        defer { releaseCaptureGate() }
+        try Task.checkCancellation()
+        guard !closed else { throw HistoryError.cancelled }
+        let snapshot = try await captureService.capture(
+            name: pasteboardName,
+            source: source,
+            expectedChangeCount: expectedChangeCount,
+            maximumBytes: ClipboardWireMessage.maximumMainBlobBytes,
+            sourceAppID: sourceAppID,
+            allowSensitive: true
+        )
+        try Task.checkCancellation()
+        guard !closed else { throw HistoryError.cancelled }
+        guard snapshot.offer.concealed else { throw ClipboardCaptureError.unsupported }
+        if automaticSync, shouldSuppressRemoteEcho(snapshot) {
+            throw ClipboardCaptureError.ownPublication
+        }
+        DFLog.info("clipboard", "captured concealed formats=\(snapshot.offer.representations.count) automatic=\(automaticSync)")
+        return snapshot
+    }
+
     /// Records the exact content a peer just installed on the local pasteboard.
     /// Any automatic capture matching it is the receiving side's own echo and
     /// must be dropped instead of being stored and broadcast again.

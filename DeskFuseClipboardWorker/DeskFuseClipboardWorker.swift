@@ -72,7 +72,8 @@ private struct DeskFuseClipboardWorker {
               request.temporaryDirectory.hasPrefix("/"),
               request.temporaryDirectory.utf8.count <= ClipboardCaptureWire.maximumTemporaryPathBytes,
               request.expectedChangeCount.map({ $0 >= 0 }) ?? true,
-              request.mode != .history || !request.allowOwnPublication else {
+              request.mode != .history || !request.allowOwnPublication,
+              request.mode == .history || !request.allowSensitive else {
             throw Failure(code: .invalidRequest)
         }
         try validateDirectory(request.temporaryDirectory)
@@ -107,7 +108,7 @@ private struct DeskFuseClipboardWorker {
     ) throws -> ClipboardCaptureWire.Reply {
         var list: ClipboardCaptureWire.FileList?
         if !request.allowOwnPublication {
-            guard types.isDisjoint(with: ClipboardCaptureWire.sensitiveTypes) else { throw Failure(code: .sensitive) }
+            guard !ClipboardCaptureWire.isSensitive(types: types) else { throw Failure(code: .sensitive) }
             guard !ClipboardCaptureWire.isUniversalClipboard(types: types) else { throw Failure(code: .universalClipboard) }
             guard !types.contains(ClipboardCaptureWire.originType), !types.contains(ClipboardCaptureWire.fileReferenceType) else {
                 throw Failure(code: .ownPublication)
@@ -178,7 +179,10 @@ private struct DeskFuseClipboardWorker {
         request: ClipboardCaptureWire.Request
     ) throws -> ClipboardCaptureWire.Reply {
         // Guards run before any provider read and before any payload file exists.
-        guard types.isDisjoint(with: ClipboardCaptureWire.sensitiveTypes) else { throw Failure(code: .sensitive) }
+        let boardSensitive = ClipboardCaptureWire.isSensitive(types: types)
+        if boardSensitive, !(request.mode == .history && request.allowSensitive) {
+            throw Failure(code: .sensitive)
+        }
         if !request.allowOwnPublication, ClipboardCaptureWire.isUniversalClipboard(types: types) {
             throw Failure(code: .universalClipboard)
         }
@@ -187,6 +191,15 @@ private struct DeskFuseClipboardWorker {
             throw Failure(code: .ownPublication)
         }
         guard let items = board.pasteboardItems, !items.isEmpty else { throw Failure(code: .empty) }
+        let isSensitive = boardSensitive || items.contains { item in
+            ClipboardCaptureWire.isSensitive(types: Set(item.types.map(\.rawValue)))
+        }
+        if isSensitive, !(request.mode == .history && request.allowSensitive) {
+            throw Failure(code: .sensitive)
+        }
+        let effectiveMaxBytes = isSensitive
+            ? min(request.maximumBytes, ClipboardWireMessage.maximumMainBlobBytes)
+            : request.maximumBytes
         if request.mode == .workflow, !types.isDisjoint(with: ClipboardCaptureWire.fileTypes) {
             if let urls = try fileURLs(on: board), !urls.isEmpty,
                !urls.allSatisfy({ ClipboardCaptureWire.isTemporaryClipboardFile($0) }) {
@@ -210,7 +223,7 @@ private struct DeskFuseClipboardWorker {
             throw Failure(code: .fileTransferRequired)
         }
         var strippedTemporaryFiles = false
-        if request.mode == .history {
+        if request.mode == .history, !isSensitive {
             do {
                 let resolvedFileURLs = types.isDisjoint(with: ClipboardCaptureWire.fileTypes)
                     ? []
@@ -219,7 +232,7 @@ private struct DeskFuseClipboardWorker {
                     sourceAppID: request.sourceAppID,
                     items: items,
                     fileURLs: resolvedFileURLs,
-                    maximum: request.maximumBytes
+                    maximum: effectiveMaxBytes
                 ) {
                     let name = "payload-0.bin"
                     try writePayload(png, name: name, directory: request.temporaryDirectory)
@@ -231,7 +244,7 @@ private struct DeskFuseClipboardWorker {
             } catch ClipboardCaptureError.multipleItems { throw Failure(code: .multipleItems) }
             catch ClipboardCaptureError.tooLarge { throw Failure(code: .tooLarge) }
         }
-        if request.mode != .workflow, !types.isDisjoint(with: ClipboardCaptureWire.fileTypes) {
+        if request.mode != .workflow, !isSensitive, !types.isDisjoint(with: ClipboardCaptureWire.fileTypes) {
             let urls = (try? fileURLs(on: board)) ?? []
             if request.sourceAppID == "com.apple.finder" || urls.isEmpty || !urls.allSatisfy({ ClipboardCaptureWire.isTemporaryClipboardFile($0) }) {
                 if items.count > 1 || urls.count > 1 { throw Failure(code: .multipleItems) }
@@ -275,7 +288,7 @@ private struct DeskFuseClipboardWorker {
                     effectiveType = type
                     bytes = rawBytes
                 }
-                guard bytes.count <= request.maximumBytes - total else { throw Failure(code: .tooLarge) }
+                guard bytes.count <= effectiveMaxBytes - total else { throw Failure(code: .tooLarge) }
                 total += bytes.count
                 if effectiveType == "public.png", !bytes.isEmpty {
                     hasPNG = true
@@ -295,7 +308,8 @@ private struct DeskFuseClipboardWorker {
             changeCount: generation,
             error: nil,
             formats: formats,
-            isOwnPublication: isOwnPublication
+            isOwnPublication: isOwnPublication,
+            isSensitive: isSensitive
         )
     }
 

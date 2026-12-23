@@ -1000,6 +1000,7 @@ std::string encodeClipboardOffer(const ClipboardOffer& offer) {
     root["retentionMilliseconds"] =
         Json(static_cast<std::int64_t>(offer.retentionMilliseconds));
     root["contentHash"] = Json(base64Encode(offer.contentHash));
+    if (offer.concealed) root["concealed"] = Json(true);
     return Json(std::move(root)).dump();
 }
 
@@ -1034,6 +1035,10 @@ std::optional<ClipboardOffer> decodeClipboardOffer(const std::string& json, std:
     auto hash = base64Decode(contentHash->asString());
     if (!hash) return fail("content hash");
     offer.contentHash = *hash;
+    if (auto concealed = root->find("concealed")) {
+        if (!concealed->isBool()) return fail("concealed");
+        offer.concealed = concealed->asBool();
+    }
     if (reps->asArray().empty() || reps->asArray().size() > 32) return fail("representation count");
     for (const auto& item : reps->asArray()) {
         if (!item.isObject()) return fail("representation");

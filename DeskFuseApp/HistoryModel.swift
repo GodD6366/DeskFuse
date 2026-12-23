@@ -14,6 +14,7 @@ struct ObservedClipboard {
     let generation: Int
     let bundleID: String?
     var retryAttempt: Int = 0
+    var isSensitive: Bool = false
 }
 
 @MainActor
@@ -615,6 +616,43 @@ final class AppRuntime: ObservableObject {
             throw captureError
         }
     }
+    func captureConcealed() async throws -> MaterializedClipboard {
+        try await captureConcealedPayload(
+            expectedGeneration: board.changeCount,
+            bundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+            automatic: false
+        )
+    }
+    func captureConcealed(_ observation: ObservedClipboard) async throws -> MaterializedClipboard {
+        do {
+            return try await captureConcealedPayload(
+                expectedGeneration: observation.generation,
+                bundleID: observation.bundleID,
+                automatic: true
+            )
+        } catch let captureError as ClipboardCaptureError where captureError == .empty || captureError == .unsupported {
+            scheduleObservedClipboardRetry(observation)
+            throw captureError
+        }
+    }
+    private func captureConcealedPayload(expectedGeneration: Int, bundleID: String?, automatic: Bool) async throws -> MaterializedClipboard {
+        try Task.checkCancellation()
+        guard !stopping, let session else { throw AppActionError.sessionUnavailable }
+        guard board.changeCount == expectedGeneration else { throw ClipboardCaptureError.changedDuringRead }
+        if let bundleID, preferences.historyExcludedBundleIDs.contains(bundleID) {
+            throw AppHistoryPolicyError.excludedApplication
+        }
+        let name = board.name.rawValue
+        let snapshot = try await session.captureConcealed(
+            pasteboardName: name,
+            expectedChangeCount: expectedGeneration,
+            sourceAppID: bundleID,
+            automaticSync: automatic
+        )
+        try Task.checkCancellation()
+        guard !stopping, board.changeCount == expectedGeneration else { throw ClipboardCaptureError.changedDuringRead }
+        return snapshot
+    }
     private func captureHistory(expectedGeneration: Int, bundleID: String?, automatic: Bool = false) async throws -> UUID {
         while let request = historyCaptureRequest {
             try Task.checkCancellation()
@@ -860,6 +898,47 @@ final class AppRuntime: ObservableObject {
         if isUserInitiated {
             try? await session.markUsed(id)
             historyChanged()
+        }
+    }
+
+    func copyConcealed(
+        _ snapshot: MaterializedClipboard,
+        expectedGeneration: Int? = nil,
+        admitted: @MainActor () -> Bool = { true }
+    ) async throws {
+        guard !stopping, let session else { throw AppActionError.sessionUnavailable }
+        let sequence = copySequence
+        if let expectedGeneration {
+            guard board.changeCount == expectedGeneration else { throw AppActionError.clipboardChanged }
+        }
+        guard admitted() else { throw AppActionError.clipboardChanged }
+        await session.noteRemoteApply(snapshot)
+        try Task.checkCancellation()
+        guard !stopping else { throw AppActionError.sessionUnavailable }
+        guard sequence == copySequence, admitted() else { throw AppActionError.clipboardChanged }
+        if let expectedGeneration {
+            guard board.changeCount == expectedGeneration else { throw AppActionError.clipboardChanged }
+        }
+        let next = try NativeClipboardPublication(materialized: snapshot, pasteboard: board)
+        DFLog.info("clipboard", "published concealed formats=\(snapshot.offer.representations.count)")
+        let old = publication
+        let previousProtection = currentProtection
+        publication = next
+        publishedHistoryID = nil
+        currentProtection = nil
+        ownedGeneration = next.generation
+        monitorOwnership()
+        old?.cancel()
+        if let previousProtection {
+            do { try await session.release(previousProtection) }
+            catch { retiredProtections.insert(previousProtection) }
+        }
+        if !retiredProtections.isEmpty {
+            for token in Array(retiredProtections) {
+                if (try? await session.release(token)) != nil {
+                    retiredProtections.remove(token)
+                }
+            }
         }
     }
 
@@ -1199,7 +1278,13 @@ final class AppRuntime: ObservableObject {
         guard !ClipboardCaptureWire.isUniversalClipboard(types: types) else { return }
         let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         if let bundleID, preferences.historyExcludedBundleIDs.contains(bundleID) { return }
-        dispatchObservedClipboard(ObservedClipboard(generation: generation, bundleID: bundleID, retryAttempt: 0))
+        let isSensitive = ClipboardCaptureWire.isSensitive(types: types)
+        dispatchObservedClipboard(ObservedClipboard(
+            generation: generation,
+            bundleID: bundleID,
+            retryAttempt: 0,
+            isSensitive: isSensitive
+        ))
     }
 
     private func scheduleObservedClipboardRetry(_ observation: ObservedClipboard) {
@@ -1226,7 +1311,8 @@ final class AppRuntime: ObservableObject {
                 ObservedClipboard(
                     generation: observation.generation,
                     bundleID: observation.bundleID,
-                    retryAttempt: nextAttempt
+                    retryAttempt: nextAttempt,
+                    isSensitive: observation.isSensitive
                 )
             )
         }
@@ -1234,7 +1320,7 @@ final class AppRuntime: ObservableObject {
 
     private func dispatchObservedClipboard(_ observation: ObservedClipboard) {
         onLocalClipboardChange?(observation)
-        guard automaticHistory else { return }
+        guard automaticHistory, !observation.isSensitive else { return }
         pendingHistoryInput = observation
         guard automaticCaptureTask == nil else { return }
         automaticCaptureTask = Task { [weak self] in

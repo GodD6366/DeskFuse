@@ -93,6 +93,7 @@ struct ControlSessionTests {
         #expect(ControlCapabilities.reservedLegacyBit28RawValue == (1 << 28))
         #expect(ControlCapabilities.sharedShelf.rawValue == (1 << 29))
         #expect(ControlCapabilities.sharedShelfSync.rawValue == (1 << 30))
+        #expect(ControlCapabilities.clipboardConcealed.rawValue == (1 << 31))
         let allKnown: [ControlCapabilities] = [
             .heartbeat, .deliveryProbe, .clipboard, .input, .bulk, .transfer,
             .inputReceipts, .mouseProfiles, .workflows, .audio, .workflowRemote,
@@ -100,12 +101,44 @@ struct ControlSessionTests {
             .updatePull, .wallpaperPull, .inputAppleFn, .inputEnvironment, .inputMacAux,
             .routeProbe, .remoteView, .networkMembership, .clipboardCollections,
             .inputTrackpad, .largeTransferChunks, .transferLink, .sharedShelf, .sharedShelfSync,
+            .clipboardConcealed,
         ]
         var seen = Set<UInt32>()
         for cap in allKnown {
             #expect(cap.rawValue != ControlCapabilities.reservedLegacyBit28RawValue)
             #expect(cap.rawValue.nonzeroBitCount == 1)
             #expect(seen.insert(cap.rawValue).inserted)
+        }
+    }
+
+    @Test func concealedClipboardOfferRequiresClipboardConcealedCapability() throws {
+        let concealed = try LocalClipboardSnapshot(
+            source: first,
+            bytes: ["public.utf8-plain-text": Data("1password-secret".utf8)],
+            retentionMilliseconds: 60_000,
+            concealed: true
+        )
+        for supported in [true, false] {
+            let base: ControlCapabilities = [.heartbeat, .clipboard]
+            var (sender, receiver) = try pair(
+                firstOptions: .init(capabilities: base.union(.clipboardConcealed)),
+                secondOptions: .init(capabilities: supported ? base.union(.clipboardConcealed) : base)
+            )
+            try handshake(&sender, &receiver)
+            #expect(sender.negotiated.contains(.clipboardConcealed) == supported)
+            #expect(receiver.negotiated.contains(.clipboardConcealed) == supported)
+            if supported {
+                let wire = try sender.clipboard(.offer(concealed.offer))
+                let received = try receiver.receive(wire, now: 105)
+                #expect(received.clipboard == .offer(concealed.offer))
+            } else {
+                #expect(throws: ControlProtocolError.unsupportedCapability) {
+                    try sender.clipboard(.offer(concealed.offer))
+                }
+                #expect(throws: ControlProtocolError.unsupportedCapability) {
+                    try receiver.receive(.clipboard(binding, .offer(concealed.offer)), now: 105)
+                }
+            }
         }
     }
 

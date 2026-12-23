@@ -36,6 +36,8 @@ constexpr std::uint32_t capReservedLegacyBit28 = 1u << 28;
 constexpr std::uint32_t capSharedShelf = 1u << 29;
 // 暂存抽屉扩展同步：支持 shelfShow 携带归一化相对坐标 + shelfHide 跨端关闭抽屉。
 constexpr std::uint32_t capSharedShelfSync = 1u << 30;
+// 密码管理器等敏感剪贴板跨设备同步（不记录到两端剪贴板历史）。
+constexpr std::uint32_t capClipboardConcealed = 1u << 31;
 
 constexpr std::uint32_t inputLayoutPayloadMaximum = 32 * 1024;
 constexpr std::uint32_t networkMembershipMaximumBody = 32 * 1024;
@@ -315,6 +317,7 @@ struct ClipboardOffer {
     std::vector<ClipboardRepresentation> representations;
     std::uint64_t retentionMilliseconds = 0;
     Bytes contentHash;
+    bool concealed = false;
     bool valid() const;
 };
 

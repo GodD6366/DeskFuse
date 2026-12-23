@@ -45,8 +45,10 @@ public struct ClipboardOffer: Equatable, Sendable {
     public let representations: [ClipboardRepresentation]
     public let retentionMilliseconds: UInt64
     public let contentHash: Data
+    public let concealed: Bool
 
-    public init(entryID: UUID, source: DeviceID, representations: [ClipboardRepresentation], retentionMilliseconds: UInt64) throws {
+    public init(entryID: UUID, source: DeviceID, representations: [ClipboardRepresentation],
+                retentionMilliseconds: UInt64, concealed: Bool = false) throws {
         guard !representations.isEmpty, representations.count <= 32,
               retentionMilliseconds > 0, retentionMilliseconds <= 600_000 else { throw ClipboardError.invalidMetadata }
         let sorted = representations.sorted { $0.type < $1.type }
@@ -57,6 +59,7 @@ public struct ClipboardOffer: Equatable, Sendable {
         self.source = source
         self.representations = sorted
         self.retentionMilliseconds = retentionMilliseconds
+        self.concealed = concealed
         // Candidate canonical content hash binds formats/length/hash, not mutable
         // IDs or timestamps. Must be frozen with cross-stack vectors in Phase 0B.
         var canonical = Data("DeskFuse/v2/clipboard-content\0".utf8)
@@ -76,7 +79,7 @@ public struct LocalClipboardSnapshot: Sendable {
     public let offer: ClipboardOffer
     public let bytes: [String: Data]
 
-    public init(source: DeviceID, bytes: [String: Data], retentionMilliseconds: UInt64 = 600_000) throws {
+    public init(source: DeviceID, bytes: [String: Data], retentionMilliseconds: UInt64 = 600_000, concealed: Bool = false) throws {
         guard !bytes.isEmpty, bytes.count <= 32 else { throw ClipboardError.noRepresentation }
         // This in-memory PoC is intentionally bounded. Large sources need the
         // later streaming disk/Blob store and are not silently brought into RAM.
@@ -87,7 +90,7 @@ public struct LocalClipboardSnapshot: Sendable {
                                         inlineBytes: type == "public.utf8-plain-text" && payload.count <= 16 * 1024 ? payload : nil)
         }
         offer = try ClipboardOffer(entryID: UUID(), source: source, representations: representations,
-                                   retentionMilliseconds: retentionMilliseconds)
+                                   retentionMilliseconds: retentionMilliseconds, concealed: concealed)
         self.bytes = bytes
     }
 }

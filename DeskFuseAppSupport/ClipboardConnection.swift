@@ -12,7 +12,7 @@ public final class ClipboardConnection {
     public private(set) var receiveAllowed = false
     public static let maximumPending = 32
     public static let maximumPendingBytes = 512 * 1024
-    private enum Work { case message(ClipboardWireMessage), bulk(ClipboardBulkMessage), bulkClosed, share(UUID, @MainActor () -> Bool), prepare(UUID), prepareBulk(UUID), cancelDownload(UUID?, UUID?), tick }
+    private enum Work { case message(ClipboardWireMessage), bulk(ClipboardBulkMessage), bulkClosed, share(UUID, @MainActor () -> Bool), shareConcealed(MaterializedClipboard, @MainActor () -> Bool), prepare(UUID), prepareBulk(UUID), cancelDownload(UUID?, UUID?), tick }
     private struct Pending {
         let work: Work
         let cost: Int
@@ -57,6 +57,9 @@ public final class ClipboardConnection {
     public func bulkClosed() throws { try enqueue(.bulkClosed, cost: 1) }
     public func share(_ historyID: UUID, admitted: @escaping @MainActor () -> Bool = { true }) async throws {
         try await submit(.share(historyID, admitted))
+    }
+    public func shareConcealed(_ snapshot: MaterializedClipboard, admitted: @escaping @MainActor () -> Bool = { true }) async throws {
+        try await submit(.shareConcealed(snapshot, admitted))
     }
     public func prepare(_ offerID: UUID, usingBulk: Bool = false) async throws {
         try await submit(usingBulk ? .prepareBulk(offerID) : .prepare(offerID))
@@ -122,6 +125,8 @@ public final class ClipboardConnection {
                 case let .prepareBulk(id): effects = try await exchange.prepareIncomingBulk(id)
                 case let .share(id, admitted):
                     effects = admitted() ? try await exchange.share(id) : []
+                case let .shareConcealed(snapshot, admitted):
+                    effects = admitted() ? try await exchange.shareConcealed(snapshot) : []
                 case let .prepare(id): effects = try await exchange.prepareIncoming(id)
                 case let .cancelDownload(id, excludingID):
                     effects = try await exchange.cancelIncomingDownload(offerID: id, excludingOfferID: excludingID)
@@ -132,8 +137,13 @@ public final class ClipboardConnection {
                 for effect in effects {
                     if case let .send(message) = effect {
                         do {
-                            if case .offer = message, case let .share(_, admitted) = pending.work {
-                                try await send(message, admitted)
+                            if case .offer = message {
+                                switch pending.work {
+                                case let .share(_, admitted), let .shareConcealed(_, admitted):
+                                    try await send(message, admitted)
+                                default:
+                                    try await send(message, { true })
+                                }
                             } else { try await send(message, { true }) }
                         }
                         catch { fail(error); throw error }

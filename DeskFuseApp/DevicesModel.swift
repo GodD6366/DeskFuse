@@ -458,8 +458,28 @@ final class DevicesModel: ObservableObject {
                 self.pendingClipboardCapture = nil
                 let generation = candidate.observation.generation
                 guard runtime.board.changeCount == generation else { continue }
+                func shareConcealedIfSupported() async throws {
+                    let concealedRecipients = candidate.recipients.filter { $0.session.clipboardConcealedAvailable }
+                    guard !concealedRecipients.isEmpty else { return }
+                    let snapshot = try await runtime.captureConcealed(candidate.observation)
+                    for recipient in concealedRecipients {
+                        guard !self.stopping, !Task.isCancelled,
+                              runtime.board.changeCount == generation else { break }
+                        await recipient.session.shareAutomaticConcealed(snapshot, generation: generation, epoch: recipient.epoch)
+                    }
+                }
                 do {
-                    let id = try await runtime.capture(candidate.observation)
+                    if candidate.observation.isSensitive {
+                        try await shareConcealedIfSupported()
+                        continue
+                    }
+                    let id: UUID
+                    do {
+                        id = try await runtime.capture(candidate.observation)
+                    } catch ClipboardCaptureError.sensitive {
+                        try await shareConcealedIfSupported()
+                        continue
+                    }
                     runtime.historyChanged()
                     if case let .local(urls) = try await runtime.session?.fileReference(id) {
                         let recipients = candidate.recipients.filter { $0.session.canShareClipboardFiles }

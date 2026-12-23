@@ -111,16 +111,19 @@ public actor ClipboardCaptureWorkerClient {
     /// not sample the pasteboard; the worker always verifies the generation
     /// before and after its own reads.
     public func capture(name: String, source: DeviceID, expectedChangeCount: Int? = nil,
-                        maximumBytes: Int = MaterializedClipboard.maximumBytes, sourceAppID: String? = nil) async throws -> MaterializedClipboard {
+                        maximumBytes: Int = MaterializedClipboard.maximumBytes, sourceAppID: String? = nil,
+                        allowSensitive: Bool = false) async throws -> MaterializedClipboard {
         let payload = try await perform(
             mode: .history,
             name: name,
             expectedChangeCount: expectedChangeCount,
             maximumBytes: maximumBytes,
-            allowOwnPublication: false, sourceAppID: sourceAppID
+            allowOwnPublication: false,
+            allowSensitive: allowSensitive,
+            sourceAppID: sourceAppID
         )
         do {
-            return try MaterializedClipboard(source: source, bytes: payload.payloads)
+            return try MaterializedClipboard(source: source, bytes: payload.payloads, concealed: payload.isSensitive)
         } catch let error as ClipboardError {
             throw error
         } catch {
@@ -185,7 +188,9 @@ public actor ClipboardCaptureWorkerClient {
         name: String,
         expectedChangeCount: Int?,
         maximumBytes: Int,
-        allowOwnPublication: Bool, sourceAppID: String? = nil
+        allowOwnPublication: Bool,
+        allowSensitive: Bool = false,
+        sourceAppID: String? = nil
     ) async throws -> CapturePayload {
         guard !closed else { throw ClipboardCaptureWorkerError.unavailable }
         guard activeOperation == nil else { throw ClipboardCaptureWorkerError.busy }
@@ -199,7 +204,8 @@ public actor ClipboardCaptureWorkerClient {
         let operation = CaptureOperation(executable: executable, timeoutMilliseconds: timeoutMilliseconds,
                                          pasteboardName: name, expectedChangeCount: expectedChangeCount,
                                          maximumBytes: maximumBytes, mode: mode,
-                                         allowOwnPublication: allowOwnPublication, sourceAppID: sourceAppID)
+                                         allowOwnPublication: allowOwnPublication,
+                                         allowSensitive: allowSensitive, sourceAppID: sourceAppID)
         // Shutdown needs the same completion handle; it must not poll the
         // caller's task to learn whether the child was reaped.
         let task = Task { try await operation.run() }
@@ -247,6 +253,7 @@ private struct CapturePayload: Sendable {
     let fileByteCount: Int
     let markers: [String: Data]
     let isOwnPublication: Bool
+    let isSensitive: Bool
 }
 
 private extension ClipboardCaptureWorkerClient {
@@ -322,6 +329,7 @@ private final class CaptureOperation: @unchecked Sendable {
     private let maximumBytes: Int
     private let mode: ClipboardCaptureMode
     private let allowOwnPublication: Bool
+    private let allowSensitive: Bool
     private let sourceAppID: String?
     private let lock = NSLock()
     private var process: Process?
@@ -335,7 +343,7 @@ private final class CaptureOperation: @unchecked Sendable {
 
     init(executable: URL, timeoutMilliseconds: Int, pasteboardName: String,
          expectedChangeCount: Int?, maximumBytes: Int, mode: ClipboardCaptureMode,
-         allowOwnPublication: Bool, sourceAppID: String?) {
+         allowOwnPublication: Bool, allowSensitive: Bool = false, sourceAppID: String?) {
         self.sourceAppID = sourceAppID
         self.executable = executable
         self.timeoutMilliseconds = timeoutMilliseconds
@@ -344,6 +352,7 @@ private final class CaptureOperation: @unchecked Sendable {
         self.maximumBytes = maximumBytes
         self.mode = mode
         self.allowOwnPublication = allowOwnPublication
+        self.allowSensitive = allowSensitive
     }
 
     func cancel() { terminate(timeout: false) }
@@ -406,7 +415,8 @@ private final class CaptureOperation: @unchecked Sendable {
                 pasteboardName: pasteboardName, expectedChangeCount: expectedChangeCount,
                 maximumBytes: maximumBytes, deadlineMilliseconds: timeoutMilliseconds,
                 temporaryDirectory: temporaryDirectory.path, mode: mode,
-                allowOwnPublication: allowOwnPublication, sourceAppID: sourceAppID))
+                allowOwnPublication: allowOwnPublication, allowSensitive: allowSensitive,
+                sourceAppID: sourceAppID))
         } catch {
             throw ClipboardCaptureWorkerError.workerFailed
         }
@@ -508,6 +518,9 @@ private final class CaptureOperation: @unchecked Sendable {
             }
             if let expectedChangeCount, expectedChangeCount != reply.changeCount {
                 throw ClipboardCaptureError.changedDuringRead
+            }
+            if reply.isSensitive, !(mode == .history && allowSensitive) {
+                throw ClipboardCaptureWorkerError.invalidReply
             }
             switch mode {
             case .history:
@@ -642,7 +655,8 @@ private final class CaptureOperation: @unchecked Sendable {
                 fileURLs: fileURLs,
                 fileByteCount: fileByteCount,
                 markers: markers,
-                isOwnPublication: reply.isOwnPublication
+                isOwnPublication: reply.isOwnPublication,
+                isSensitive: reply.isSensitive
             )
         } catch {
             let reported: any Error

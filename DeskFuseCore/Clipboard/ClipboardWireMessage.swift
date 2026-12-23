@@ -100,14 +100,17 @@ private struct OfferDTO: Codable {
     let representations: [Representation]
     let retentionMilliseconds: UInt64
     let contentHash: Data
+    let concealed: Bool?
     init(_ offer: ClipboardOffer) {
         entryID = offer.entryID; source = offer.source.spkiSHA256; retentionMilliseconds = offer.retentionMilliseconds; contentHash = offer.contentHash
+        concealed = offer.concealed ? true : nil
         representations = offer.representations.map { Representation(type: $0.type, blobID: $0.blobID, byteCount: $0.byteCount, sha256: $0.sha256, inlineBytes: $0.inlineBytes) }
     }
     func validated() throws -> ClipboardOffer {
         guard (1...32).contains(representations.count), contentHash.count == 32 else { throw ClipboardWireError.malformed }
         let items = try representations.map { try ClipboardRepresentation(type: $0.type, blobID: $0.blobID, byteCount: $0.byteCount, sha256: $0.sha256, inlineBytes: $0.inlineBytes) }
-        let offer = try ClipboardOffer(entryID: entryID, source: DeviceID(spkiSHA256: source), representations: items, retentionMilliseconds: retentionMilliseconds)
+        let offer = try ClipboardOffer(entryID: entryID, source: DeviceID(spkiSHA256: source), representations: items,
+                                       retentionMilliseconds: retentionMilliseconds, concealed: concealed ?? false)
         guard offer.contentHash == contentHash else { throw ClipboardError.hashMismatch }
         return offer
     }

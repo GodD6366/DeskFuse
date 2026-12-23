@@ -224,6 +224,9 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     var clipboardAvailable: Bool {
         runtime?.preferences.isFeatureEnabled(.clipboard) == true && main?.clipboardAvailable == true && clipboard?.isStopped == false
     }
+    var clipboardConcealedAvailable: Bool {
+        clipboardAvailable && main?.clipboardConcealedAvailable == true
+    }
     var clipboardSyncPaused: Bool { runtime?.preferences.isClipboardSyncPaused(for: id) == true }
     var clipboardSyncActive: Bool { clipboardAvailable && !clipboardSyncPaused && receiveClipboard && automaticClipboardSync }
     private var clipboardFileSyncActive: Bool { clipboardSyncActive && main?.clipboardFilesAvailable == true && receiveFiles }
@@ -362,6 +365,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     private var syncEpoch: UInt64 = 0
     private struct AutomaticIncoming { let offer: UUID; let generation: Int; let epoch: UInt64 }
     private var automaticIncoming: AutomaticIncoming?
+    private var pendingConcealedGenerations: [UUID: Int] = [:]
+    private var concealedReceiverTask: Task<Void, Never>?
     private var clipboardFileReceiver: Task<Void, Never>?
     private var automaticReceiver: Task<Void, Never>?
     private(set) var mouseProfiles: MouseProfileConnection?
@@ -563,7 +568,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 + "discovered=\(discovered != nil) endpointAvailable=\(dialEndpoint != nil)")
             let exchange = try await runtime?.session?.clipboardExchange(local: identity.deviceID, peer: peer.deviceID)
             guard operation == mainGeneration, !stopping else { await exchange?.close(); return }
-            var capabilities: ControlCapabilities = exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .input, .inputAppleFn, .inputMacAux, .inputTrackpad, .bulk, .inputReceipts, .mouseProfiles, .screenLayoutSync, .wallpaperPull, .inputEnvironment]
+            var capabilities: ControlCapabilities = exchange == nil ? [.heartbeat] : [.heartbeat, .clipboard, .clipboardConcealed, .input, .inputAppleFn, .inputMacAux, .inputTrackpad, .bulk, .inputReceipts, .mouseProfiles, .screenLayoutSync, .wallpaperPull, .inputEnvironment]
             let transferLibrary = runtime?.transfers
             if exchange != nil, transferLibrary != nil { capabilities.insert([.transfer, .clipboardFiles, .sharedShelf, .sharedShelfSync]) }
             if exchange != nil { capabilities.insert(.clipboardCollections) }
@@ -1438,6 +1443,58 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                             generation: expectedGeneration,
                             epoch: self.syncEpoch
                         )
+                    } else if case let .receivedConcealedPending(offerID, _) = effect {
+                        guard !runtime.remoteClipboardPaste.active else { continue }
+                        let expectedGeneration = runtime.board.changeCount
+                        let epoch = self.syncEpoch
+                        self.pendingConcealedGenerations[offerID] = expectedGeneration
+                        self.concealedReceiverTask?.cancel()
+                        self.concealedReceiverTask = Task { [weak self, weak bridge] in
+                            guard let self, let bridge, self.clipboard === bridge,
+                                  self.clipboardSyncActive, self.syncEpoch == epoch,
+                                  !bridge.isStopped, !Task.isCancelled else { return }
+                            do {
+                                try await bridge.cancelDownload(excludingOfferID: offerID)
+                                guard self.clipboard === bridge, self.clipboardSyncActive,
+                                      self.syncEpoch == epoch, !Task.isCancelled else { return }
+                                try await bridge.prepare(offerID, usingBulk: false)
+                            } catch {
+                                self.pendingConcealedGenerations.removeValue(forKey: offerID)
+                            }
+                        }
+                    } else if case let .receivedConcealed(offerID, clipboard) = effect {
+                        guard !runtime.remoteClipboardPaste.active else {
+                            self.pendingConcealedGenerations.removeValue(forKey: offerID)
+                            continue
+                        }
+                        let expectedGeneration = self.pendingConcealedGenerations.removeValue(forKey: offerID)
+                            ?? runtime.board.changeCount
+                        let epoch = self.syncEpoch
+                        self.concealedReceiverTask?.cancel()
+                        self.concealedReceiverTask = Task { [weak self, weak bridge, weak runtime] in
+                            guard let self, let bridge, let runtime,
+                                  self.clipboard === bridge, self.clipboardSyncActive,
+                                  self.receiveClipboard, self.syncEpoch == epoch,
+                                  !Task.isCancelled else { return }
+                            do {
+                                try await runtime.copyConcealed(
+                                    clipboard,
+                                    expectedGeneration: expectedGeneration
+                                ) {
+                                    self.clipboardSyncActive && self.syncEpoch == epoch
+                                        && self.clipboard === bridge && self.receiveClipboard
+                                        && !runtime.remoteClipboardPaste.active
+                                }
+                                self.clipboardStatus = "已自动同步到本机剪贴板"
+                                self.clipboardError = nil
+                            } catch AppActionError.clipboardChanged {
+                                // A newer local copy won the clipboard; keep it intact without storing the concealed payload.
+                            } catch {
+                                if self.clipboardSyncActive, !Task.isCancelled {
+                                    self.recordClipboard(error)
+                                }
+                            }
+                        }
                     }
                 }
                 self.startAutomaticReceiver()
@@ -1447,16 +1504,22 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 case let .received(_, offerID, available):
                     DFLog.info("clipboard", "\(self.logTag) received offer=\(DFLog.tag(offerID.uuidString)) available=\(available)")
                     self.runtime?.historyChanged()
+                case let .receivedConcealed(offerID, _):
+                    DFLog.info("clipboard", "\(self.logTag) received concealed offer=\(DFLog.tag(offerID.uuidString))")
+                case let .receivedConcealedPending(offerID, _):
+                    DFLog.info("clipboard", "\(self.logTag) received concealed pending offer=\(DFLog.tag(offerID.uuidString))")
                 case let .receipt(offerID, status):
                     DFLog.info("clipboard", "\(self.logTag) receipt offer=\(DFLog.tag(offerID.uuidString)) status=\(status)")
                     self.clipboardStatus = status == .accepted ? "对端已接收内容引用" : "对端未接收：\(Self.clipboardRecovery(status))"
                 case let .failed(offerID, status):
+                    self.pendingConcealedGenerations.removeValue(forKey: offerID)
                     DFLog.warning("clipboard", "\(self.logTag) failed offer=\(DFLog.tag(offerID.uuidString)) status=\(status)")
                     self.failedClipboardOffer = offerID
                     let message = Self.clipboardRecovery(status)
                     self.clipboardError = message
                     self.runtime?.remoteClipboardPaste.didFail(offerID: offerID, message: message)
                 case let .rejected(offerID, reason):
+                    self.pendingConcealedGenerations.removeValue(forKey: offerID)
                     DFLog.warning("clipboard", "\(self.logTag) rejected offer=\(DFLog.tag(offerID.uuidString)) reason=\(reason)")
                     self.failedClipboardOffer = offerID
                     let message = switch reason {
@@ -1475,6 +1538,9 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         clipboardConfiguration += 1
         automaticClipboardSync = false; syncEpoch += 1
         automaticIncoming = nil
+        pendingConcealedGenerations.removeAll()
+        concealedReceiverTask?.cancel()
+        concealedReceiverTask = nil
         clipboardFileReceiver?.cancel()
         automaticReceiver?.cancel()
         automaticReceiver = nil
@@ -1591,6 +1657,9 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         let configuration = clipboardConfiguration
         syncEpoch += 1; automaticClipboardSync = false
         automaticIncoming = nil
+        pendingConcealedGenerations.removeAll()
+        concealedReceiverTask?.cancel()
+        concealedReceiverTask = nil
         if !receiving { receiveClipboard = false }
         defer {
             stateChanged()
@@ -1619,6 +1688,9 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         // A committed HUD transfer must survive newer local copies, so the epoch that would cancel it stays.
         guard runtime?.remoteClipboardPaste.active != true else { return syncEpoch }
         syncEpoch += 1; automaticIncoming = nil
+        pendingConcealedGenerations.removeAll()
+        concealedReceiverTask?.cancel()
+        concealedReceiverTask = nil
         return syncEpoch
     }
 
@@ -1629,6 +1701,22 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         do {
             try await bridge.share(id, admitted: { [weak self, weak runtime] in
                 self?.clipboardSyncActive == true && self?.syncEpoch == epoch && runtime?.board.changeCount == generation
+            })
+            if clipboard === bridge, clipboardSyncActive, syncEpoch == epoch, runtime.board.changeCount == generation {
+                clipboardError = nil
+            }
+        }
+        catch { recordAutomaticCaptureFailure(error, epoch: epoch) }
+    }
+
+    func shareAutomaticConcealed(_ snapshot: MaterializedClipboard, generation: Int, epoch: UInt64) async {
+        guard clipboardSyncActive, clipboardConcealedAvailable, syncEpoch == epoch,
+              let runtime, runtime.board.changeCount == generation,
+              let bridge = clipboard, !bridge.isStopped, !Task.isCancelled else { return }
+        do {
+            try await bridge.shareConcealed(snapshot, admitted: { [weak self, weak runtime] in
+                self?.clipboardSyncActive == true && self?.clipboardConcealedAvailable == true
+                    && self?.syncEpoch == epoch && runtime?.board.changeCount == generation
             })
             if clipboard === bridge, clipboardSyncActive, syncEpoch == epoch, runtime.board.changeCount == generation {
                 clipboardError = nil
@@ -1877,10 +1965,16 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         clipboardBusy = true; clipboardError = nil; clipboardStatus = ""
         defer { clipboardBusy = false }
         do {
-            let id = try await runtime.captureForSharing()
-            runtime.historyChanged()
-            guard clipboard === bridge, clipboardAvailable else { throw ClipboardWireError.notAllowed }
-            try await bridge.share(id)
+            do {
+                let id = try await runtime.captureForSharing()
+                runtime.historyChanged()
+                guard clipboard === bridge, clipboardAvailable else { throw ClipboardWireError.notAllowed }
+                try await bridge.share(id)
+            } catch ClipboardCaptureError.sensitive where clipboardConcealedAvailable {
+                let snapshot = try await runtime.captureConcealed()
+                guard clipboard === bridge, clipboardConcealedAvailable else { throw ClipboardWireError.notAllowed }
+                try await bridge.shareConcealed(snapshot)
+            }
             if clipboard === bridge, clipboardStatus.isEmpty { clipboardStatus = "内容引用已发送，等待对端确认" }
         } catch { recordClipboard(error) }
     }

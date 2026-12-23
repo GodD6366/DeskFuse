@@ -486,7 +486,8 @@ class Engine {
     ClipboardFingerprint fingerprintClipboard(const std::map<std::string, Bytes>& formats);
     bool anyClipboardPeerReady() const;
     void sendLocalClipboard(const std::map<std::string, Bytes>& formats,
-                            const ClipboardFingerprint& fingerprint, bool force);
+                            const ClipboardFingerprint& fingerprint, bool force,
+                            bool concealed = false);
     void receiveClipboard(const ClipboardMessage& message);
     void pumpClipboardBulk();
     void receiveClipboardBulk(std::span<const std::uint8_t> payload);
