@@ -458,7 +458,7 @@ final class DevicesModel: ObservableObject {
                 self.pendingClipboardCapture = nil
                 let generation = candidate.observation.generation
                 guard runtime.board.changeCount == generation else { continue }
-                func shareConcealedIfSupported() async throws {
+                @MainActor func shareConcealedIfSupported() async throws {
                     let concealedRecipients = candidate.recipients.filter { $0.session.clipboardConcealedAvailable }
                     guard !concealedRecipients.isEmpty else { return }
                     let snapshot = try await runtime.captureConcealed(candidate.observation)
