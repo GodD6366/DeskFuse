@@ -2016,13 +2016,17 @@ LRESULT Win32Platform::handleKeyboard(WPARAM wParam, LPARAM lParam) {
 
 LRESULT Win32Platform::handleMouse(WPARAM wParam, LPARAM lParam) {
     const auto* info = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
-    if (info->flags & LLMHF_INJECTED) return CallNextHookEx(nullptr, HC_ACTION, wParam, lParam);
+    if (info->flags & LLMHF_INJECTED) {
+        // A peer can operate an app hosted here with our shared mouse. Its SendInput
+        // moves the OS cursor, so the next physical delta starts at that new point.
+        const auto result = CallNextHookEx(nullptr, HC_ACTION, wParam, lParam);
+        if (!result && wParam == WM_MOUSEMOVE) freezePoint_ = info->pt;
+        return result;
+    }
     CaptureEvent event;
     switch (wParam) {
         case WM_MOUSEMOVE: {
-            // Because we suppress WM_MOUSEMOVE (return 1), Windows keeps the OS cursor frozen
-            // at freezePoint_ and passes (freezePoint_ + rawDelta) in info->pt on every event.
-            // Never overwrite freezePoint_ here or deltas collapse to zero!
+            // Suppressed physical moves never advance the OS cursor or the baseline.
             const int dx = info->pt.x - freezePoint_.x;
             const int dy = info->pt.y - freezePoint_.y;
             if (dx == 0 && dy == 0) return 1;

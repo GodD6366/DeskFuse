@@ -31,7 +31,15 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
     }
 
     let mode: PresentationMode
-    var isInputEnabled: Bool = true
+    var isInputEnabled: Bool = true {
+        didSet {
+            guard oldValue != isInputEnabled else { return }
+            window?.invalidateCursorRects(for: self)
+            if pointerInsideCanvas, window?.isKeyWindow == true {
+                (isInputEnabled ? remoteCursor : NSCursor.arrow).set()
+            }
+        }
+    }
     var scaleMode: RemoteScaleMode = .fit {
         didSet {
             if oldValue != scaleMode {
@@ -68,6 +76,7 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
     private var trackingArea: NSTrackingArea?
     private var remoteCursor: NSCursor = .arrow
     private var pointerInsideCanvas = false
+    private var forwardedButtons: Set<UInt8> = []
     /// Left press in progress: where it went down in the window and on screen, and the window origin.
     private var leftPress: (windowPoint: NSPoint, screenPoint: NSPoint, windowOrigin: NSPoint)?
     /// The press turned into moving this window: the remote app's own window drag was taken over.
@@ -242,6 +251,9 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
     }
 
     func releaseAllLocalState() {
+        leftPress = nil
+        isMovingWindow = false
+        forwardedButtons.removeAll()
         rawPressedKeys.removeAll()
         markedTextStorage = ""
         onReleaseInput?()
@@ -310,6 +322,10 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
         pointerInsideCanvas = false
         NSCursor.arrow.set()
         onPointerHover?(NSPoint(x: -1, y: -1), bounds.size)
+        if mode == .application, isInputEnabled, forwardedButtons.isEmpty {
+            // The window still has keyboard focus. Preserve any local IME composition.
+            onReleaseInput?()
+        }
     }
 
     override func mouseMoved(with event: NSEvent) {
@@ -322,7 +338,7 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
     override func mouseDown(with event: NSEvent) {
         focusSelf()
         lastMouseWindowPoint = event.locationInWindow
-        if let window {
+        if isInputEnabled, let window {
             leftPress = (event.locationInWindow, NSEvent.mouseLocation, window.frame.origin)
         }
         isMovingWindow = false
@@ -443,7 +459,16 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
         guard isInputEnabled else { return }
         let local = convert(windowPoint, from: nil)
         guard let normalized = RemoteVideoViewport.normalizedPoint(viewPoint: local, in: contentRect, clamp: clamp) else {
+            if mode == .application, action == .up, !forwardedButtons.isEmpty { releaseAllLocalState() }
             return
+        }
+        if mode == .application {
+            switch action {
+            case .down: forwardedButtons.insert(button)
+            case .drag: guard forwardedButtons.contains(button) else { return }
+            case .up: guard forwardedButtons.remove(button) != nil else { return }
+            case .move: break
+            }
         }
         let packet = RemoteMouseEvent(
             x: normalized.x,
@@ -454,6 +479,10 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
             modifiers: Self.cgModifierFlags(from: event.modifierFlags)
         )
         onMouse?(packet)
+        if mode == .application, action == .up, forwardedButtons.isEmpty,
+           !bounds.contains(convert(event.locationInWindow, from: nil)) {
+            onReleaseInput?()
+        }
     }
 
     // MARK: - Keyboard & Native macOS IME
