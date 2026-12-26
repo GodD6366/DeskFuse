@@ -28,6 +28,22 @@ class BuildNativeDevAppAutoTests(unittest.TestCase):
     def setUpClass(cls):
         cls.mod = load_module()
 
+    def test_bundle_contains_project_and_dependency_licenses(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            resources = Path(tmp)
+            self.mod.copy_licenses(resources)
+            expected = {
+                "LICENSE": "LICENSE",
+                "LICENSE-MIT": "LICENSE-MIT",
+                "LICENSE-APACHE": "LICENSE-APACHE",
+                "THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
+                "LICENSE-LUCIDE": "resources/icons/LICENSE",
+                "LICENSE-OPUS": "third-party/opus/COPYING",
+            }
+            for name, source in expected.items():
+                with self.subTest(name=name):
+                    self.assertEqual((resources / name).read_bytes(), (ROOT / source).read_bytes())
+
     def test_bundle_running_processes_matches_main_and_helpers_only(self):
         with tempfile.TemporaryDirectory() as tmp:
             bundle = Path(tmp) / "DeskFuse.app"

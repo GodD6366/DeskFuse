@@ -2,6 +2,10 @@
 
 本项目处于开发阶段，不承诺兼容历史实验协议。面向贡献者的规范以本文、功能契约和架构文档为准。本机 agent 操作配置不纳入公开源码。
 
+请先阅读[社区行为准则](CODE_OF_CONDUCT.md)。第一次参与可以从[路线图](ROADMAP.md)选择一个小任务。在[讨论区](https://github.com/GodD6366/DeskFuse/discussions)说明场景和验收方法。Windows 贡献者参见[原生构建说明](native/windows/README.md)。
+
+By submitting original material you confirm that you have the right to contribute it under [MITNC-1.1](LICENSE). Identify third-party work and preserve its notices. See the [roadmap](ROADMAP.md) for starter tasks.
+
 ## 环境与检查
 
 - macOS 主平台：Apple Silicon、macOS 14+、完整 Xcode 27+（macOS 27+ SDK，Swift 6.4）、Python 3.11+。Command Line Tools 不足；`Package.swift` 使用 Swift tools 6.2 起。
@@ -65,4 +69,4 @@ UI 修改先读[原生界面设计系统与交互契约](DESIGN.md)，实际应�
 4. 先检查 `git diff --cached --stat` 与文件列表；禁止把运行证据、用户文件、设备状态、签名材料或整个构建目录加入提交。
 5. 原始验证记录留在被忽略的 `artifacts/`。需要公开的说明提炼为脱敏文字或经检查的图片，文档不要链接本地证据目录。
 
-按仓库所声明的双许可证提交自有贡献，保留第三方来源和署名。提交前检查与公开边界见[开源提交说明](docs/OPEN_SOURCE.md)，发行流程见[发行指南](docs/RELEASING.md)。
+提交原创改动时，请确认你有权按 [MITNC-1.1](LICENSE) 授权，并同意按该协议提供本次原创贡献。第三方材料须说明来源、许可与所做修改，保留对应署名。详见[许可范围与历史授权](docs/OPEN_SOURCE.md)，发行流程见[发行指南](docs/RELEASING.md)。

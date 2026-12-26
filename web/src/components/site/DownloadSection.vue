@@ -3,12 +3,10 @@ import GlyphIcon from '../GlyphIcon.vue'
 import { useCopy } from '../../composables/useCopy'
 import { useDownloads } from '../../composables/useDownloads'
 import { HOMEBREW_SCRIPT } from '../../config/install'
-import { REPOSITORY_URL } from '../../config/distribution'
 
 const { tag, prerelease, releaseUrl, arm64, intel, windows, arm64Size, intelSize, windowsSize, date } =
   useDownloads()
 const { copied, copy } = useCopy()
-const releasesUrl = `${REPOSITORY_URL}/releases`
 const kindLabel = (kind: 'zip' | 'dmg') => (kind === 'dmg' ? 'DMG' : 'ZIP')
 const BREW = HOMEBREW_SCRIPT.replace(/ --cask (\S+)/g, ' --cask \\\n  $1')
 
@@ -48,7 +46,7 @@ const steps = [
         <p class="dl__ver tnum">
           <a :href="releaseUrl" target="_blank" rel="noopener">{{ tag }}{{ prerelease ? ' · 预览版' : '' }} ↗</a>
           <span v-if="date">{{ date }}</span>
-          <span>支持 macOS 14+ 与 Windows 11</span>
+          <span>macOS 14+ · Windows 11 x64 Beta</span>
         </p>
       </div>
 
@@ -58,7 +56,7 @@ const steps = [
             <span class="dl__chip">推荐</span>
             <span class="dl__os"><GlyphIcon name="apple" :size="18" />macOS</span>
             <strong>Apple 芯片</strong>
-            <small class="tnum">M1 / M2 / M3 / M4 系列 · {{ kindLabel(arm64.kind) }}<template v-if="arm64Size"> · {{ arm64Size }}</template></small>
+            <small class="tnum">Apple Silicon · {{ kindLabel(arm64.kind) }}<template v-if="arm64Size"> · {{ arm64Size }}</template></small>
             <span class="dl__go"><GlyphIcon name="download" :size="18" />下载</span>
           </a>
           <a class="dl__card porcelain" :href="intel.url">
@@ -68,9 +66,9 @@ const steps = [
             <span class="dl__go"><GlyphIcon name="download" :size="18" />下载</span>
           </a>
           <a class="dl__card porcelain" :href="windows.url">
-            <span class="dl__os"><GlyphIcon name="windows" :size="17" />Windows</span>
-            <strong>Windows x64</strong>
-            <small class="tnum">Windows 11（64 位）· 安装包<template v-if="windowsSize"> · {{ windowsSize }}</template></small>
+            <span class="dl__os"><GlyphIcon name="windows" :size="17" />Windows · Beta</span>
+            <strong>Windows 11 x64</strong>
+            <small class="tnum">未签名安装包<template v-if="windowsSize"> · {{ windowsSize }}</template></small>
             <span class="dl__go"><GlyphIcon name="download" :size="18" />下载</span>
           </a>
         </div>
@@ -87,8 +85,8 @@ const steps = [
 
         <ul class="dl__notes">
           <li>
-            Windows 版目前还没买商业代码证书，第一次打开系统可能会拦一下，点「更多信息 → 仍要运行」即可。安装包校验码（SHA-256）见
-            <a class="link" :href="releasesUrl" target="_blank" rel="noopener">Release 页面</a>。
+            Windows 测试版尚未签名，SmartScreen 可能提示「未知发布者」。安装前请核对下载来源，并对照
+            <a class="link" :href="releaseUrl" target="_blank" rel="noopener">该版本的 SHA256SUMS</a> 检查安装包。
           </li>
           <li>
             Homebrew 目前仅支持 Apple 芯片（早先装过旧版 tap 的用户，先跑一下 <code>brew untap godd6366/deskfuse</code>）。

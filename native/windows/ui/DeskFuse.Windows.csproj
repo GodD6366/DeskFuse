@@ -35,6 +35,9 @@
   </ItemGroup>
 
   <ItemGroup>
+    <None Include="..\..\..\LICENSE" Link="LICENSE" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="..\..\..\LICENSE-MIT" Link="LICENSE-MIT" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="..\..\..\LICENSE-APACHE" Link="LICENSE-APACHE" CopyToPublishDirectory="PreserveNewest" />
     <None Include="..\..\..\THIRD_PARTY_NOTICES.md" Link="THIRD_PARTY_NOTICES.md" CopyToPublishDirectory="PreserveNewest" />
     <None Include="$(PkgQRCoder)\LICENSE.txt" Link="licenses\QRCoder.txt" CopyToPublishDirectory="PreserveNewest" />
     <None Include="$(PkgTesseractOCR)\native-licenses\*.txt" Link="licenses\%(Filename)%(Extension)" CopyToPublishDirectory="PreserveNewest" />

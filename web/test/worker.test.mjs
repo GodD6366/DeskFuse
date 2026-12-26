@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { stagePublicWithFeed } from '../scripts/update-feed.mjs'
 import { parseSha256Sums, selectKeysToPrune } from '../scripts/sync-r2-release.mjs'
 import worker from '../worker/index.ts'
 
@@ -295,4 +299,15 @@ test('sync-r2-release helpers parse SHA256SUMS and prune only older release pref
     'releases/v0.13.4/DeskFuse-0.13.4-arm64.zip',
   ]
   assert.deepEqual(selectKeysToPrune(keys, 2), ['releases/v0.13.3/DeskFuse-0.13.3-arm64.zip'])
+})
+
+test('release site includes the complete project license even with an offline feed', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'deskfuse-site-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const staged = await stagePublicWithFeed({
+    publicSourceDir: new URL('../public/api/', import.meta.url),
+    stagedPublicDir: join(root, 'staged'),
+    skipRemote: true,
+  })
+  assert.deepEqual(await readFile(join(staged, 'LICENSE.txt')), await readFile(new URL('../../LICENSE', import.meta.url)))
 })

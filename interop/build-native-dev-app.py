@@ -827,6 +827,13 @@ def should_install_to_applications(*, install: bool, no_install: bool, auto_repl
     return bool(install or (auto_replace and is_production))
 
 
+def copy_licenses(resources: Path) -> None:
+    for name in ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md"):
+        shutil.copy2(ROOT / name, resources / name)
+    shutil.copy2(ROOT / "resources/icons/LICENSE", resources / "LICENSE-LUCIDE")
+    shutil.copy2(ROOT / "third-party/opus/COPYING", resources / "LICENSE-OPUS")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--production", action="store_true",
@@ -1042,13 +1049,7 @@ def main() -> None:
         icns = ROOT / "resources/generated/DeskFuse.icns"
         if icns.is_file():
             shutil.copy2(icns, contents / "Resources/DeskFuse.icns")
-        for license_name in ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md"):
-            license_src = ROOT / license_name
-            if license_src.is_file():
-                shutil.copy2(license_src, contents / "Resources" / license_name)
-        lucide_license = ROOT / "resources/icons/LICENSE"
-        if lucide_license.is_file():
-            shutil.copy2(lucide_license, contents / "Resources/LICENSE-LUCIDE")
+        copy_licenses(contents / "Resources")
         prev_install = ROOT / "config/previous-installation.json"
         if prev_install.is_file():
             shutil.copy2(prev_install, contents / "Resources/previous-installation.json")

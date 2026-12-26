@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
+import { REPOSITORY_URL } from '../../config/distribution'
 import GlyphIcon from '../GlyphIcon.vue'
 
 /**
@@ -31,17 +32,17 @@ const facts = [
   {
     icon: 'lock',
     title: '发起请求，对方允许',
-    body: '每台电脑都有独立加密身份。在这台点「添加」、另一台当面点「允许」才会建立互信，陌生设备连不进来。',
+    body: '每台电脑都有独立身份。收到配对请求时，请先核对设备，再点「允许」。',
   },
   {
     icon: 'pulse',
-    title: '全程加密直连',
-    body: '键鼠、剪贴板、文件、声音都在你自己的局域网里直接走，绝不绕第三方服务器。',
+    title: '电脑之间加密直连',
+    body: '配对电脑间的键鼠、剪贴板、文件和声音加密直传，无需云端中转。',
   },
   {
     icon: 'check',
     title: '用什么开什么',
-    body: '每项功能都能单独开关，配对过的电脑随时可以解除，也不用登任何账号。',
+    body: '可以单独关闭剪贴板同步或键鼠共享。停用一台电脑前，记得解除配对。',
   },
 ]
 </script>
@@ -50,10 +51,11 @@ const facts = [
   <section id="privacy" class="section privacy">
     <div class="page">
       <header class="section-head reveal">
-        <p class="tag">隐私 · 不注册，不上云</p>
-        <h2>数据留在你的局域网里，<br />谁都不经过。</h2>
+        <p class="tag">隐私 · 无需注册</p>
+        <h2>在局域网里，<br />和信任的电脑直连。</h2>
         <p>
-          不用注册账号，也没有中转服务器。同一局域网打开就能互相发现：在这台点「添加」，另一台弹窗点「允许」就连通了；3 台以上拉进同一个网络自动互通，不用两两重复配对。
+          在这台点「添加」，另一台点「允许」，就能加入同一设备网络。网内成员会自动互信并直接连接，无需两两配对。请只添加你信任的电脑。
+          <a class="link" :href="`${REPOSITORY_URL}/blob/main/PRIVACY.md`" target="_blank" rel="noopener">查看隐私说明 ↗</a>
         </p>
       </header>
 

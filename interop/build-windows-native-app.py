@@ -392,9 +392,8 @@ def publish_winui_app(
         shutil.copy2(readme, staging_dir / "README.md")
 
     for license_name in ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md"):
-        src = ROOT / license_name
-        if src.is_file():
-            shutil.copy2(src, staging_dir / license_name)
+        if (staging_dir / license_name).read_bytes() != (ROOT / license_name).read_bytes():
+            raise SystemExit(f"error: published license differs from source: {license_name}")
 
     build_metadata.write_release_metadata(staging_dir, release_descriptor, channel, repo_root=ROOT)
 

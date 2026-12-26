@@ -1,21 +1,18 @@
-# Security
+# 安全反馈与信任边界
 
-## Reporting / 漏洞反馈
+请通过 [GitHub 私密漏洞报告](https://github.com/GodD6366/DeskFuse/security/advisories/new) 提交受影响版本、平台、最少复现步骤和可能影响。请用合成内容代替真实密码、剪贴板、文件、配对身份和密钥。入口不可用时，可发起仅请求私下联系的 Issue，勿公开未修复漏洞的复现细节。
 
-不要在公开 Issue 中提交可复现的敏感用户数据或尚未修复的漏洞利用细节。优先使用本仓库 GitHub **Security → Report a vulnerability**（维护者需启用 private vulnerability reporting）。如果入口不可用，先通过维护者 GitHub 个人资料中公开的联系方式请求私密沟通；若未提供联系方式，仅提交不含漏洞细节的“请求私密联系”Issue。
+Please [report vulnerabilities privately](https://github.com/GodD6366/DeskFuse/security/advisories/new). Include the version, platform, minimal reproduction using synthetic data and likely impact. If unavailable, open a contact-only issue. Keep sensitive details, credentials, clipboard contents and identity files out of public reports.
 
-Please use GitHub private vulnerability reporting when enabled. If unavailable, request a private channel through the maintainer's public contact details, or file a contact-only issue with no exploit details. Do not attach clipboard bodies, credentials or identity stores.
+当前主要跟进开发分支与最新预发行版。旧实验版本没有长期支持或响应时限承诺。
 
-当前仅跟进开发分支及最新预发行版的修复，不承诺响应 SLA 或旧实验版本长期支持。
+## 设备信任
 
-## 信任边界
+- 发现信息与设备名称仅用于识别候选设备。首次直接配对由一端发起，另一端允许。请在两端确认请求时间及设备，防止误接。已信任的设备可以引入其他成员，详见[隐私说明](PRIVACY.md)。
+- v2 使用 P-256 设备身份。业务连接通过 TLS 双向认证校验设备公钥指纹，发现记录不能代替认证。换密钥需要重新配对。详见[协议](docs/v2-native/PROTOCOL_SPEC.md)。
+- Mac 正式版身份文件位于 `~/Library/Application Support/DeskFuse-v2/identity.p256.key`。不要上传身份目录或删除密钥排查连接故障。如误配，请解除配对并检查网络内其他设备的信任关系。
+- 键鼠共享可作用于锁屏界面。敏感剪贴板标记可排除历史记录，仍可能允许同步。手机扫码传输使用局域网 HTTP。各功能的边界与关闭方法见[隐私说明](PRIVACY.md)。
 
-- mDNS 是发现提示，不是授权；配对和设备身份以 Ed25519 签名及用户确认建立。
-- `resources/deskfuse-transport-cert.der` 和 `deskfuse-transport-key.der` 是**有意公开、全安装共享的 TLS 引导材料**，不是设备身份，不提供单机身份认证。不要给这组材料赋予信任或把它替换成私有生产凭据。
-- 应用设备网络及输入握手必须验证绑定当前 QUIC TLS exporter、双端 Hello 和方向的 SessionProof；旧会话签名不得重放。公开引导私钥不能替代此验证。
-- 设备私钥保存在 `~/Library/Application Support/DeskFuse/identity.key`，按用户隔离并使用 `0600` 权限；不提交、不删除或重建它来修复配对问题。发行签名私钥和发行 ledger 留在协调端仓库之外。GitHub 公开包的 Developer ID／公证、贡献者 ad-hoc 签名和 LAN 更新签名是不同机制。Apple `.p12`／`.p8` 只放在 Actions secrets 或本机 `.env`，见 [公证凭据](docs/NOTARIZE.md)。
-- 断线、权限变化或输入异常应释放控制租约和按键；保留紧急收回。缓存删除仅覆盖应用自有数据。
+## 贡献和分发
 
-## 当前分发限制
-
-公开 tag 预发行在配置凭据后由 CI 做 Developer ID 签名与公证；未配置时该 job 失败而不是改发 ad-hoc。CI 不伪造辅助功能授权，不安装 Windows SCM 服务，也不替代真实设备验收。准备公开仓库时应启用 private vulnerability reporting，并检查 Issues、Actions 和发布分支／tag 管理设置；未配置的 GitHub 设置不能被描述为已生效。
+外部 PR 运行静态检查。维护者应先检查工作流和依赖变更，禁止在持有签名材料或可访问内网的自托管执行器运行不可信代码。凭据只使用受控环境或独立的本地凭据存储。签名和公证要求见[发行指南](docs/RELEASING.md)。Windows Beta 安装器目前没有 Authenticode 签名，校验和只能核对文件一致性。

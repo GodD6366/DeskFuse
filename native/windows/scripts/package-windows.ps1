@@ -63,6 +63,11 @@ if (-not (Test-Path -LiteralPath (Join-Path $stage 'DeskFuseWin.exe'))) {
 if (-not (Test-Path -LiteralPath (Join-Path $stage 'dfw_native.dll'))) {
     throw 'dfw_native.dll is missing from the published application'
 }
+foreach ($name in 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD_PARTY_NOTICES.md') {
+    $expected = Get-FileHash -LiteralPath (Join-Path $ProjectRoot $name) -Algorithm SHA256
+    $published = Get-FileHash -LiteralPath (Join-Path $stage $name) -Algorithm SHA256
+    if ($published.Hash -ne $expected.Hash) { throw "Published license differs from source: $name" }
+}
 & (Join-Path $PSScriptRoot 'test-native-library.ps1') (Join-Path $stage 'dfw_native.dll')
 Copy-Item -LiteralPath $ReleaseMetadata -Destination (Join-Path $stage 'release.json') -Force
 

@@ -1,12 +1,12 @@
 # 第三方来源与许可
 
-项目的双许可证仅适用于自有代码／文档；下列第三方材料按各自许可保留，不因放入本仓库而重新授权。
+项目的 MITNC-1.1 仅适用于有权依此许可的自有材料；下列第三方材料按各自许可保留，不因放入本仓库而重新授权。
 
 macOS 客户端使用 Swift 和系统框架，另链接仓库内固定版本的 libopus。Windows 客户端使用原生 C++ 核心与 WinUI 3，依赖声明见 `native/windows/ui/DeskFuse.Windows.csproj`。v1 的这些组件及其完整第三方声明保留在 `v1-mygo` 分支的同一文件名下，历史已发布安装包继续按其原有声明分发。
 
 ## libopus
 
-- 上游 [opus-codec.org](https://opus-codec.org/) / [xiph/opus](https://github.com/xiph/opus) v1.5.2，BSD 3-Clause，许可证原文见 `third-party/opus/COPYING`。
+- 上游 [opus-codec.org](https://opus-codec.org/) / [xiph/opus](https://github.com/xiph/opus) v1.5.2，BSD 3-Clause，许可证原文见 `third-party/opus/COPYING`，macOS 安装包内为 `Contents/Resources/LICENSE-OPUS`。
 - 源码固定存放在 `third-party/opus/opus-1.5.2/`，由根 `Package.swift` 的 `COpus` 目标静态编译进应用；`third-party/opus/PROVENANCE.md` 记录来源、归档 SHA-256 和唯一本地补丁，`PATCHES.md` 给出补丁 diff。
 - `COpus/vendor` 是指向 `third-party/opus/opus-1.5.2` 的相对符号链接，避免把同一份源码复制两份。
 - 校验固定源码：
@@ -14,6 +14,10 @@ macOS 客户端使用 Swift 和系统框架，另链接仓库内固定版本的 
 ```sh
 cd third-party/opus && shasum -a 256 -c SHA256SUMS
 ```
+
+## OpenSSL
+
+Windows 原生核心静态链接 [OpenSSL 3.5.4](https://github.com/openssl/openssl/tree/openssl-3.5.4)（Copyright The OpenSSL Project Authors）。[上游许可](https://github.com/openssl/openssl/blob/openssl-3.5.4/LICENSE.txt)为 Apache-2.0，随包的 `LICENSE-APACHE` 包含 Apache 2.0 条款全文。
 
 ## MsQuic
 
@@ -32,7 +36,7 @@ Windows 使用 [Microsoft.Native.Quic.MsQuic.OpenSSL 2.6.4](https://www.nuget.or
 ## 图标与图形
 
 - `resources/icons/`：Lucide SVG，见该目录的 `LICENSE`（ISC）与 `README.md`，保留 Lucide／Feather 的原始署名。原生界面其余控件使用系统 SF Symbols。
-- `resources/DeskFuse-icon.svg`、`deskfuse-status-icon.svg`、`dmg-background.svg`、`macos_center_icon.svg`、`resources/mice/`：项目维护的品牌、安装与设备图形源，按项目双许可证分发；派生 PNG 和 ICNS 由 `scripts/generate-assets.sh` 生成，透明中心图可用 `scripts/export-center-icon.py` 单独导出。
+- `resources/DeskFuse-icon.svg`、`deskfuse-status-icon.svg`、`dmg-background.svg`、`macos_center_icon.svg`、`resources/mice/`：项目维护的品牌、安装与设备图形源，自有部分按项目 MITNC-1.1 分发；派生 PNG 和 ICNS 由 `scripts/generate-assets.sh` 生成，透明中心图可用 `scripts/export-center-icon.py` 单独导出。
 - `resources/microphone/` 中的驱动安装与兼容脚本、`driver-identity.json` 由项目维护，用于本机虚拟麦克风组件的安装、修复与卸载。
 
 ## Apple 系统框架
@@ -49,4 +53,4 @@ macOS 本机鼠标平滑滚动参考了 Caldis 及贡献者开发的 [Mos 4.4.1]
 
 ## 设计稿与历史素材
 
-当前原生界面规范位于根目录 [DESIGN.md](DESIGN.md)。早期 v1 历史设计稿已从工作树移除并保留在 Git 历史中（其中曾参考的风景照来自 [Unsplash 图片源](https://images.unsplash.com/photo-1476514525535-07fb3b4ae5f1)，适用 [Unsplash License](https://unsplash.com/license)，不属于项目双许可证）。
+当前原生界面规范位于根目录 [DESIGN.md](DESIGN.md)。早期 v1 历史设计稿已从工作树移除并保留在 Git 历史中（其中曾参考的风景照来自 [Unsplash 图片源](https://images.unsplash.com/photo-1476514525535-07fb3b4ae5f1)，适用 [Unsplash License](https://unsplash.com/license)，不属于项目 MITNC-1.1 授权范围）。

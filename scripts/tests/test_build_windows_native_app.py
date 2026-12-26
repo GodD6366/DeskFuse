@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest import mock
 import uuid
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = ROOT / "interop/build-windows-native-app.py"
@@ -248,6 +249,17 @@ class BuildWindowsNativeAppTests(unittest.TestCase):
 
             with mock.patch.object(subprocess, "check_output", side_effect=FileNotFoundError("git missing")):
                 self.assertIsNone(self.mod.build_metadata.resolve_source_commit(non_git))
+
+    def test_dotnet_publish_ships_root_licenses_for_nsis_and_local_builds(self):
+        project = ROOT / "native/windows/ui/DeskFuse.Windows.csproj"
+        items = ET.parse(project).findall(".//None[@CopyToPublishDirectory]")
+        published = {item.get("Link"): item for item in items}
+        for name in ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md"):
+            with self.subTest(name=name):
+                item = published[name]
+                self.assertIn(item.get("CopyToPublishDirectory"), ("PreserveNewest", "Always"))
+                source = project.parent / item.attrib["Include"].replace("\\", "/")
+                self.assertTrue(source.samefile(ROOT / name))
 
     def test_legacy_win32_shell_chain_removed_and_guardrails_present(self):
         windows_root = ROOT / "native/windows"

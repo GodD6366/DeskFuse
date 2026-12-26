@@ -18,23 +18,23 @@ const rows: Row[] = [
     feature: '键鼠跨屏',
     deskfuse: ['yes', '按桌上真实位置摆放'],
     apple: ['yes', '需要同一个 Apple 账号'],
-    deskflow: ['partial', '屏幕位置不能自由摆放'],
+    deskflow: ['yes', '按配置的屏幕布局切换'],
   },
   {
     feature: '剪贴板同步',
-    deskfuse: ['yes', '文字、图片、代码、文件原样同步'],
-    apple: ['yes', '需要同 Apple 账号，偶尔会断'],
-    deskflow: ['partial', '只有文字和小图片'],
+    deskfuse: ['yes', '文本、图片和文件，格式因平台而异'],
+    apple: ['yes', '需要同一 Apple 账号'],
+    deskflow: ['yes', '支持剪贴板共享'],
   },
   {
     feature: '剪贴板历史',
-    deskfuse: ['yes', '跨设备同步，还能搜截图里的字'],
+    deskfuse: ['yes', '同步收藏和列表，支持搜索截图文字'],
     apple: ['no'],
     deskflow: ['no'],
   },
   {
     feature: '文件传输',
-    deskfuse: ['yes', '支持直接拖整个文件夹'],
+    deskfuse: ['yes', '可发送整个文件夹'],
     apple: ['yes', '隔空投送'],
     deskflow: ['no'],
   },
@@ -47,7 +47,7 @@ const rows: Row[] = [
   {
     feature: '远程应用窗口',
     deskfuse: ['yes', '把单个软件拉成手边的独立窗口（Mac 之间）'],
-    apple: ['partial', '屏幕共享只能看一整块屏幕'],
+    apple: ['partial', '可使用屏幕共享'],
     deskflow: ['no'],
   },
   {
@@ -58,7 +58,7 @@ const rows: Row[] = [
   },
   {
     feature: '加密与隐私',
-    deskfuse: ['yes', '局域网端到端加密，不用账号'],
+    deskfuse: ['yes', '配对电脑间加密直连，无需账号'],
     apple: ['yes', '需要登录 Apple 账号'],
     deskflow: ['yes', '可开启加密'],
   },

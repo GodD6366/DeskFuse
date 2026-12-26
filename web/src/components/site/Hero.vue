@@ -24,7 +24,7 @@ const { tag, prerelease } = useDownloads()
     </div>
     <div class="hero__meta">
       <p class="tag">DeskFuse {{ tag }}{{ prerelease ? ' · 预览版' : '' }}</p>
-      <p>macOS 14+ · Windows 11 · 无需注册 · 局域网加密直连</p>
+      <p>macOS 14+ · Windows 11 x64 Beta · 无需注册 · 局域网加密直连</p>
     </div>
   </section>
 </template>

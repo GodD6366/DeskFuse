@@ -1,7 +1,23 @@
-# 源码与发行仓库
+# DeskFuse 源码与许可范围
 
-`GodD6366/DeskFuse` 是公开源码仓库，同时承载 GitHub Release 安装包、Homebrew tap（根目录 `Casks/`）、官网与更新镜像站点（`web/`，由 Pages 发布到 `deskfuse.godd.cc`）和问题反馈。自有代码适用根目录 LICENSE；历史已经公开的版本保留当时授予的许可，第三方许可正文与来源保持不变。
+当前项目采用 [MIT + No Capture 1.1](../LICENSE)（SPDX 标识 `LicenseRef-MITNC-1.1`）。[上游固定版本](https://github.com/the-shop/mitnc/blob/v1.1/LICENSE)中的版权行已替换为项目权利人。NC 指 No Capture。该协议属于 source-available，公开源码但不符合 OSI 开源定义。
 
-原发行仓库 `GodD6366/deskfuse-release` 只保留 v0.7.0 及更早的安装包。过渡版本同时发布到两个仓库后归档，见 [发行指南](RELEASING.md#发行仓库合并过渡)。
+## 如何使用
 
-本地缓存、密钥、签名材料、构建产物和用户数据仍不得提交。具体开发与分发规则见 [原生架构](v2-native/README.md) 和 [发行指南](RELEASING.md)。
+- 非排除方可依约使用、复制、修改、合并、发布、分发、再许可和销售。第 2 条规定了排除条件、例外、文本与数据挖掘保留及权利恢复条件。使用 AI 工具时也应核对第 2 条。
+- 复制或分发时保留版权声明、完整许可、SPDX 标识和要求保留的署名等信息。受覆盖产物继续适用同一协议。准确范围以英文许可全文为准。
+- 名称和图标用于标识软件来源。发布修改版时，请标明实际维护者、修改内容与下载来源，避免让用户误认成官方发行或背书。
+
+## 历史与第三方
+
+许可仅覆盖项目有权按此协议提供的材料。早先版本已授予的权利保持有效。根目录的 [LICENSE-MIT](../LICENSE-MIT) 与 [LICENSE-APACHE](../LICENSE-APACHE) 保留历史文本，不为当前整仓提供任选许可。历史版本以对应提交的许可和授权记录为准。第三方代码、图标、模型和其他素材沿用[各自条款](../THIRD_PARTY_NOTICES.md)。
+
+接受贡献前核对来源、授权与署名。已有外部贡献应核实提交时的许可依据，缺少授权依据时先取得权利人的书面许可，或在发行前移除相关材料。修改根许可文件不会替其他权利人作出授权。
+
+## 发行与反馈
+
+本仓库提供[源码](https://github.com/GodD6366/DeskFuse)、[安装包](https://github.com/GodD6366/DeskFuse/releases)、Homebrew tap 与[问题反馈](../SUPPORT.md)。旧发行仓库仅保留 v0.7.0 及更早版本。参见[贡献指南](../CONTRIBUTING.md)和[发行流程](RELEASING.md)。
+
+## English summary
+
+MITNC-1.1 applies to material the project has authority to license. See the [full terms](../LICENSE) for excluded parties, attribution and distribution obligations. Earlier grants survive. The historical MIT and Apache files are not alternative licenses for the current project. Third-party material retains its own terms. Identify modified builds and their maintainers clearly.
