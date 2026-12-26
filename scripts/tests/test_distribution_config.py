@@ -132,6 +132,17 @@ class DistributionConfigTests(unittest.TestCase):
         casks.mkdir(exist_ok=True)
         (casks / "deskfuse.rb").write_text(f'cask "deskfuse" do\n  version "{version}"\nend\n')
 
+    def test_offline_feed_contains_only_releases_with_supported_installers(self):
+        root = Path(__file__).resolve().parents[2]
+        config = json.loads((root / "config/distribution.json").read_text())
+        installers = set(config["assets"].values())
+        feed = json.loads((root / "web/public/api/releases.json").read_text())
+        self.assertTrue(feed)
+        for release in feed:
+            with self.subTest(tag=release["tag_name"]):
+                self.assertTrue(any(asset["name"] in installers and asset["state"] == "uploaded"
+                                    for asset in release["assets"]))
+
     def test_website_fallback_tracks_published_cask_during_release_preparation(self):
         self.write_cask("0.4.5")
         (self.root / "release.json").write_text(json.dumps({"version": "1.0.0"}))
