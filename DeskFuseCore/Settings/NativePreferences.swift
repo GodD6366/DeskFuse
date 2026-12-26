@@ -80,6 +80,8 @@ public struct NativePreferences: Codable, Equatable, Sendable {
     public var keepAwakeAlways = false
     public var keepAwakeManualDuration: NativeKeepAwakeDuration = .thirtyMinutes
     public var disabledFeatures: [NativeFeature] = []
+    // Older profiles wrote an empty disabled list even when the user never chose workflows.
+    private var hasWorkflowPreference = false
     /// Local controller intent for keyboard/mouse sharing (independent of per-Wi-Fi overrides).
     public var inputControllerEnabled = false
     /// Unix millisecond timestamp when this Mac was last explicitly claimed as input controller.
@@ -89,6 +91,16 @@ public struct NativePreferences: Codable, Equatable, Sendable {
     /// Whether the first-launch permission setup flow has been completed or skipped.
     public var permissionOnboardingCompleted = false
     public init() {}
+
+    /// Apply device defaults at the settings boundary, including for legacy and migrated profiles.
+    fileprivate var applyingFeatureDefaults: Self {
+        guard !hasWorkflowPreference else { return self }
+        var value = self
+        value.setFeature(.workflows, enabled: false)
+        return value
+    }
+
+    public static let appDefaults = NativePreferences().applyingFeatureDefaults
 
     public func isFeatureEnabled(_ feature: NativeFeature) -> Bool {
         !disabledFeatures.contains(feature)
@@ -112,6 +124,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
     }
 
     public mutating func setFeature(_ feature: NativeFeature, enabled: Bool) {
+        if feature == .workflows { hasWorkflowPreference = true }
         if enabled {
             disabledFeatures.removeAll { $0 == feature }
         } else if !disabledFeatures.contains(feature) {
@@ -206,7 +219,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         case keepAwakeDuringInput, keepAwakeAlways, keepAwakeManualDuration
         case historyEntries, historyPayloadBytes, historyUnlimitedCapacity, clipboardSyncBufferBytes, clipboardSyncBufferUnlimited, transferPayloadBytes, screenLayouts, screenIncludedPeers, screenIncludedPeersByScene, networkInterfaceName, peerConnections, automaticPeerReconnect, automaticPeerUpdate, defaultMainTransport, lanWebEnabled, aiMcpEnabled, aiMcpPort, hideDockIcon, appearance, disabledFeatures
         case inputControllerEnabled, inputControllerClaimedAtMs, inputWifiControllerRules
-        case permissionOnboardingCompleted
+        case permissionOnboardingCompleted, hasWorkflowPreference
     }
     private enum LegacyAICodingKeys: String, CodingKey {
         case aiCliEnabled
@@ -249,6 +262,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         keepAwakeAlways = try values.decodeIfPresent(Bool.self, forKey: .keepAwakeAlways) ?? false
         keepAwakeManualDuration = try values.decodeIfPresent(NativeKeepAwakeDuration.self, forKey: .keepAwakeManualDuration) ?? .thirtyMinutes
         disabledFeatures = try values.decodeIfPresent([NativeFeature].self, forKey: .disabledFeatures) ?? []
+        hasWorkflowPreference = try values.decodeIfPresent(Bool.self, forKey: .hasWorkflowPreference) ?? false
         inputControllerEnabled = try values.decodeIfPresent(Bool.self, forKey: .inputControllerEnabled) ?? false
         inputControllerClaimedAtMs = try values.decodeIfPresent(UInt64.self, forKey: .inputControllerClaimedAtMs)
         inputWifiControllerRules = try values.decodeIfPresent([String: String].self, forKey: .inputWifiControllerRules) ?? [:]
@@ -334,7 +348,7 @@ public actor NativePreferencesStore {
     }
     public func load(requiringPersisted: Bool = false) throws -> NativePreferences {
         let directory = try opened()
-        if !requiringPersisted, try !directory.exists("preferences.json") { return NativePreferences() }
+        if !requiringPersisted, try !directory.exists("preferences.json") { return .appDefaults }
         return try Self.decodePersisted(from: directory)
     }
     static func readPersisted(at url: URL) throws -> NativePreferences {
@@ -343,7 +357,7 @@ public actor NativePreferencesStore {
         return try decodePersisted(from: directory)
     }
     private static func decodePersisted(from directory: TransferDirectory) throws -> NativePreferences {
-        try JSONDecoder().decode(NativePreferences.self, from: directory.read("preferences.json", maximum: 128 * 1024)).validated()
+        try JSONDecoder().decode(NativePreferences.self, from: directory.read("preferences.json", maximum: 128 * 1024)).validated().applyingFeatureDefaults
     }
     public func save(_ value: NativePreferences) throws {
         let value = try value.validated(), directory = try opened()

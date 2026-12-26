@@ -410,7 +410,7 @@ internal sealed class FileShelfWindow : Window
         AppWindow.MoveAndResize(new RectInt32(x, y, width, height));
     }
 
-    private static uint MonitorDpiForPoint(PointInt32 point)
+    internal static uint MonitorDpiForPoint(PointInt32 point)
     {
         if (GetDpiForMonitor(MonitorFromPoint(point, 2), 0, out uint monitorDpi, out _) == 0 && monitorDpi > 0)
             return monitorDpi;

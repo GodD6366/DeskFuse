@@ -148,7 +148,7 @@ struct SettingsPageView: View {
             )
             DFDivider()
             DFToggleRow("文件暂存抽屉", detail: prefs.isFeatureEnabled(.files)
-                        ? "拖动文件时晃动鼠标即可打开。" : "局域网传输已关闭，可在功能管理中开启。", isOn: Binding(
+                        ? "拖住文件或文件夹，快速左右晃动鼠标 3 个来回即可打开。" : "局域网传输已关闭，可在功能管理中开启。", isOn: Binding(
                 get: { runtime.preferences.fileShelfEnabled },
                 set: { enabled in runtime.updatePreferences { $0.fileShelfEnabled = enabled } }
             ))
@@ -174,6 +174,10 @@ struct SettingsPageView: View {
                 HStack(spacing: DFSpace.m) {
                     DFIcon(feature.icon, size: 15).dfSecondaryText().frame(width: 20)
                     Text(feature.title).font(DFType.body)
+                    if feature == .workflows {
+                        Text("关闭后保留配置，再次开启会恢复已启用的自动规则")
+                            .font(DFType.caption).dfSecondaryText()
+                    }
                     if feature.isBeta { DFBadge(text: "Beta", tone: .beta) }
                     Spacer(minLength: DFSpace.m)
                     Toggle(feature.title, isOn: Binding(

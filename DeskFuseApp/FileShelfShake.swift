@@ -1,10 +1,15 @@
 import AppKit
 
 struct FileShelfShake {
+    private static let requiredStrokes = 3 * 2 // Out and back per shake.
+    private static let minimumTravel: CGFloat = 24
+    private static let maximumGap: TimeInterval = 0.25
+    private static let gestureWindow: TimeInterval = 0.8
+
     private var originCount: Int?
     private var extreme: CGFloat?
     private var direction = 0
-    private var turns: [TimeInterval] = []
+    private var strokes: [TimeInterval] = []
 
     mutating func begin(pasteboardCount: Int) {
         self = Self()
@@ -14,17 +19,19 @@ struct FileShelfShake {
     mutating func sample(x: CGFloat, time: TimeInterval, pasteboardCount: Int, hasFiles: @autoclosure () -> Bool) -> Bool {
         guard let originCount, pasteboardCount != originCount else { return false }
         guard let extreme else { self.extreme = x; return false }
+        if let last = strokes.last, time - last > Self.maximumGap {
+            strokes.removeAll(keepingCapacity: true)
+            direction = 0
+        }
         let movement = x - extreme
         let sign = movement > 0 ? 1 : -1
         if direction == sign { self.extreme = x; return false }
-        guard abs(movement) >= 8 else { return false }
-        if direction != 0 {
-            turns.removeAll { time - $0 > 0.8 }
-            turns.append(time)
-        }
+        guard abs(movement) >= Self.minimumTravel else { return false }
         direction = sign
         self.extreme = x
-        guard turns.count >= 3 else { return false }
+        strokes.removeAll { time - $0 > Self.gestureWindow }
+        strokes.append(time)
+        guard strokes.count >= Self.requiredStrokes else { return false }
         self = Self()
         return hasFiles()
     }

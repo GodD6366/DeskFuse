@@ -26,7 +26,7 @@ struct WorkflowAutoRunCard: View {
                 DFSectionLabel("自动运行", icon: .sparkle)
                 Spacer()
                 if automation.saving { ProgressView().controlSize(.small) }
-                if let notice = automation.notice, !automation.saving {
+                if let notice = automation.notice, !automation.saving, automation.error == nil {
                     Text(notice).font(DFType.caption).foregroundStyle(DFPalette.success)
                 }
             }
@@ -57,13 +57,20 @@ struct WorkflowAutoRunCard: View {
                 DFNotice(tone: .warning,
                          title: "快捷键没有注册成功",
                          message: "\(failure.hotKey.displayName)：\(failureText(failure))。换一组组合键即可。")
+            } else if automation.error != nil {
+                DFNotice(tone: .warning, title: "自动规则遇到问题",
+                         actionTitle: "查看详情", action: onOpenAdvanced, onDismiss: { automation.error = nil })
+            } else if mode != .manual, !automation.isStarted, !automation.refreshing {
+                DFNotice(tone: .warning, title: "自动规则已暂停",
+                         message: "在「高级规则」中启用后，自动触发才会生效。",
+                         actionTitle: "高级规则", action: onOpenAdvanced)
             }
             if isDirty {
                 Text("工作流有未保存的修改，保存后再调整自动运行。")
                     .font(DFType.caption)
                     .foregroundStyle(DFPalette.warning)
-            } else if !definition.enabled, mode != .manual {
-                Text("这个工作流已停用，自动触发时不会执行。")
+            } else if !definition.enabled {
+                Text("这个工作流已停用。打开右上角的「启用」开关后即可设置自动运行。")
                     .font(DFType.caption)
                     .foregroundStyle(DFPalette.warning)
             }
@@ -208,7 +215,7 @@ struct WorkflowAutoRunCard: View {
     }
 
     private var canEdit: Bool {
-        !isDirty && !automation.saving && automation.controller != nil
+        definition.enabled && !isDirty && !automation.saving && !automation.refreshing && automation.hasLoadedDocument
     }
 
     private var cooldownSeconds: Int {

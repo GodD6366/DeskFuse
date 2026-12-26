@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.ComTypes;
 using Microsoft.UI.Dispatching;
@@ -17,6 +18,11 @@ public interface IShelfDropTarget
 
 internal sealed class ShelfDragShakeMonitor : IDisposable
 {
+    private const int RequiredStrokes = 3 * 2; // Out and back per shake.
+    private const int MinimumTravelDip = 24;
+    private const int MaximumGapMs = 250;
+    private const int GestureWindowMs = 800;
+
     private readonly DispatcherQueueTimer timer;
     private readonly DispatcherQueue dispatcher;
     private readonly Action reveal;
@@ -25,8 +31,9 @@ internal sealed class ShelfDragShakeMonitor : IDisposable
     private nint probe;
     private readonly bool oleInitialized;
     private bool held, fired, probing;
-    private long started, hideAt;
-    private int extreme, direction, reversals;
+    private long hideAt;
+    private int extreme, direction;
+    private readonly List<long> strokes = new(RequiredStrokes);
 
     internal ShelfDragShakeMonitor(DispatcherQueue dispatcher, Action reveal, Func<bool> draggingFromShelf)
     {
@@ -45,31 +52,42 @@ internal sealed class ShelfDragShakeMonitor : IDisposable
     {
         long now = Environment.TickCount64;
         bool down = (GetAsyncKeyState(1) & 0x8000) != 0;
-        if (probing && (!down || now >= hideAt))
-        {
-            HideProbe(); fired = false; direction = reversals = 0; started = 0;
-        }
         if (!down || draggingFromShelf())
         {
+            if (probing) HideProbe();
             if (held) timer.Interval = TimeSpan.FromMilliseconds(90);
             held = fired = false;
             return;
         }
-        if (fired || !GetCursorPos(out var point)) return;
-        if (!held || now - started > 800)
+        if (probing && now >= hideAt)
         {
-            if (!held) timer.Interval = TimeSpan.FromMilliseconds(16);
-            held = true; started = now; extreme = point.X; direction = reversals = 0;
+            HideProbe();
+            held = fired = false;
+        }
+        if (fired || !GetCursorPos(out var point)) return;
+        if (!held)
+        {
+            timer.Interval = TimeSpan.FromMilliseconds(16);
+            held = true; extreme = point.X; direction = 0;
+            strokes.Clear();
             return;
+        }
+        if (strokes.Count > 0 && now - strokes[^1] > MaximumGapMs)
+        {
+            strokes.Clear();
+            direction = 0;
         }
         int delta = point.X - extreme;
         int sign = Math.Sign(delta);
         if (sign == direction) { extreme = point.X; return; }
-        if (Math.Abs(delta) < 8) return;
+        int travel = Math.Abs(delta);
+        if (travel < MinimumTravelDip) return;
+        if (travel < MinimumTravelDip * FileShelfWindow.MonitorDpiForPoint(point) / 96.0) return;
         extreme = point.X;
-        if (direction != 0) reversals++;
         direction = sign;
-        if (reversals < 3) return;
+        while (strokes.Count > 0 && now - strokes[0] > GestureWindowMs) strokes.RemoveAt(0);
+        strokes.Add(now);
+        if (strokes.Count < RequiredStrokes) return;
         fired = true;
         if (probe == 0)
         {

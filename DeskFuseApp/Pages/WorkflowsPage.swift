@@ -2,6 +2,7 @@ import AppKit
 import DeskFuseAppSupport
 import DeskFuseCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct WorkflowsPageView: View {
     @ObservedObject var runtime: AppRuntime
@@ -10,6 +11,8 @@ struct WorkflowsPageView: View {
     @State private var editingStep: StepEditor?
     @State private var shortcutStep: Int?
     @State private var workflowQuery = ""
+    @State private var loadingLibrary = true
+    @State private var choosingTemplate = false
     @State private var pendingDeletion: WorkflowDefinition?
     @State private var showingAutomation = false
     @State private var hoveredWorkflowID: AnyHashable?
@@ -18,8 +21,17 @@ struct WorkflowsPageView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Group {
-            if model.definitions.isEmpty, !model.loading {
+        ZStack {
+            if let error = runtime.startupError {
+                DFEmptyState(icon: .alert, title: "本机数据未能打开", message: error,
+                             actionTitle: "重试", action: { runtime.start() },
+                             secondaryTitle: "反馈问题", secondaryAction: { DeskFuseSupport.feedback(error: error) })
+            } else if !runtime.workflowReady, let error = runtime.workflowError {
+                DFEmptyState(icon: .workflow, title: "无法打开工作流", message: error,
+                             actionTitle: "重试", action: { runtime.retryWorkflows() })
+            } else if !runtime.workflowReady || loadingLibrary || (model.loading && model.definitions.isEmpty) {
+                ProgressView("正在读取工作流…")
+            } else if model.definitions.isEmpty {
                 emptyLibrary
             } else {
                 HStack(spacing: 0) {
@@ -32,13 +44,13 @@ struct WorkflowsPageView: View {
                 }
             }
         }
-        .task {
-            await model.load()
-            await model.loadShortcuts()
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: runtime.workflowReady) {
+            loadingLibrary = true
             guard runtime.workflowReady else { return }
-            automation.bind()
+            await model.load(preserveDraft: true)
+            guard !Task.isCancelled else { return }
+            loadingLibrary = false
             await automation.refresh()
         }
         .onChange(of: model.selection) { _, _ in
@@ -77,19 +89,31 @@ struct WorkflowsPageView: View {
         }
     }
 
-    private var emptyLibrary: some View {
-        DFEmptyState(icon: .workflow, title: model.error == nil ? "新建第一个工作流" : "工作流暂不可用",
-                     message: model.error ?? "选择剪贴板或文件作为输入，按顺序处理，再保留、复制或粘贴结果。",
-                     actionTitle: model.error == nil ? "新建工作流" : "重新读取",
-                     action: {
-                         Task {
-                             if model.error != nil { await model.load() }
-                             else { await model.createWorkflow() }
-                         }
-                     },
-                     secondaryTitle: "高级规则",
-                     secondaryAction: { showingAutomation = true })
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+    @ViewBuilder private var emptyLibrary: some View {
+        if let error = model.error {
+            DFEmptyState(icon: .workflow, title: "工作流操作未完成", message: error,
+                         actionTitle: "重新读取", action: { Task { await model.load() } })
+        } else {
+            DFEmptyState(icon: .workflow, title: "新建第一个工作流",
+                         message: "用模板清理文字、压缩图片或打包文件，也可以从空白开始。创建后点「运行一次」查看结果。",
+                         actionTitle: "从模板或空白创建…", action: { choosingTemplate = true },
+                         secondaryTitle: "高级规则",
+                         secondaryAction: { showingAutomation = true })
+                .disabled(model.saving)
+                .confirmationDialog("选择工作流模板", isPresented: $choosingTemplate, titleVisibility: .visible) {
+                    templateChoices
+                    Button("取消", role: .cancel) {}
+                }
+        }
+    }
+
+    private var templateChoices: some View {
+        ForEach(WorkflowTemplate.allCases) { template in
+            Button(template.title) {
+                workflowQuery = ""
+                Task { await model.createWorkflow(template: template) }
+            }
+        }
     }
 
     private var matchingWorkflows: [WorkflowDefinition] {
@@ -104,12 +128,7 @@ struct WorkflowsPageView: View {
             HStack(spacing: DFSpace.s) {
                 DFGlassSearchField(placeholder: "搜索工作流", text: $workflowQuery, shortcut: nil, height: 30)
                 Menu {
-                    ForEach(WorkflowTemplate.allCases) { template in
-                        Button(template.title) {
-                            workflowQuery = ""
-                            Task { await model.createWorkflow(template: template) }
-                        }
-                    }
+                    templateChoices
                 } label: {
                     DFIcon(.plus, size: 14)
                         .frame(width: 28, height: 28)
@@ -324,7 +343,7 @@ struct WorkflowsPageView: View {
                 .disabled(!model.isDirty || model.saving || model.running)
                 Toggle("启用", isOn: Binding(
                     get: { model.draft?.enabled ?? false },
-                    set: { value in model.mutateDraft { $0.enabled = value } }
+                    set: { value in Task { await model.setEnabled(value) } }
                 ))
                 .toggleStyle(.switch)
                 .controlSize(.small)
@@ -336,7 +355,7 @@ struct WorkflowsPageView: View {
                     }
                     Spacer()
                     if !model.conflicts.isEmpty {
-                        DFStatusPill(text: "\(model.conflicts.count) 个快捷键冲突", tone: .warning)
+                        DFStatusPill(text: "\(model.conflicts.count) 个同步冲突", tone: .warning)
                     }
                 }
             }
@@ -350,10 +369,11 @@ struct WorkflowsPageView: View {
                 DFSectionLabel("步骤", icon: .workflow)
                 Spacer()
                 Menu {
-                    ForEach(WorkflowStepKind.allCases.filter { $0 != .copy && $0 != .paste }, id: \.self) { kind in
+                    ForEach(WorkflowPresentation.processingStepKinds, id: \.self) { kind in
                         Button(WorkflowPresentation.stepKind(kind)) {
                             Task { await model.addStep(kind) }
                         }
+                        .disabled(!WorkflowPresentation.isStepCompatible(kind, with: draft.processingOutputType))
                     }
                 } label: {
                     HStack(spacing: 5) {
@@ -375,7 +395,7 @@ struct WorkflowsPageView: View {
                 .buttonStyle(.plain)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .disabled(model.running)
+                .disabled(model.running || draft.steps.count >= WorkflowLimits.maximumStepCount)
             }
             VStack(alignment: .leading, spacing: 0) {
                 inputRow
@@ -434,7 +454,7 @@ struct WorkflowsPageView: View {
             }
             Spacer(minLength: DFSpace.s)
             if step.kind == .systemShortcut {
-                Button("绑定快捷键…") { shortcutStep = index }
+                Button("绑定快捷指令…") { shortcutStep = index }
                     .buttonStyle(.df(.plain, compact: true))
             }
             Button {
@@ -458,10 +478,11 @@ struct WorkflowsPageView: View {
             Menu {
                 Button("编辑…") { editingStep = StepEditor(index: index, step: step) }
                 if step.kind == .systemShortcut {
-                    Button("绑定快捷键…") { shortcutStep = index }
+                    Button("绑定快捷指令…") { shortcutStep = index }
                 }
                 Divider()
                 Button("删除", role: .destructive) { Task { await model.removeStep(at: index) } }
+                    .disabled(model.draft?.steps.count == 1)
             } label: {
                 DFIcon(.ellipsis, size: 14)
                     .dfSecondaryText()
@@ -549,16 +570,25 @@ struct WorkflowsPageView: View {
 
     private func shortcutName(_ step: WorkflowStep) -> String {
         if let binding = model.binding(for: step.shortcutID) { return binding.name }
-        return step.shortcutName.isEmpty ? "尚未绑定" : step.shortcutName
+        return step.shortcutName.isEmpty ? "尚未绑定" : "\(step.shortcutName)（本机未绑定）"
+    }
+
+    private var inputOptions: [(value: WorkflowInputMode, title: String)] {
+        WorkflowInputMode.allCases.map { mode in
+            (mode, mode == .files && model.draft?.inputType == .image ? "图片文件" : mode.title)
+        }
     }
 
     private func runBar(showResult: @escaping () -> Void) -> some View {
         VStack(alignment: .leading, spacing: DFSpace.s) {
             HStack(spacing: DFSpace.s) {
-                DFSegmented(options: WorkflowInputMode.allCases.map { (value: $0, title: $0.title) },
-                            selection: $model.inputMode)
-                    .frame(width: 210)
-                    .disabled(model.running)
+                if model.draft?.inputType == .text {
+                    Text("当前剪贴板 · 文字").font(DFType.bodyMedium)
+                } else {
+                    DFSegmented(options: inputOptions, selection: $model.inputMode)
+                        .frame(width: 210)
+                        .disabled(model.running)
+                }
                 if model.inputMode == .files {
                     Button(model.inputFiles.isEmpty ? "选择文件…" : "已选 \(model.inputFiles.count) 项…") { chooseFiles() }
                         .buttonStyle(.df(.secondary, compact: true))
@@ -594,9 +624,18 @@ struct WorkflowsPageView: View {
         if model.saving { return "正在保存工作流…" }
         if !runtime.workflowReady { return "正在等待工作流服务就绪。" }
         if model.draft?.enabled == false { return "打开右上角的「启用」开关后即可运行。" }
-        if model.inputMode == .files, model.inputFiles.isEmpty { return "选择一个或多个文件或文件夹后即可运行。" }
+        if model.hasUnboundShortcut { return "请先在步骤中绑定本机快捷指令。" }
+        if model.inputMode == .files, model.inputFiles.isEmpty {
+            return model.draft?.inputType == .image ? "请选择一张图片。" : "请选择一个或多个文件或文件夹。"
+        }
         if model.isDirty { return "运行前会先保存当前修改。" }
-        return "只处理本次输入，不会持续监听。"
+        if model.inputMode == .files { return "本次只处理选中的文件或文件夹。" }
+        switch model.draft?.inputType {
+        case .text: return "先复制一段文字，再点「运行一次」。"
+        case .image: return "先复制一张图片，或切换到文件输入。"
+        case .files: return "先在访达中复制文件或文件夹。"
+        default: return "先复制文字、图片或文件，再点「运行一次」。"
+        }
     }
 
     @ViewBuilder
@@ -611,9 +650,13 @@ struct WorkflowsPageView: View {
                     HStack {
                         Text("结果").font(DFType.bodyMedium)
                         Spacer()
-                        Button("复制文字") {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(model.lastResultText, forType: .string)
+                        Button(model.lastResultTextTruncated ? "复制预览" : "复制文字") {
+                            do {
+                                try runtime.copyRecognizedText(model.lastResultText)
+                                model.notice = model.lastResultTextTruncated ? "已复制预览文字" : "已复制文字"
+                            } catch {
+                                model.error = "未能复制结果，请重试。"
+                            }
                         }
                         .buttonStyle(.df(.secondary, compact: true))
                     }
@@ -623,7 +666,7 @@ struct WorkflowsPageView: View {
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if model.lastResultTextTruncated {
-                        Text("仅显示前 4,000 个字符，复制文字也只包含这部分。").font(DFType.caption).dfSecondaryText()
+                        Text("预览仅包含前 4,000 个字符。").font(DFType.caption).dfSecondaryText()
                     }
                 }
                 .padding(DFMetrics.cardPadding)
@@ -655,18 +698,27 @@ struct WorkflowsPageView: View {
     private func chooseFiles() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = true
+        let imageOnly = model.draft?.inputType == .image
+        panel.canChooseDirectories = !imageOnly
+        panel.allowsMultipleSelection = !imageOnly
+        if imageOnly { panel.allowedContentTypes = [.image] }
         guard panel.runModal() == .OK else { return }
         model.inputFiles = panel.urls
     }
 
     private func shortcutSheet(_ index: Int) -> some View {
         VStack(alignment: .leading, spacing: DFSpace.m) {
-            Text("绑定快捷键").font(DFType.title)
-            Text("快捷键只保存在本机，不会随工作流同步到其他 Mac。")
+            Text("绑定系统快捷指令").font(DFType.title)
+            Text("选择要执行的快捷指令。绑定只保存在本机，其他 Mac 需单独绑定。")
                 .font(DFType.detail).dfSecondaryText()
             ScrollView {
+                if model.loadingShortcuts {
+                    ProgressView("正在读取快捷指令…")
+                } else if model.shortcutOptions.isEmpty {
+                    DFEmptyState(icon: .command, title: "没有可用的快捷指令",
+                                 message: model.shortcutError ?? "在「快捷指令」应用中新建指令后，重新读取。",
+                                 actionTitle: "重新读取", action: { Task { await model.loadShortcuts() } })
+                }
                 VStack(spacing: 0) {
                     ForEach(model.shortcutOptions, id: \.identifier) { option in
                         Button {
@@ -702,6 +754,7 @@ struct WorkflowsPageView: View {
         }
         .padding(DFSpace.xl)
         .frame(width: 440)
+        .task { await model.loadShortcuts() }
     }
 }
 
@@ -740,7 +793,7 @@ private struct WorkflowStepSheet: View {
             case .resize:
                 optionalUIntField("最长边", value: $step.maxEdge, unit: "px")
                 optionalUIntField("缩放比例", value: $step.scalePercent, unit: "%")
-                Text("两项都留空会按最长边 2048px 处理。")
+                Text("只填一项。最长边为 1–16,384 px，缩放比例为 1–100%。")
                     .font(DFType.caption).dfSecondaryText()
             case .convert:
                 DFMenuPicker(accessibilityLabel: "输出格式",
@@ -778,7 +831,7 @@ private struct WorkflowStepSheet: View {
 
     private var description: String {
         switch step.kind {
-        case .systemShortcut: "这一步会触发一个已绑定的系统快捷键；快捷键在本机单独绑定。"
+        case .systemShortcut: "这一步会执行本机绑定的系统快捷指令。"
         case .textTrim: "去掉文字首尾的空白和换行，不需要额外参数。"
         case .zip: "把输入文件打包成一个 ZIP。"
         case .copy: "把结果写入剪贴板，结束流水线。"
