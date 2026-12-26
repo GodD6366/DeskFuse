@@ -172,19 +172,21 @@ def inventory(directory: Path, commit: str, include_windows: bool = True,
             }
         else:
             manifest_path = directory / f"{name}.manifest.json"
-            authenticode = "unknown"
-            if manifest_path.is_file():
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-                if (manifest.get("target") != target
-                        or manifest.get("installer_sha256") != checksum(directory / name)
-                        or any(manifest.get(key) != value for key, value in release.items())):
-                    raise ValueError("Windows installer manifest conflicts with asset")
-                authenticode = manifest.get("authenticode", "unknown")
-                # The Windows payload is published unsigned until there is a
-                # code-signing certificate; the manifest has to say so instead of
-                # claiming a signature that smart-screen cannot verify.
-                if manifest.get("release_signed") is not (authenticode == "Valid"):
-                    raise ValueError("Windows installer signing claim conflicts with Authenticode")
+            if not manifest_path.is_file():
+                raise ValueError("Windows installer manifest is required")
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+            if (manifest.get("target") != target
+                    or manifest.get("installer_sha256") != checksum(directory / name)
+                    or any(manifest.get(key) != value for key, value in release.items())):
+                raise ValueError("Windows installer manifest conflicts with asset")
+            authenticode = manifest.get("authenticode")
+            if authenticode not in ("Valid", "NotSigned"):
+                raise ValueError("Windows installer Authenticode validation failed")
+            # The Windows payload is published unsigned until there is a
+            # code-signing certificate; the manifest has to say so instead of
+            # claiming a signature that smart-screen cannot verify.
+            if manifest.get("release_signed") is not (authenticode == "Valid"):
+                raise ValueError("Windows installer signing claim conflicts with Authenticode")
             target_info = {
                 "asset": name,
                 "target": target,

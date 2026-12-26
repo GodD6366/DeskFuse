@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { stagePublicWithFeed } from '../scripts/update-feed.mjs'
-import { parseSha256Sums, selectKeysToPrune } from '../scripts/sync-r2-release.mjs'
+import { parseSha256Sums, requireInstallerChecksums, selectKeysToPrune } from '../scripts/sync-r2-release.mjs'
 import worker from '../worker/index.ts'
 
 function createMockEnv({ objects = new Map(), releases = [] } = {}) {
@@ -284,6 +284,15 @@ test('records brew_copy event via POST /api/event and rejects oversized or unkno
     ctx,
   )
   assert.equal(huge.status, 413)
+})
+
+test('installer mirrors require one checksum per selected asset', () => {
+  const entry = 'a'.repeat(64) + '  DeskFuse-arm64.dmg'
+  const assets = [{ name: 'DeskFuse-arm64.dmg' }]
+  assert.throws(() => requireInstallerChecksums(assets, new Map()), /Missing/)
+  assert.throws(() => parseSha256Sums(entry + '\n' + entry), /duplicate/)
+  assert.throws(() => parseSha256Sums('bad  DeskFuse-arm64.dmg'), /Invalid/)
+  requireInstallerChecksums(assets, parseSha256Sums(entry))
 })
 
 test('sync-r2-release helpers parse SHA256SUMS and prune only older release prefixes', () => {

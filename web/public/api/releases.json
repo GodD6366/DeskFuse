@@ -1,60 +1,388 @@
 [
   {
-    "tag_name": "v0.8.0",
-    "name": "DeskFuse v0.8.0 (prerelease)",
+    "tag_name": "v0.14.9",
+    "name": "DeskFuse v0.14.9 (prerelease)",
     "draft": false,
     "prerelease": true,
-    "published_at": "2026-11-03T19:50:18Z",
-    "created_at": "2026-11-03T18:42:45Z",
-    "html_url": "https://github.com/GodD6366/DeskFuse/releases/tag/v0.8.0",
+    "published_at": "2026-12-21T06:35:47Z",
+    "created_at": "2026-12-21T06:27:31Z",
+    "html_url": "https://github.com/GodD6366/DeskFuse/releases/tag/v0.14.9",
+    "body": "macOS 14+ · Apple Silicon (arm64) and Intel (x86_64)\n\nWebsite download: open the app zip and follow the install window. Homebrew also installs the app zip. An installed Developer ID build replaces itself from `DeskFuse-0.14.9-arm64.zip` and does not show that window. Already shipped clients only recognize the DMG, so this release still includes it.\n\n**Developer ID signed and notarized.** Gatekeeper should accept the stapled app and DMG; do not disable SIP.\n\nSource: `ddf608b424af1923a1eb4f4d4bfccb6ab8d167fd` · Build: `701` · Release ID: `1195e5ca-c8db-47bd-b803-445bb2dc00d6`\n\nBuild/package checks do not establish Finder paste, drag-out, native input permissions or physical two-device acceptance. The app zip is not a LAN-signed manifest.\n\n— 2026-12-21 · Mac 本机滚轮平滑对齐\n\n- macOS 本机滚轮平滑改用按屏幕刷新推进的插值与滤波，对齐 Mos 4.4.1 默认的滚动曲线、滚动边界与 Chrome 收尾行为，保留原有跨屏位移规则。\n- 补充 Mos 参考项目来源声明。",
     "assets": [
       {
         "name": "build-info.json",
-        "size": 1303,
+        "size": 1581,
+        "download_count": 111,
         "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.8.0/build-info.json",
-        "sha256": "d97854605ba26eb03ed47d02ee9d4141139fd333df2292fc5a245dd8ce6f72a0"
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.14.9/build-info.json",
+        "sha256": "eea4923e4215197f3520538b6d94ce356c121d9332eb15e252231527c99caf01"
       },
       {
-        "name": "DeskFuse-arm64-update.zip",
-        "size": 36911842,
+        "name": "DeskFuse-0.14.9-arm64.zip",
+        "size": 36731740,
+        "download_count": 9,
         "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.8.0/DeskFuse-arm64-update.zip",
-        "sha256": "260f12da7e8a0a81be570c80d044d0a9b4ddf20361cf27fce18d10fda5605c1b"
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.14.9/DeskFuse-0.14.9-arm64.zip",
+        "sha256": "da81f37d094dbba510591940e864d39e8279999356d0038aca0b6ddc77385ffd"
+      },
+      {
+        "name": "DeskFuse-0.14.9-x86_64.zip",
+        "size": 39968881,
+        "download_count": 2,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.14.9/DeskFuse-0.14.9-x86_64.zip",
+        "sha256": "47dbbb2c85890d9ed11e49c9ed6a12cd88618bae27962127c9db78e2b839d2e2"
       },
       {
         "name": "DeskFuse-arm64.dmg",
-        "size": 40906054,
+        "size": 40392013,
+        "download_count": 2,
         "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.8.0/DeskFuse-arm64.dmg",
-        "sha256": "bff4e84c0f20f50dab8e65100d39dd1a84a162db3a47a6175bfdb78dc8c1ddd8"
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.14.9/DeskFuse-arm64.dmg",
+        "sha256": "acf5c8e06df0c411fe4c0956eb8ac5bc56677b3bdc97ba02fbbfaecc90495b3c"
       },
       {
-        "name": "DeskFuse-x86_64-update.zip",
-        "size": 39648054,
+        "name": "DeskFuse-windows-x64-setup.exe",
+        "size": 84298802,
+        "download_count": 3,
         "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.8.0/DeskFuse-x86_64-update.zip",
-        "sha256": "84ce0b9edb58b7b5e814a98838b84f5f2f2d029860f423e4370c863bed900e2e"
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.14.9/DeskFuse-windows-x64-setup.exe",
+        "sha256": "4fe6aec596a493c3c6f96235121abdda1ad9f060ea7ef7bee796896767b2302b"
       },
       {
         "name": "DeskFuse-x86_64.dmg",
-        "size": 44173470,
+        "size": 44326556,
+        "download_count": 2,
         "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.8.0/DeskFuse-x86_64.dmg",
-        "sha256": "2fd555397ac77493a2e80b9e28d8575a54d9b40ac9e67fd482e874289a39b101"
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.14.9/DeskFuse-x86_64.dmg",
+        "sha256": "03baaaf0129e268dbad024fdf05ce4935eeee91a312e792102681361b6427c99"
       },
       {
         "name": "release.json",
-        "size": 103,
+        "size": 105,
+        "download_count": 110,
         "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.8.0/release.json",
-        "sha256": "6eb96bae0d40a70e36d10971ad01667f6e4c5ce0add70de310097601770f475a"
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.14.9/release.json",
+        "sha256": "36ce79b61a45b7b03b6ea4294fc524f044985c0d003a9450cb6813659756b996"
+      },
+      {
+        "name": "SHA256SUMS",
+        "size": 614,
+        "download_count": 120,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.14.9/SHA256SUMS"
+      }
+    ]
+  },
+  {
+    "tag_name": "v0.13.9",
+    "name": "DeskFuse v0.13.9 (prerelease)",
+    "draft": false,
+    "prerelease": true,
+    "published_at": "2026-12-12T11:13:13Z",
+    "created_at": "2026-12-12T10:56:01Z",
+    "html_url": "https://github.com/GodD6366/DeskFuse/releases/tag/v0.13.9",
+    "body": "macOS 14+ · Apple Silicon (arm64) and Intel (x86_64)\n\nWebsite download: open the app zip and follow the install window. Homebrew also installs the app zip. An installed Developer ID build replaces itself from `DeskFuse-0.13.9-arm64.zip` and does not show that window. Already shipped clients only recognize the DMG, so this release still includes it.\n\n**Developer ID signed and notarized.** Gatekeeper should accept the stapled app and DMG; do not disable SIP.\n\nSource: `de5bbc34a590744e33a2a3f2bf27a19783c1bcd3` · Build: `641` · Release ID: `d912be82-bca1-453a-9df4-ca86b4046911`\n\nBuild/package checks do not establish Finder paste, drag-out, native input permissions or physical two-device acceptance. The app zip is not a LAN-signed manifest.\n\n— 2026-12-12 · 剪贴板重复复制与屏幕添加修复\n\n- 修复 Mac 与 Windows 之间复制图片后剪贴板历史反复出现同一张图的问题：接收端现在只接收一次，不再把刚收到的内容当成新复制继续转发给其他设备。\n- 修复在 Mac 上添加 Windows 电脑后，键鼠共享页看不到对方屏幕的问题：首次配对会自动加入屏幕排布；已配对但未加入的设备会直接显示“加入”入口，收到屏幕信息后立即出现在画布中。\n- 剪贴板历史新增按时间清理：可选择清理最近 1 天、7 天或 30 天内的记录，收藏、已命名、已加入列表、正在使用以及需要跨设备同步的记录都会保留。Mac 与 Windows 同步支持。\n- Windows 删除受保护记录时，会明确说明将同时清除收藏、名称或列表关系。",
+    "assets": [
+      {
+        "name": "build-info.json",
+        "size": 1581,
+        "download_count": 82,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.13.9/build-info.json"
+      },
+      {
+        "name": "DeskFuse-0.13.9-arm64.zip",
+        "size": 36164064,
+        "download_count": 7,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.13.9/DeskFuse-0.13.9-arm64.zip"
+      },
+      {
+        "name": "DeskFuse-0.13.9-x86_64.zip",
+        "size": 39324290,
+        "download_count": 2,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.13.9/DeskFuse-0.13.9-x86_64.zip"
+      },
+      {
+        "name": "DeskFuse-arm64.dmg",
+        "size": 39742320,
+        "download_count": 2,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.13.9/DeskFuse-arm64.dmg"
+      },
+      {
+        "name": "DeskFuse-windows-x64-setup.exe",
+        "size": 68222927,
+        "download_count": 3,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.13.9/DeskFuse-windows-x64-setup.exe"
+      },
+      {
+        "name": "DeskFuse-x86_64.dmg",
+        "size": 43617494,
+        "download_count": 2,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.13.9/DeskFuse-x86_64.dmg"
+      },
+      {
+        "name": "release.json",
+        "size": 105,
+        "download_count": 81,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.13.9/release.json"
+      },
+      {
+        "name": "SHA256SUMS",
+        "size": 614,
+        "download_count": 87,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.13.9/SHA256SUMS"
+      }
+    ]
+  },
+  {
+    "tag_name": "v0.11.0",
+    "name": "DeskFuse v0.11.0 (prerelease)",
+    "draft": false,
+    "prerelease": true,
+    "published_at": "2026-12-05T11:17:35Z",
+    "created_at": "2026-12-05T11:02:15Z",
+    "html_url": "https://github.com/GodD6366/DeskFuse/releases/tag/v0.11.0",
+    "body": "macOS 14+ · Apple Silicon (arm64) and Intel (x86_64)\n\nWebsite download: open the app zip and follow the install window. Homebrew also installs the app zip. An installed Developer ID build replaces itself from `DeskFuse-0.11.0-arm64.zip` and does not show that window. Already shipped clients only recognize the DMG, so this release still includes it.\n\n**Developer ID signed and notarized.** Gatekeeper should accept the stapled app and DMG; do not disable SIP.\n\nSource: `43137ca8bb9095a0d7a7cfd5ec119eb96a3654ed` · Build: `556` · Release ID: `2a30389c-e606-47e7-b1ec-f287f0784409`\n\nBuild/package checks do not establish Finder paste, drag-out, native input permissions or physical two-device acceptance. The app zip is not a LAN-signed manifest.\n\n— 2026-12-05 · 远程控制工作区、设备网络图与介质优先选路\n\n- 远程控制工作区：原「远程桌面」「远程应用」两个页面合并为「远程控制」并移入基础分组。顶部切换目标电脑，屏幕舞台按对方真实显示器排布等比摆放，点选屏幕可查看分辨率、缩放与刷新率并直接打开远程桌面；同一页面下方列出该电脑运行中与已安装的应用，可搜索、按类别筛选并以独立窗口打开。\n- 远程桌面窗口：ScreenCaptureKit 采集配 VideoToolbox 硬件 HEVC/H.264 编码，AVCC 封装、关键帧恢复与断流重连；支持多显示器切换、适合窗口与 1:1 缩放、超清原画/均衡高清/流畅省流三档画质、实时帧率/码率/往返延迟统计、暂停画面与全屏，鼠标、滚轮、键盘、文本提交及聚焦搜索/切换应用/调度中心等系统快捷键直接作用于远端。\n- 远程应用窗口：读取对方已安装与运行中的应用目录与实时图标，为每个应用创建专属虚拟显示器并把目标应用窗口迁入；本机窗口缩放、进出全屏会同步调整远端虚拟屏分辨率与 HiDPI 缩放，远端应用保持原尺寸，超过本机屏幕时只在本机等比缩小；应用无可见窗口时可新建或唤起，关闭后原窗口位置自动恢复，虚拟显示器随会话销毁。断线后虚拟屏保留 30 秒供快速重连，超时、断开连接或退出应用时统一回收。\n- 远程窗口管理：菜单栏与 Dock 菜单列出所有已打开的远程桌面与远程应用窗口，可快速切换到对应窗口；设备断开、进入维护模式或退出应用时统一关闭窗口并释放采集与虚拟屏。\n- 设备页重做为环绕网络图：本机居中，已配对 Mac 沿环等距分布并显示链路介质与延迟徽标，每页 8 台、超出自动分页；选中设备以加粗连线与光圈高亮，右侧检查器显示在线状态、链路信息与断开/重连操作，空状态直接在环上提供添加电脑。\n- 自动选路改为介质优先：雷电 > 有线 > Wi-Fi，同介质内才比较延迟；更快的 Wi-Fi 不再把可达的雷电或有线会话拉走，仅沿更优介质升级，正在投屏或键鼠控制的会话不切换路由，并以 5 ms / 翻倍阈值抑制抖动导致的来回切换。\n- 跨屏返回手感：从对端返回本机后，跨边冷却由 750 ms 缩短为 100 ms。返回时指针已落在触发区之外 7 像素，冷却只需丢弃 warping 前的旧采样，立刻往回划不会再被钉在屏幕边缘。\n- 自动重连与诊断：连续 10 分钟连不上对端时暂停自动重试，设备页提示原因，网络变化或手动重连会重新开始计时；进入控制、跨屏切换、返回释放与对端授予租约都会在 `input` 日志下打印分段耗时，便于定位“切换后指针不动”的慢环节。",
+    "assets": [
+      {
+        "name": "build-info.json",
+        "size": 1317,
+        "download_count": 77,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.11.0/build-info.json"
+      },
+      {
+        "name": "DeskFuse-0.11.0-arm64.zip",
+        "size": 33893699,
+        "download_count": 3,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.11.0/DeskFuse-0.11.0-arm64.zip"
+      },
+      {
+        "name": "DeskFuse-0.11.0-x86_64.zip",
+        "size": 36782848,
+        "download_count": 1,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.11.0/DeskFuse-0.11.0-x86_64.zip"
+      },
+      {
+        "name": "DeskFuse-arm64.dmg",
+        "size": 37293584,
+        "download_count": 1,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.11.0/DeskFuse-arm64.dmg"
+      },
+      {
+        "name": "DeskFuse-x86_64.dmg",
+        "size": 40822830,
+        "download_count": 1,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.11.0/DeskFuse-x86_64.dmg"
+      },
+      {
+        "name": "release.json",
+        "size": 105,
+        "download_count": 77,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.11.0/release.json"
       },
       {
         "name": "SHA256SUMS",
         "size": 517,
+        "download_count": 91,
         "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.8.0/SHA256SUMS"
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.11.0/SHA256SUMS"
+      }
+    ]
+  },
+  {
+    "tag_name": "v0.10.1",
+    "name": "DeskFuse v0.10.1 (prerelease)",
+    "draft": false,
+    "prerelease": true,
+    "published_at": "2026-12-04T06:19:49Z",
+    "created_at": "2026-12-04T06:08:45Z",
+    "html_url": "https://github.com/GodD6366/DeskFuse/releases/tag/v0.10.1",
+    "body": "macOS 14+ · Apple Silicon (arm64) and Intel (x86_64)\n\nWebsite download: open the app zip and follow the install window. Homebrew also installs the app zip. An installed Developer ID build replaces itself from `DeskFuse-0.10.1-arm64.zip` and does not show that window. Already shipped clients only recognize the DMG, so this release still includes it.\n\n**Developer ID signed and notarized.** Gatekeeper should accept the stapled app and DMG; do not disable SIP.\n\nSource: `02a31b51c793317f8003ce3d60976b714952e4eb` · Build: `537` · Release ID: `1825673c-e756-462d-b64b-ab71aaecf3cf`\n\nBuild/package checks do not establish Finder paste, drag-out, native input permissions or physical two-device acceptance. The app zip is not a LAN-signed manifest.\n\n— 2026-12-04 · AI 集成与 deskfuse CLI、统一权限引导\n\n- AI 集成页与本地 `deskfuse` CLI：新增「AI 集成」页面与应用内本地服务（默认 `127.0.0.1:27182`，只监听回环地址，Bearer API Key 鉴权，API Key 与端点文件权限为 `0600`）；CLI 随应用包放在 `Contents/Helpers/deskfuse` 并软链到可写 PATH 目录，提供 `status`、`doctor`、`devices`、`clip categories|list|search|get|copy|push|export` 及分类快捷命令、`send`、`shelf`、`share`、`update` 命令与 `--json` 结构化输出。页面可一键为 Claude Code、Codex 安装内置技能到 `~/.agents/skills/deskfuse` 并软链到各自技能目录，复制 MCP 配置（Claude Code 命令、Codex TOML、通用 JSON），重新生成 API Key，并查看最近的调用时间线。\n- MCP 服务器：同一服务同时提供 MCP 端点 `/v1/mcp`（协议 `2025-03-26`），工具覆盖运行状态、健康诊断、设备与链路、剪贴板检索与图片 OCR、读取/导出/写回、跨设备发文件、文件暂存抽屉、局域网快传与版本更新。\n- 权限引导统一：新增 `PermissionCoordinator` 作为权限状态单一来源，首次启动进入初始化引导（辅助功能与输入监控为核心，定位、麦克风、屏幕录制可选），后续在设置页汇总全部权限并提供流程内联弹窗与贴靠悬浮拖入引导卡；键鼠主控、被控恢复、跨屏、壁纸捕获、麦克风共享、工作流粘贴、剪贴板浮窗粘贴与局域网更新等入口在缺权限时直接引导，授权后自动接续原操作，需要重开应用才生效的权限提供「重新打开 DeskFuse」。\n- 主窗口与设置页：侧栏收起时在内容卡上方渲染通透窗口顶栏，红黄绿交通灯不再压在主内容卡上；设置页权限区统一为一份权限列表与同一套授权/重新聚焦操作。\n- 对端自动更新：新增「自动更新对端版本」开关（默认关闭，仅对同通道、同架构设备生效），可自动把本机较新版本推给已连接的较旧设备，按「本机版本→对端版本」去重避免重复推送；关于页显示在线较旧设备数量并提供「全部推送更新」。\n- 键鼠捕获健壮性：开始捕获时先隐藏本机指针并作为必需步骤，隐藏失败直接报 `cursorUnavailable`：跨屏进入改为先准备捕获再向对端申请授权，减少指针短暂可见与首批事件丢失；控制尝试被中止时统一释放本地捕获。\n- 剪贴板容量：无限容量模式不再受 32 MB OCR 派生文本上限限制；调整容量时先刷新 SQLite page 上限再执行清理，避免从紧预算放开到无限时报 `SQLITE_FULL`。",
+    "assets": [
+      {
+        "name": "build-info.json",
+        "size": 1317,
+        "download_count": 82,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.10.1/build-info.json"
+      },
+      {
+        "name": "DeskFuse-0.10.1-arm64.zip",
+        "size": 32585884,
+        "download_count": 6,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.10.1/DeskFuse-0.10.1-arm64.zip"
+      },
+      {
+        "name": "DeskFuse-0.10.1-x86_64.zip",
+        "size": 35341871,
+        "download_count": 2,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.10.1/DeskFuse-0.10.1-x86_64.zip"
+      },
+      {
+        "name": "DeskFuse-arm64.dmg",
+        "size": 35882468,
+        "download_count": 1,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.10.1/DeskFuse-arm64.dmg"
+      },
+      {
+        "name": "DeskFuse-x86_64.dmg",
+        "size": 39243664,
+        "download_count": 1,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.10.1/DeskFuse-x86_64.dmg"
+      },
+      {
+        "name": "release.json",
+        "size": 105,
+        "download_count": 82,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.10.1/release.json"
+      },
+      {
+        "name": "SHA256SUMS",
+        "size": 517,
+        "download_count": 83,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.10.1/SHA256SUMS"
+      }
+    ]
+  },
+  {
+    "tag_name": "v0.9.5",
+    "name": "DeskFuse v0.9.5 (prerelease)",
+    "draft": false,
+    "prerelease": true,
+    "published_at": "2026-12-03T11:39:58Z",
+    "created_at": "2026-12-03T11:30:00Z",
+    "html_url": "https://github.com/GodD6366/DeskFuse/releases/tag/v0.9.5",
+    "body": "macOS 14+ · Apple Silicon (arm64) and Intel (x86_64)\n\nWebsite download: open the app zip and follow the install window. Homebrew also installs the app zip. An installed Developer ID build replaces itself from `DeskFuse-0.9.5-arm64.zip` and does not show that window. Already shipped clients only recognize the DMG, so this release still includes it.\n\n**Developer ID signed and notarized.** Gatekeeper should accept the stapled app and DMG; do not disable SIP.\n\nSource: `47b230778b91db264ee3af96de599b9101a39b98` · Build: `504` · Release ID: `9a22d74e-f918-4ef1-a28d-35d9da105f52`\n\nBuild/package checks do not establish Finder paste, drag-out, native input permissions or physical two-device acceptance. The app zip is not a LAN-signed manifest.\n\n— 2026-12-03 · 打开即互相发现、企业网双通道发现与单播唤醒配对\n\n- 两台 Mac 打开 DeskFuse 后自动互相发现：应用就绪后在非临时、未锁屏状态下通过 Bonjour 与 UDP 47652 信标对外通告 `presence`，设备页直接列出附近 Mac，不必先点「添加电脑」；发现报文只提供位置与显示提示，绝不授予信任，实际连接仍需标准 mTLS 双向配对与对端人工「允许」。\n- 单播唤醒配对：点击处于 `presence` 状态的附近 Mac 时，用有界 UDP `pairRequest` 让对方开启 60 秒临时配对窗口（含并发、全局/单来源/拒绝冷却限流），随后走常规配对流程。\n- 企业/办公网双通道发现：`NativeDiscovery` 并行运行 Bonjour `NWBrowser` 与 `NativeLanScanner`，用 `IP_BOUND_IF` 显式绑定物理与雷电接口绕过代理 TUN，组合子网广播、`sysctl` ARP 邻居缓存单播和限速分批子网探测，按 `(fingerprint, purpose)` 合并去重且 `pairing` 优先覆盖 `presence`，并排除 `bridge100+` 虚拟网桥；即使网络拦截 mDNS 组播与广播也能发现对方。\n- 本地网络权限与提示：区分单播 `sendto` 的 `EPERM` / `EACCES` / `EHOSTUNREACH`，在设备页准确显示本地网络权限受限状态，授权后自动恢复扫描。\n- 配对弹窗与传输层修复：`PairingRequestAlert` 不再只绑定 `state.devices`，停在剪贴板页或窗口在后台时也能弹出审批，`AddDeviceSheet` 顶部补充内联审批提示避免弹窗遮挡；`NativeMainNode.acceptQUIC` 补齐 `nw_listener_set_advertise_descriptor`，纯 QUIC 等待模式也能发布 Bonjour；`NativePairingNode` 去除 `remoteEndpoint` 中 IPv4 的接口作用域，修复多网卡与虚拟网桥下的 pinned 重连超时；设备页刷新按钮重新触发扫描，并修复 `presence → pairing` 切换时的点击竞态；`Info.plist` 的 `NSBonjourServices` 更新为 `_deskfuse2._tcp`。",
+    "assets": [
+      {
+        "name": "build-info.json",
+        "size": 1314,
+        "download_count": 85,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.9.5/build-info.json"
+      },
+      {
+        "name": "DeskFuse-0.9.5-arm64.zip",
+        "size": 27805735,
+        "download_count": 3,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.9.5/DeskFuse-0.9.5-arm64.zip"
+      },
+      {
+        "name": "DeskFuse-0.9.5-x86_64.zip",
+        "size": 30144819,
+        "download_count": 2,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.9.5/DeskFuse-0.9.5-x86_64.zip"
+      },
+      {
+        "name": "DeskFuse-arm64.dmg",
+        "size": 30681414,
+        "download_count": 1,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.9.5/DeskFuse-arm64.dmg"
+      },
+      {
+        "name": "DeskFuse-x86_64.dmg",
+        "size": 33538454,
+        "download_count": 1,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.9.5/DeskFuse-x86_64.dmg"
+      },
+      {
+        "name": "release.json",
+        "size": 104,
+        "download_count": 85,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.9.5/release.json"
+      },
+      {
+        "name": "SHA256SUMS",
+        "size": 515,
+        "download_count": 86,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.9.5/SHA256SUMS"
+      }
+    ]
+  },
+  {
+    "tag_name": "v0.8.3",
+    "name": "DeskFuse v0.8.3 (prerelease)",
+    "draft": false,
+    "prerelease": true,
+    "published_at": "2026-11-09T03:46:11Z",
+    "created_at": "2026-11-09T03:20:55Z",
+    "html_url": "https://github.com/GodD6366/DeskFuse/releases/tag/v0.8.3",
+    "body": "macOS 14+ · Apple Silicon (arm64) and Intel (x86_64)\n\nWebsite download: open the app zip and follow the install window. Homebrew also installs the app zip. An installed Developer ID build replaces itself from `DeskFuse-0.8.3-arm64.zip` and does not show that window. Already shipped clients only recognize the DMG, so this release still includes it.\n\n**Developer ID signed and notarized.** Gatekeeper should accept the stapled app and DMG; do not disable SIP.\n\nSource: `762a38537756e5fb5e8dd6af3c4ceb8ed3e860fd` · Build: `362` · Release ID: `014f5897-44da-44e0-b638-ddb31aef81eb`\n\nBuild/package checks do not establish Finder paste, drag-out, native input permissions or physical two-device acceptance. The app zip is not a LAN-signed manifest.\n\n— 2026-11-09 · 剪贴板 Quick Look 与远程应用目录统一\n\n- 剪贴板历史支持空格预览：在主窗口和底部面板选中任意条目按空格打开系统原生 Quick Look，预览跟随选择变化，Esc 关闭；面板里的小预览改为只从右键菜单打开。\n- 移除历史卡片和列表行的悬停放大弹窗与标题提示，改为以选中态为主；面板打开时焦点落在列表，直接键入可打印字符会转到搜索。\n- 工作流关闭时显示带启用开关的占位页，不再静默跳到剪贴板设置；工作流设置拆分为编辑器头部、连接器、动作选择、列表和冲突几个组件，共用弹窗与分段控件。\n- 分进程 macOS 构建在原生宿主上设置 accessory 激活策略，由原生宿主持有 Dock 图标。\n- 修复 Windows 键鼠共享画布把未添加设备的屏幕也画出来的问题：布局只渲染已加入的参与者，未添加设备即使上报了屏幕拓扑也不会出现；MyGo 适配器同步过滤。\n- 添加设备屏幕弹窗在本机输入组件不可用时显示实际启动失败原因，不再只显示「本机输入组件未就绪」。\n- 文档明确未签名的 Windows 安装包无法通过 UIAccess 校验（Win32 8235），键盘/鼠标共享不可用；剪贴板、文件传输和其余非 UIAccess 功能不受影响。\n- 修复 Mac 的 Windows RemoteApp 目录在 MyGo 界面丢失真实应用图标、全部显示同一占位图标的问题。\n- 修复 Mac 打开 Windows RemoteApp 时在 UI 线程注册隧道 socket 缺少 Tokio runtime 上下文、导致连接在 RDP 登录前失败的问题。\n- 远程应用目录移除重复的设备标题并收紧顶部留白；Mac 分类独占一行，虚拟屏幕、搜索与刷新收进工具栏；统一 Mac/Windows 的图标尺寸与无边框卡片样式；应用列表使用滚动时短暂显示的窄滚动条。\n- Windows 端修复 Wi-Fi 探针在 inbox WLAN API 下的导入失败，并保证安装包快照里的非 ASCII 源路径原样保留。\n- Windows x64 离线安装包与 Store MSIX 包改为由 CI 按需构建。",
+    "assets": [
+      {
+        "name": "build-info.json",
+        "size": 1301,
+        "download_count": 151,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.8.3/build-info.json"
+      },
+      {
+        "name": "DeskFuse-0.8.3-arm64.zip",
+        "size": 37058764,
+        "download_count": 5,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.8.3/DeskFuse-0.8.3-arm64.zip"
+      },
+      {
+        "name": "DeskFuse-0.8.3-x86_64.zip",
+        "size": 39791811,
+        "download_count": 1,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.8.3/DeskFuse-0.8.3-x86_64.zip"
+      },
+      {
+        "name": "DeskFuse-arm64.dmg",
+        "size": 41055589,
+        "download_count": 3,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.8.3/DeskFuse-arm64.dmg"
+      },
+      {
+        "name": "DeskFuse-x86_64.dmg",
+        "size": 44339084,
+        "download_count": 2,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.8.3/DeskFuse-x86_64.dmg"
+      },
+      {
+        "name": "release.json",
+        "size": 103,
+        "download_count": 151,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.8.3/release.json"
+      },
+      {
+        "name": "SHA256SUMS",
+        "size": 515,
+        "download_count": 177,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.8.3/SHA256SUMS"
       }
     ]
   },
@@ -66,573 +394,122 @@
     "published_at": "2026-10-22T09:33:17Z",
     "created_at": "2026-10-22T08:48:40Z",
     "html_url": "https://github.com/GodD6366/DeskFuse/releases/tag/v0.7.2",
+    "body": "macOS 14+ · Apple Silicon (arm64) and Intel (x86_64) DMG\n\n**Developer ID signed and notarized.** Gatekeeper should accept the stapled DMG; do not disable SIP.\n\nSource: `a1d22751ee6bb221c62a1bff02ac6406f856f674` · Build: `252` · Release ID: `46e8fb03-bd92-49d5-b397-b713d53c61bf`\n\nBuild/package checks do not establish Finder paste, drag-out, native input permissions or physical two-device acceptance. No signed LAN auto-update payload is published.\n\n— 2026-10-22 · 发行并入源码仓库、脱敏诊断与一键反馈\n\n> 过渡版本：同时发布到 `GodD6366/DeskFuse` 与旧发行仓库 `GodD6366/deskfuse-release`。升级到本版本后，客户端改从 `GodD6366/DeskFuse` 检查更新。\n\n### 新功能\n\n- 统一的“反馈问题”入口：菜单栏「帮助」（⌘?）、侧栏底部问号、错误提示、健康中心、启动失败页、菜单栏剪贴板面板和「设置 › 关于与更新」都可一步打开预填的 GitHub Issue。正文自动带上版本、系统、当前页面、设备在线数、运行状态，以及折叠的已脱敏诊断摘要；完整的脱敏诊断文件会在访达中选中，需要时再拖进 Issue。替换掉原来点了只提示“帮助不可用”的默认帮助菜单。\n- 导出的诊断统一脱敏：电脑名、主机名、IP、MAC、邮箱、设备 ID、用户目录和 `display_name` 等字段替换为同一次导出内一致的代号，仍能分辨是否是同一台设备或同一条链路。\n- Windows 设置窗口和托盘菜单新增“反馈问题…”，预填版本、系统与服务状态。\n\n### 变更\n\n- 发行版、Homebrew tap 和官网并入源码仓库 `GodD6366/DeskFuse`，新客户端从这里检查更新。过渡版本会同时发布到旧发行仓库 `GodD6366/deskfuse-release`，让旧客户端能升级；之后旧仓库归档。从旧仓库添加过 tap 的用户需要重新 tap。\n- 未配对任何电脑时，侧栏把“设备”放在最上方；功能页右上角的总开关旁显示“已开启 / 已关闭”。\n- “工作流”成为独立的设置分类；所有全局快捷键（剪贴板面板、工作流、键鼠、固定组合）集中在“设置 › 快捷键”，修改立即生效。剪贴板设置不再包含快捷键。\n- 剪贴板、鼠标自定义、配对窗口、菜单栏面板等位置不再直接显示英文内部错误，统一改为可理解的说明。\n\n- 侧栏功能分为“基础”（剪贴板、键鼠共享、局域网传输）与“高级”（远程应用、麦克风共享、鼠标自定义）两组；“鼠标按键”页面更名为“鼠标自定义”，首次引导中的功能顺序同步调整。\n- 局域网传输的引导动画改为手机浏览器发图片、电脑浏览器发数据，依次落到这台电脑；所有引导动画帧率由 30fps 提高到 60fps。\n\n### 修复\n\n- 修复键鼠共享流畅度曲线末端偶发冲到 100 ms 上限、下一帧又恢复的尖峰：运动记录延迟到达时，路由 RTT 占位采样不再填入最新一秒。",
     "assets": [
       {
         "name": "build-info.json",
         "size": 827,
+        "download_count": 189,
         "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.7.2/build-info.json",
-        "sha256": "a291e2cc45e12d07c256d6d39b56e943ca7c6df42f77a29575bde1286e562eb8"
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.7.2/build-info.json"
       },
       {
         "name": "DeskFuse-arm64.dmg",
         "size": 38767434,
+        "download_count": 11,
         "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.7.2/DeskFuse-arm64.dmg",
-        "sha256": "f1219da090f235d30305b49420556c96eb28409fe8c7616c066687250e1997d7"
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.7.2/DeskFuse-arm64.dmg"
       },
       {
         "name": "DeskFuse-x86_64.dmg",
         "size": 41706924,
+        "download_count": 7,
         "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.7.2/DeskFuse-x86_64.dmg",
-        "sha256": "17caa8b489050fdf56041ebdbe5811b838bd047155d8803ab214bcd5e3edcef3"
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.7.2/DeskFuse-x86_64.dmg"
       },
       {
         "name": "release.json",
         "size": 103,
+        "download_count": 189,
         "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.7.2/release.json",
-        "sha256": "2f0b335945eaf7fe13bdafb8f85741ddf150bcd36d75a5b2d0474afd5b5de3fb"
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.7.2/release.json"
       },
       {
         "name": "SHA256SUMS",
         "size": 332,
+        "download_count": 214,
         "state": "uploaded",
         "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.7.2/SHA256SUMS"
       }
     ]
   },
   {
-    "tag_name": "v0.7.0",
-    "name": "DeskFuse v0.7.0 (prerelease)",
+    "tag_name": "v0.2.3",
+    "name": "uniDesk v0.2.3 (prerelease)",
     "draft": false,
     "prerelease": true,
-    "published_at": "2026-10-22T03:00:06Z",
-    "created_at": "2026-10-20T20:35:55Z",
-    "html_url": "https://github.com/GodD6366/deskfuse-release/releases/tag/v0.7.0",
+    "published_at": "2026-09-17T17:06:57Z",
+    "created_at": "2026-09-17T16:48:42Z",
+    "html_url": "https://github.com/GodD6366/DeskFuse/releases/tag/v0.2.3",
+    "body": "macOS 14+ · Apple Silicon (arm64)\n\n**Developer ID signed and notarized.** Gatekeeper should accept the stapled DMG; do not disable SIP.\n\nSource: `90005044500587b42ca4986c64c60938238b8c53` · Build: `220` · Release ID: `cea1a9f8-0fe6-42de-b740-c57efa19d942`\n\nWindows remains experimental source/service work, not an installable desktop release. Build/package checks do not establish Finder paste, drag-out, native input permissions or physical two-device acceptance. No signed LAN auto-update payload is published.\n\n— 剪贴板、设备连接与构建流程改进\n\n- 使用等价指纹识别剪贴板接力回声，改进复制排序、瀑布流、菜单栏卡片和界面入口。\n- 改进设备列表、断开重连与物理输入线路选择，增强输入通道诊断。\n- 统一本地 DMG 打包入口，自动分配构建号，保留失败构建的发行描述并防止覆盖已有安装包。\n- 移除 NAS 归档脚本和开关，修复剪贴板类型导入与依赖锁文件遗漏。\n\n发行边界：签名、公证和包完整性由发布流水线验证；本轮未进行 UI、Finder 粘贴/拖出及真实两机验收。",
     "assets": [
       {
         "name": "build-info.json",
-        "size": 827,
+        "size": 432,
+        "download_count": 179,
         "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.7.0/build-info.json"
-      },
-      {
-        "name": "DeskFuse-arm64.dmg",
-        "size": 38640644,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.7.0/DeskFuse-arm64.dmg"
-      },
-      {
-        "name": "DeskFuse-x86_64.dmg",
-        "size": 41555223,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.7.0/DeskFuse-x86_64.dmg"
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.2.3/build-info.json"
       },
       {
         "name": "release.json",
         "size": 103,
+        "download_count": 181,
         "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.7.0/release.json"
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.2.3/release.json"
       },
       {
         "name": "SHA256SUMS",
-        "size": 332,
+        "size": 245,
+        "download_count": 181,
         "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.7.0/SHA256SUMS"
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.2.3/SHA256SUMS"
+      },
+      {
+        "name": "uniDesk-arm64.dmg",
+        "size": 18510497,
+        "download_count": 10,
+        "state": "uploaded",
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.2.3/uniDesk-arm64.dmg"
       }
     ]
   },
   {
-    "tag_name": "v0.6.2",
-    "name": "DeskFuse v0.6.2 (prerelease)",
+    "tag_name": "v0.1.5",
+    "name": "uniDesk v0.1.5 (prerelease)",
     "draft": false,
     "prerelease": true,
-    "published_at": "2026-10-20T20:35:12Z",
-    "created_at": "2026-10-19T18:30:08Z",
-    "html_url": "https://github.com/GodD6366/deskfuse-release/releases/tag/v0.6.2",
+    "published_at": "2026-09-16T07:02:54Z",
+    "created_at": "2026-09-16T06:44:52Z",
+    "html_url": "https://github.com/GodD6366/DeskFuse/releases/tag/v0.1.5",
+    "body": "macOS 14+ · Apple Silicon (arm64)\n\n**Experimental prerelease: ad-hoc signed, not notarized.** macOS may block launch; see README installation limitations.\n\nSource: `7a75cc06aeb008003c3b6d89b33263519879ab53` · Build: `204` · Release ID: `a13a68ad-caea-4902-b916-b8efd7df72ee`\n\nWindows remains experimental source/service work, not an installable desktop release. Build/package checks do not establish Finder paste, drag-out, native input permissions or physical two-device acceptance. No signed LAN auto-update payload is published.\n\n— Windows 普通桌面输入与剪贴板增强\n\n- Windows 新增独立 `_unidesk-input._udp` / UDP 42425 输入运行时和用户态 helper，首阶段支持已授权 Mac 主控 Windows 普通桌面，并提供 1.5 秒原生释放看门狗、界面收回及紧急快捷键。\n- Windows 原生捕获/注入补齐稳定显示器映射、混合 DPI/负坐标转换、物理键桥接和 fail-open 独占；管理员窗口、UAC/登录桌面及 Windows 主控仍保持不可用。\n- Windows 文字、PNG、HTML、RTF 剪贴板同步上限提升到 16 MiB，本机历史增加 30 天清理及右键/Delete 删除。\n- macOS 菜单栏剪贴板改为按下即开合并自行管理失焦关闭，修复首次打开和列表/瀑布流首次点击被吞；远端记录菜单显示来源设备与按需获取状态。\n- 输入权限观察支持即时刷新，跨设备剪贴板正文按需拉取增加仅调试模式可见的元数据诊断。\n- Windows 安装器加入 input helper 与 UDP 42425 私有局域网规则，CI 增加 WPF 编译门槛；版本化打包脚本固定复用已准备的发行 descriptor。\n\n发行边界：macOS arm64 公开包仍为 ad-hoc 签名且未公证；Windows 安装、原生剪贴板、普通桌面输入和真实两机行为尚未在本轮本机验收，高完整性/安全桌面、Windows 主控、远端文件/OLE 与自动更新仍未完成。",
     "assets": [
       {
         "name": "build-info.json",
-        "size": 827,
+        "size": 427,
+        "download_count": 159,
         "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.6.2/build-info.json"
-      },
-      {
-        "name": "DeskFuse-arm64.dmg",
-        "size": 38327791,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.6.2/DeskFuse-arm64.dmg"
-      },
-      {
-        "name": "DeskFuse-x86_64.dmg",
-        "size": 41234853,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.6.2/DeskFuse-x86_64.dmg"
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.1.5/build-info.json"
       },
       {
         "name": "release.json",
         "size": 103,
+        "download_count": 161,
         "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.6.2/release.json"
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.1.5/release.json"
       },
       {
         "name": "SHA256SUMS",
-        "size": 332,
+        "size": 245,
+        "download_count": 158,
         "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.6.2/SHA256SUMS"
-      }
-    ]
-  },
-  {
-    "tag_name": "v0.6.1",
-    "name": "DeskFuse v0.6.1 (prerelease)",
-    "draft": false,
-    "prerelease": true,
-    "published_at": "2026-10-19T18:25:12Z",
-    "created_at": "2026-10-18T18:27:59Z",
-    "html_url": "https://github.com/GodD6366/deskfuse-release/releases/tag/v0.6.1",
-    "assets": [
-      {
-        "name": "build-info.json",
-        "size": 827,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.6.1/build-info.json"
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.1.5/SHA256SUMS"
       },
       {
-        "name": "DeskFuse-arm64.dmg",
-        "size": 38939215,
+        "name": "uniDesk-arm64.dmg",
+        "size": 18001757,
+        "download_count": 8,
         "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.6.1/DeskFuse-arm64.dmg"
-      },
-      {
-        "name": "DeskFuse-x86_64.dmg",
-        "size": 41769170,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.6.1/DeskFuse-x86_64.dmg"
-      },
-      {
-        "name": "release.json",
-        "size": 103,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.6.1/release.json"
-      },
-      {
-        "name": "SHA256SUMS",
-        "size": 332,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.6.1/SHA256SUMS"
-      }
-    ]
-  },
-  {
-    "tag_name": "v0.6.0",
-    "name": "DeskFuse v0.6.0 (prerelease)",
-    "draft": false,
-    "prerelease": true,
-    "published_at": "2026-10-18T18:27:19Z",
-    "created_at": "2026-10-10T04:51:49Z",
-    "html_url": "https://github.com/GodD6366/deskfuse-release/releases/tag/v0.6.0",
-    "assets": [
-      {
-        "name": "build-info.json",
-        "size": 827,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.6.0/build-info.json"
-      },
-      {
-        "name": "DeskFuse-arm64.dmg",
-        "size": 38797584,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.6.0/DeskFuse-arm64.dmg"
-      },
-      {
-        "name": "DeskFuse-x86_64.dmg",
-        "size": 41611143,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.6.0/DeskFuse-x86_64.dmg"
-      },
-      {
-        "name": "release.json",
-        "size": 103,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.6.0/release.json"
-      },
-      {
-        "name": "SHA256SUMS",
-        "size": 332,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.6.0/SHA256SUMS"
-      }
-    ]
-  },
-  {
-    "tag_name": "v0.5.2",
-    "name": "DeskFuse v0.5.2 (prerelease)",
-    "draft": false,
-    "prerelease": true,
-    "published_at": "2026-10-10T04:51:01Z",
-    "created_at": "2026-10-08T06:32:40Z",
-    "html_url": "https://github.com/GodD6366/deskfuse-release/releases/tag/v0.5.2",
-    "assets": [
-      {
-        "name": "build-info.json",
-        "size": 827,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.5.2/build-info.json"
-      },
-      {
-        "name": "DeskFuse-arm64.dmg",
-        "size": 27234743,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.5.2/DeskFuse-arm64.dmg"
-      },
-      {
-        "name": "DeskFuse-x86_64.dmg",
-        "size": 29391834,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.5.2/DeskFuse-x86_64.dmg"
-      },
-      {
-        "name": "release.json",
-        "size": 103,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.5.2/release.json"
-      },
-      {
-        "name": "SHA256SUMS",
-        "size": 332,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.5.2/SHA256SUMS"
-      }
-    ]
-  },
-  {
-    "tag_name": "v0.5.1",
-    "name": "DeskFuse v0.5.1 (prerelease)",
-    "draft": false,
-    "prerelease": true,
-    "published_at": "2026-10-08T06:32:05Z",
-    "created_at": "2026-10-06T08:14:01Z",
-    "html_url": "https://github.com/GodD6366/deskfuse-release/releases/tag/v0.5.1",
-    "assets": [
-      {
-        "name": "build-info.json",
-        "size": 827,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.5.1/build-info.json"
-      },
-      {
-        "name": "DeskFuse-arm64.dmg",
-        "size": 27016481,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.5.1/DeskFuse-arm64.dmg"
-      },
-      {
-        "name": "DeskFuse-x86_64.dmg",
-        "size": 29140434,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.5.1/DeskFuse-x86_64.dmg"
-      },
-      {
-        "name": "release.json",
-        "size": 103,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.5.1/release.json"
-      },
-      {
-        "name": "SHA256SUMS",
-        "size": 332,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.5.1/SHA256SUMS"
-      }
-    ]
-  },
-  {
-    "tag_name": "v0.5.0",
-    "name": "DeskFuse v0.5.0 (prerelease)",
-    "draft": false,
-    "prerelease": true,
-    "published_at": "2026-10-06T08:10:02Z",
-    "created_at": "2026-09-24T10:31:49Z",
-    "html_url": "https://github.com/GodD6366/deskfuse-release/releases/tag/v0.5.0",
-    "assets": [
-      {
-        "name": "build-info.json",
-        "size": 826,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.5.0/build-info.json"
-      },
-      {
-        "name": "DeskFuse-arm64.dmg",
-        "size": 26873856,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.5.0/DeskFuse-arm64.dmg"
-      },
-      {
-        "name": "DeskFuse-x86_64.dmg",
-        "size": 28967296,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.5.0/DeskFuse-x86_64.dmg"
-      },
-      {
-        "name": "release.json",
-        "size": 102,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.5.0/release.json"
-      },
-      {
-        "name": "SHA256SUMS",
-        "size": 332,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.5.0/SHA256SUMS"
-      }
-    ]
-  },
-  {
-    "tag_name": "v0.4.5",
-    "name": "DeskFuse v0.4.5 (prerelease)",
-    "draft": false,
-    "prerelease": true,
-    "published_at": "2026-09-24T10:12:28Z",
-    "created_at": "2026-09-22T09:46:44Z",
-    "html_url": "https://github.com/GodD6366/deskfuse-release/releases/tag/v0.4.5",
-    "assets": [
-      {
-        "name": "build-info.json",
-        "size": 826,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.5/build-info.json"
-      },
-      {
-        "name": "DeskFuse-arm64.dmg",
-        "size": 22512628,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.5/DeskFuse-arm64.dmg"
-      },
-      {
-        "name": "DeskFuse-x86_64.dmg",
-        "size": 24589306,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.5/DeskFuse-x86_64.dmg"
-      },
-      {
-        "name": "release.json",
-        "size": 102,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.5/release.json"
-      },
-      {
-        "name": "SHA256SUMS",
-        "size": 332,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.5/SHA256SUMS"
-      }
-    ]
-  },
-  {
-    "tag_name": "v0.4.4",
-    "name": "DeskFuse v0.4.4 (prerelease)",
-    "draft": false,
-    "prerelease": true,
-    "published_at": "2026-09-22T09:46:19Z",
-    "created_at": "2026-09-22T07:23:59Z",
-    "html_url": "https://github.com/GodD6366/deskfuse-release/releases/tag/v0.4.4",
-    "assets": [
-      {
-        "name": "build-info.json",
-        "size": 826,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.4/build-info.json"
-      },
-      {
-        "name": "DeskFuse-arm64.dmg",
-        "size": 22239427,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.4/DeskFuse-arm64.dmg"
-      },
-      {
-        "name": "DeskFuse-x86_64.dmg",
-        "size": 24289231,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.4/DeskFuse-x86_64.dmg"
-      },
-      {
-        "name": "release.json",
-        "size": 102,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.4/release.json"
-      },
-      {
-        "name": "SHA256SUMS",
-        "size": 332,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.4/SHA256SUMS"
-      }
-    ]
-  },
-  {
-    "tag_name": "v0.4.3",
-    "name": "DeskFuse v0.4.3 (prerelease)",
-    "draft": false,
-    "prerelease": true,
-    "published_at": "2026-09-22T07:22:32Z",
-    "created_at": "2026-09-22T03:26:09Z",
-    "html_url": "https://github.com/GodD6366/deskfuse-release/releases/tag/v0.4.3",
-    "assets": [
-      {
-        "name": "build-info.json",
-        "size": 826,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.3/build-info.json"
-      },
-      {
-        "name": "DeskFuse-arm64.dmg",
-        "size": 22051962,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.3/DeskFuse-arm64.dmg"
-      },
-      {
-        "name": "DeskFuse-x86_64.dmg",
-        "size": 24100404,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.3/DeskFuse-x86_64.dmg"
-      },
-      {
-        "name": "release.json",
-        "size": 102,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.3/release.json"
-      },
-      {
-        "name": "SHA256SUMS",
-        "size": 332,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.3/SHA256SUMS"
-      }
-    ]
-  },
-  {
-    "tag_name": "v0.4.2",
-    "name": "DeskFuse v0.4.2 (prerelease)",
-    "draft": false,
-    "prerelease": true,
-    "published_at": "2026-09-22T03:25:44Z",
-    "created_at": "2026-09-22T02:30:57Z",
-    "html_url": "https://github.com/GodD6366/deskfuse-release/releases/tag/v0.4.2",
-    "assets": [
-      {
-        "name": "build-info.json",
-        "size": 826,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.2/build-info.json"
-      },
-      {
-        "name": "DeskFuse-arm64.dmg",
-        "size": 21941203,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.2/DeskFuse-arm64.dmg"
-      },
-      {
-        "name": "DeskFuse-x86_64.dmg",
-        "size": 23925951,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.2/DeskFuse-x86_64.dmg"
-      },
-      {
-        "name": "release.json",
-        "size": 102,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.2/release.json"
-      },
-      {
-        "name": "SHA256SUMS",
-        "size": 332,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.2/SHA256SUMS"
-      }
-    ]
-  },
-  {
-    "tag_name": "v0.4.1",
-    "name": "DeskFuse v0.4.1 (prerelease)",
-    "draft": false,
-    "prerelease": true,
-    "published_at": "2026-09-21T18:03:04Z",
-    "created_at": "2026-09-21T14:55:42Z",
-    "html_url": "https://github.com/GodD6366/deskfuse-release/releases/tag/v0.4.1",
-    "assets": [
-      {
-        "name": "build-info.json",
-        "size": 826,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.1/build-info.json"
-      },
-      {
-        "name": "DeskFuse-arm64.dmg",
-        "size": 21870091,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.1/DeskFuse-arm64.dmg"
-      },
-      {
-        "name": "DeskFuse-x86_64.dmg",
-        "size": 23843581,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.1/DeskFuse-x86_64.dmg"
-      },
-      {
-        "name": "release.json",
-        "size": 102,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.1/release.json"
-      },
-      {
-        "name": "SHA256SUMS",
-        "size": 332,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.1/SHA256SUMS"
-      }
-    ]
-  },
-  {
-    "tag_name": "v0.4.0",
-    "name": "DeskFuse v0.4.0 (prerelease)",
-    "draft": false,
-    "prerelease": true,
-    "published_at": "2026-09-21T14:00:15Z",
-    "created_at": "2026-09-21T03:21:55Z",
-    "html_url": "https://github.com/GodD6366/deskfuse-release/releases/tag/v0.4.0",
-    "assets": [
-      {
-        "name": "build-info.json",
-        "size": 825,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.0/build-info.json"
-      },
-      {
-        "name": "DeskFuse-arm64.dmg",
-        "size": 21830305,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.0/DeskFuse-arm64.dmg"
-      },
-      {
-        "name": "DeskFuse-x86_64.dmg",
-        "size": 23809223,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.0/DeskFuse-x86_64.dmg"
-      },
-      {
-        "name": "release.json",
-        "size": 101,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.0/release.json"
-      },
-      {
-        "name": "SHA256SUMS",
-        "size": 332,
-        "state": "uploaded",
-        "browser_download_url": "https://github.com/GodD6366/deskfuse-release/releases/download/v0.4.0/SHA256SUMS"
+        "browser_download_url": "https://github.com/GodD6366/DeskFuse/releases/download/v0.1.5/uniDesk-arm64.dmg"
       }
     ]
   }

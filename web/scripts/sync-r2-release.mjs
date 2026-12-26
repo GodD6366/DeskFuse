@@ -8,8 +8,8 @@
  *   releases/<tag>/DeskFuse-arm64.dmg
  *   releases/<tag>/DeskFuse-x86_64.dmg
  *
- * Every downloaded archive is verified against `SHA256SUMS` before uploading to R2,
- * and already-uploaded objects of matching byte size are skipped idempotently.
+ * Verify the entire batch against SHA256SUMS before writing any R2 objects.
+ * A matching byte count alone cannot verify the previous copy.
  * Old release prefixes beyond `KEEP_RELEASES` (default 10, ~1.2 GB << 10 GB R2 free
  * tier) are pruned automatically while Worker 302 fallback continues serving older tags.
  */
@@ -47,9 +47,17 @@ export function parseSha256Sums(text) {
   const sums = new Map()
   for (const line of text.split('\n')) {
     const match = /^([a-f0-9]{64})\s+\*?(.+?)\s*$/.exec(line)
-    if (match) sums.set(match[2], match[1].toLowerCase())
+    if (!line.trim()) continue
+    if (!match || sums.has(match[2])) throw new Error('Invalid or duplicate SHA256SUMS entry')
+    sums.set(match[2], match[1])
   }
   return sums
+}
+
+export function requireInstallerChecksums(assets, sums) {
+  for (const asset of assets) {
+    if (!sums.has(asset.name)) throw new Error(`Missing SHA256SUMS entry for ${asset.name}`)
+  }
 }
 
 function parseSemver(tag) {
@@ -220,7 +228,9 @@ async function main() {
   if (localDir) {
     try {
       expectedSums = parseSha256Sums(await readFile(join(localDir, 'SHA256SUMS'), 'utf8'))
-    } catch {}
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error
+    }
   }
   if (expectedSums.size === 0 && sumsAsset) {
     const sumsResp = await fetch(sumsAsset.browser_download_url, {
@@ -233,21 +243,12 @@ async function main() {
     expectedSums = parseSha256Sums(await sumsResp.text())
   }
 
-  await ensureBucketExists()
-  const existingObjects = await listObjects(`releases/${tag}/`)
-  const existingSizes = new Map(existingObjects.map((item) => [item.key, Number(item.size ?? 0)]))
-
+  requireInstallerChecksums(assets, expectedSums)
   const scratchDir = await mkdtemp(join(tmpdir(), 'deskfuse-r2-'))
   let uploaded = 0
-  let skipped = 0
+  const verified = []
   try {
     for (const asset of assets) {
-      const key = `releases/${tag}/${asset.name}`
-      if (existingSizes.get(key) === asset.size) {
-        skipped += 1
-        continue
-      }
-
       let sourcePath = localDir ? join(localDir, asset.name) : ''
       let hasLocal = false
       if (sourcePath) {
@@ -262,13 +263,17 @@ async function main() {
       }
 
       const expectedSha = expectedSums.get(asset.name)
-      if (expectedSha) {
-        const actualSha = await sha256File(sourcePath)
-        if (actualSha !== expectedSha) {
-          throw new Error(`SHA-256 mismatch for ${asset.name}: expected ${expectedSha}, got ${actualSha}`)
-        }
+      const actualSha = await sha256File(sourcePath)
+      if (actualSha !== expectedSha) {
+        throw new Error(`SHA-256 mismatch for ${asset.name}: expected ${expectedSha}, got ${actualSha}`)
       }
 
+      verified.push({ name: asset.name, sourcePath })
+    }
+
+    await ensureBucketExists()
+    for (const { name, sourcePath } of verified) {
+      const key = `releases/${tag}/${name}`
       const info = await stat(sourcePath)
       await runCf([
         'r2',
@@ -280,7 +285,7 @@ async function main() {
         '--file',
         sourcePath,
         '--content-type',
-        contentTypeForAsset(asset.name),
+        contentTypeForAsset(name),
         '--content-length',
         String(info.size),
       ])
@@ -313,7 +318,7 @@ async function main() {
     console.log(`pruned ${keysToPrune.length} expired R2 objects (keepReleases=${KEEP_RELEASES})`)
   }
 
-  console.log(`R2 sync complete for ${tag}: ${uploaded} uploaded, ${skipped} already up-to-date`)
+  console.log(`R2 sync complete for ${tag}: ${uploaded} uploaded`)
 }
 
 const isMain =

@@ -50,6 +50,7 @@ class DistributionConfigTests(unittest.TestCase):
                     self.assertIn(f"    runs-on: {runs_on}\n", block)
                     self.assertIn('test "${{ runner.environment }}" = self-hosted', block)
                     if workflow == "ci":
+                        self.assertIn("github.ref == 'refs/heads/main'", block.split("runs-on:", 1)[0])
                         self.assertNotIn("github.event_name == 'pull_request'", block)
                         self.assertTrue(
                             "github.event_name != 'pull_request'" in block
