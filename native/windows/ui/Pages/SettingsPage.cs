@@ -593,7 +593,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         var txt = new StackPanel { Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
         var heading = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         heading.Children.Add(new TextBlock { Text = "DeskFuse", FontSize = 20, FontWeight = FontWeights.SemiBold, Foreground = DFTheme.Brush("DFPrimaryTextBrush") });
-        heading.Children.Add(DFTheme.MakeStatusPill("Windows", "DFAccentBrush", "DFAccentSoftBrush", "DFAccentBrush"));
+        heading.Children.Add(DFTheme.MakeStatusPill("Windows Beta", "DFAccentBrush", "DFAccentSoftBrush", "DFAccentBrush"));
         txt.Children.Add(heading);
         var version = _shell.Updates.GetSnapshot().CurrentRelease;
         txt.Children.Add(new TextBlock
@@ -611,6 +611,33 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         _contentStack.Children.Add(hero);
         _updateSection = new Border { Child = BuildUpdateSection() };
         _contentStack.Children.Add(_updateSection);
+
+        Button Document(string label, string name)
+        {
+            var button = new Button { Content = label, Style = DFTheme.Style("DFSecondaryButton") };
+            button.Click += (_, _) =>
+            {
+                try
+                {
+                    var file = Path.Combine(AppContext.BaseDirectory, name);
+                    if (!File.Exists(file)) { _shell.ShowToast("安装包中缺少该文件"); return; }
+                    var editor = new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "notepad.exe"))
+                        { UseShellExecute = false };
+                    editor.ArgumentList.Add(file);
+                    System.Diagnostics.Process.Start(editor)?.Dispose();
+                }
+                catch (System.ComponentModel.Win32Exception) { _shell.OpenFolderInExplorer(AppContext.BaseDirectory); }
+            };
+            return button;
+        }
+        var notices = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        notices.Children.Add(Document("许可", "LICENSE"));
+        notices.Children.Add(Document("第三方声明", "THIRD_PARTY_NOTICES.md"));
+        notices.Children.Add(Document("隐私说明", "PRIVACY.md"));
+        _contentStack.Children.Add(MakeSection("许可与隐私", new UIElement[]
+        {
+            MakeSettingRow("MITNC-1.1", "© 2026 GodD6366", notices),
+        }));
 
         var feedback = new Button { Content = "反馈问题…", Style = DFTheme.Style("DFGlassPillButton") };
         feedback.Click += (_, _) => DeskFuseSupport.OpenFeedback(_shell);

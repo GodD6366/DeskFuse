@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1374" viewBox="0 0 1000 859">
+ <defs>
+  <linearGradient id="rim"><stop stop-color="#171e27"/><stop offset=".45" stop-color="#6f7780"/><stop offset="1" stop-color="#181f27"/></linearGradient>
+  <radialGradient id="palm" cx=".4" cy=".22" r=".86"><stop stop-color="#778595"/><stop offset=".58" stop-color="#45505f"/><stop offset="1" stop-color="#212936"/></radialGradient>
+  <linearGradient id="keys" x2=".9" y2="1"><stop stop-color="#848f9c"/><stop offset=".56" stop-color="#555e6c"/><stop offset="1" stop-color="#333c48"/></linearGradient>
+  <linearGradient id="silver"><stop stop-color="#58616c"/><stop offset=".35" stop-color="#f8fafc"/><stop offset=".7" stop-color="#929ca9"/><stop offset="1" stop-color="#464f58"/></linearGradient>
+  <pattern id="lines" width="14" height="14" patternUnits="userSpaceOnUse" patternTransform="rotate(-33)"><path d="M4 0v14" stroke="#acbbc7" stroke-opacity=".23" stroke-width="2"/></pattern>
+ </defs>
+ <path fill="url(#rim)" stroke="#212a33" stroke-width="5" d="M373 168C391 53 453 27 566 30C715 35 761 131 761 281L770 553C768 750 689 826 539 832C430 836 378 788 317 725C261 679 210 649 223 567C240 498 297 462 306 383Z"/>
+ <path fill="url(#lines)" d="M373 158L447 760C360 754 212 656 232 561L299 443Z"/>
+ <path d="M370 170C397 45 483 41 569 41Q738 41 747 244L758 552Q756 789 555 815C388 810 359 685 361 525Z" fill="url(#palm)"/>
+ <path d="M379 168C408 58 465 47 554 40L550 309Q466 316 371 407Z" fill="url(#keys)" stroke="#26303e" stroke-width="5"/>
+ <path d="M566 40C700 43 740 115 745 258L748 374Q668 326 570 309Z" fill="url(#keys)" stroke="#25303d" stroke-width="5"/>
+ <rect x="526" y="107" width="68" height="173" rx="33" fill="#212832"/>
+ <rect x="533" y="112" width="54" height="160" rx="25" fill="url(#silver)"/>
+ <path d="M536 132h48m-48 10h48m-48 10h48m-48 10h48m-48 10h48m-48 10h48m-48 10h48m-48 10h48m-48 10h48m-48 10h48m-48 10h48m-48 10h48m-48 10h48" stroke="#182534" stroke-width="4"/>
+ <rect x="538" y="307" width="44" height="67" rx="20" fill="#3a4654" stroke="#1a232e" stroke-width="5"/>
+ <path d="M353 421Q465 313 505 332" stroke="#a3afba" stroke-width="3" opacity=".4" fill="none"/>
+ <path d="M293 496l-7 20m4 1l-7 20m4 1l-7 20" stroke="#8febce" stroke-width="4" stroke-linecap="round"/>
+ <path d="M514 661q44 23 88 0m-74 13q30 14 60 0" fill="none" stroke="#a2c6d7" stroke-width="4" stroke-linecap="round"/>
+</svg>

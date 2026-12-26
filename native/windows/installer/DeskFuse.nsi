@@ -6,10 +6,11 @@
 Unicode true
 !include "MUI2.nsh"
 !include "FileFunc.nsh"
+!include "LogicLib.nsh"
 
 !define APP_NAME "DeskFuse"
 !define APP_EXE "DeskFuseWin.exe"
-!define APP_PUBLISHER "DeskFuse"
+!define APP_PUBLISHER "GodD6366"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\DeskFuse"
 
 !ifndef APP_VERSION
@@ -36,7 +37,7 @@ VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 VIAddVersionKey "FileDescription" "${APP_NAME} installer"
 VIAddVersionKey "FileVersion" "${APP_VERSION}"
 VIAddVersionKey "CompanyName" "${APP_PUBLISHER}"
-VIAddVersionKey "LegalCopyright" "Copyright ${APP_PUBLISHER}"
+VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 ${APP_PUBLISHER}"
 
 !define MUI_ABORTWARNING
 !define MUI_ICON "${STAGE_DIR}\Assets\DeskFuse.ico"
@@ -59,9 +60,57 @@ VIAddVersionKey "LegalCopyright" "Copyright ${APP_PUBLISHER}"
   Sleep 700
 !macroend
 
+!include "${OUTPUT_DIR}\payload.nsh"
+
+; No destination supplied by the directory page, /D or registry may redirect
+; a payload operation through an existing junction or symbolic link.
+!macro CheckPlainPath path
+  System::Call 'kernel32::GetFileAttributesW(w "${path}") i.r0'
+  ${If} $0 != -1
+    IntOp $0 $0 & 0x400
+    ${If} $0 != 0
+      SetErrorLevel 2
+      Abort "DeskFuse cannot use a linked file or folder."
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro VerifyDestination
+  ${GetRoot} "$INSTDIR" $1
+  ${If} $1 == ""
+  ${OrIf} $1 == "$INSTDIR"
+  ${OrIf} "$1\" == "$INSTDIR"
+    Abort "Choose a dedicated DeskFuse folder."
+  ${EndIf}
+  !insertmacro CheckPlainPath "$INSTDIR"
+  FindFirst $2 $3 "$INSTDIR\*.*"
+  ${Do}
+    ${If} $3 != "."
+    ${AndIf} $3 != ".."
+      ${ExitDo}
+    ${EndIf}
+    FindNext $2 $3
+  ${Loop}
+  FindClose $2
+  ${If} $3 != ""
+    ReadRegStr $1 HKCU "Software\DeskFuse" "InstallDir"
+    ${If} "$1" != "$INSTDIR"
+    ${OrIfNot} ${FileExists} "$INSTDIR\${APP_EXE}"
+    ${OrIfNot} ${FileExists} "$INSTDIR\dfw_native.dll"
+    ${OrIfNot} ${FileExists} "$INSTDIR\uninstall.exe"
+      Abort "Choose an empty folder or the registered DeskFuse installation."
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+Function .onVerifyInstDir
+  !insertmacro VerifyDestination
+FunctionEnd
+
 Section "Install" SecInstall
+  !insertmacro VerifyDestination
+  !insertmacro CheckPayload
   !insertmacro StopRunningApp
-  RMDir /r "$INSTDIR"
   SetOutPath "$INSTDIR"
   File /r "${STAGE_DIR}\*.*"
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -86,8 +135,18 @@ Section "Install" SecInstall
 SectionEnd
 
 Section "Uninstall"
+  ReadRegStr $1 HKCU "Software\DeskFuse" "InstallDir"
+  ${If} "$1" != "$INSTDIR"
+  ${OrIf} "$1" == ""
+    Abort "DeskFuse installation location does not match."
+  ${EndIf}
+  !insertmacro CheckPlainPath "$INSTDIR"
+  !insertmacro CheckPayload
   !insertmacro StopRunningApp
-  RMDir /r "$INSTDIR"
+  SetOutPath "$TEMP"
+  !insertmacro RemovePayload
+  Delete "$INSTDIR\uninstall.exe"
+  RMDir "$INSTDIR"
   Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
   Delete "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk"
   RMDir "$SMPROGRAMS\${APP_NAME}"

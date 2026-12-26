@@ -254,7 +254,13 @@ class BuildWindowsNativeAppTests(unittest.TestCase):
         project = ROOT / "native/windows/ui/DeskFuse.Windows.csproj"
         items = ET.parse(project).findall(".//None[@CopyToPublishDirectory]")
         published = {item.get("Link"): item for item in items}
-        for name in ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md"):
+        for legacy in ("LICENSE-APACHE", "LICENSE-MIT"):
+            self.assertNotIn(legacy, published)
+        for target, source in ((r"licenses\Lucide.txt", "resources/icons/LICENSE"),
+                               (r"licenses\Apache-2.0.txt", "resources/licenses/Apache-2.0.txt")):
+            include = published[target].attrib["Include"].replace("\\", "/")
+            self.assertTrue((project.parent / include).samefile(ROOT / source))
+        for name in ("LICENSE", "PRIVACY.md", "THIRD_PARTY_NOTICES.md"):
             with self.subTest(name=name):
                 item = published[name]
                 self.assertIn(item.get("CopyToPublishDirectory"), ("PreserveNewest", "Always"))

@@ -391,9 +391,13 @@ def publish_winui_app(
     if readme.is_file():
         shutil.copy2(readme, staging_dir / "README.md")
 
-    for license_name in ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md"):
+    for license_name in ("LICENSE", "PRIVACY.md", "THIRD_PARTY_NOTICES.md"):
         if (staging_dir / license_name).read_bytes() != (ROOT / license_name).read_bytes():
             raise SystemExit(f"error: published license differs from source: {license_name}")
+
+    for name, source in (("Lucide.txt", "resources/icons/LICENSE"), ("Apache-2.0.txt", "resources/licenses/Apache-2.0.txt")):
+        if (staging_dir / "licenses" / name).read_bytes() != (ROOT / source).read_bytes():
+            raise SystemExit(f"error: published dependency license differs: {name}")
 
     build_metadata.write_release_metadata(staging_dir, release_descriptor, channel, repo_root=ROOT)
 

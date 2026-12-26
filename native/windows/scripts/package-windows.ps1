@@ -3,7 +3,7 @@
 # and the manifest records that honestly so release tooling can publish it as
 # `not-signed` instead of pretending Authenticode is valid.
 #
-# Run on Windows: dotnet 8, NSIS (makensis) and the published dfw_native.dll.
+# Run on Windows: Python 3.12+, dotnet 8, NSIS (makensis) and the published dfw_native.dll.
 #
 #   .\package-windows.ps1 -ProjectRoot C:\src\DeskFuse `
 #       -ReleaseMetadata .\release.json `
@@ -50,6 +50,8 @@ if (-not (Test-Path -LiteralPath $Makensis)) {
 $dotnetArgs = @('publish', $uiProject, '-c', 'Release', '-r', 'win-x64',
     '--self-contained', 'true', '-o', $stage,
     "-p:Version=$version",
+    "-p:FileVersion=$version.$($release.build_number)",
+    "-p:AssemblyVersion=$version.0",
     '-p:WindowsAppSDKSelfContained=true')
 $dll = (Resolve-Path -LiteralPath $NativeLibrary).Path
 $dotnetArgs += "-p:DeskFuseNativeLibrary=$dll"
@@ -63,14 +65,26 @@ if (-not (Test-Path -LiteralPath (Join-Path $stage 'DeskFuseWin.exe'))) {
 if (-not (Test-Path -LiteralPath (Join-Path $stage 'dfw_native.dll'))) {
     throw 'dfw_native.dll is missing from the published application'
 }
-foreach ($name in 'LICENSE', 'LICENSE-MIT', 'LICENSE-APACHE', 'THIRD_PARTY_NOTICES.md') {
-    $expected = Get-FileHash -LiteralPath (Join-Path $ProjectRoot $name) -Algorithm SHA256
+$notices = @{
+    'LICENSE' = 'LICENSE'
+    'PRIVACY.md' = 'PRIVACY.md'
+    'THIRD_PARTY_NOTICES.md' = 'THIRD_PARTY_NOTICES.md'
+    'licenses\Apache-2.0.txt' = 'resources\licenses\Apache-2.0.txt'
+    'licenses\Lucide.txt' = 'resources\icons\LICENSE'
+}
+foreach ($name in $notices.Keys) {
+    $expected = Get-FileHash -LiteralPath (Join-Path $ProjectRoot $notices[$name]) -Algorithm SHA256
     $published = Get-FileHash -LiteralPath (Join-Path $stage $name) -Algorithm SHA256
     if ($published.Hash -ne $expected.Hash) { throw "Published license differs from source: $name" }
+}
+foreach ($name in 'licenses\msquic\LICENSE', 'licenses\msquic\THIRD-PARTY-NOTICES', 'licenses\QRCoder.txt') {
+    if ((Get-Item -LiteralPath (Join-Path $stage $name)).Length -eq 0) { throw "Empty license: $name" }
 }
 & (Join-Path $PSScriptRoot 'test-native-library.ps1') (Join-Path $stage 'dfw_native.dll')
 Copy-Item -LiteralPath $ReleaseMetadata -Destination (Join-Path $stage 'release.json') -Force
 
+& python (Join-Path $PSScriptRoot 'installer-files.py') $stage (Join-Path $outDir 'payload.nsh')
+if ($LASTEXITCODE -ne 0) { throw 'Cannot generate installer file list' }
 & $Makensis "/DAPP_VERSION=$version" "/DSTAGE_DIR=$stage" "/DOUTPUT_DIR=$outDir" $installer
 if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
 

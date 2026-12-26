@@ -76,7 +76,7 @@ if visible != {'DeskFuse.app', 'Applications'}:
     raise SystemExit(f"error: unexpected DMG contents: {visible}")
 PYLAYOUT
 
-for resource in DeskFuse.icns LICENSE LICENSE-MIT LICENSE-APACHE THIRD_PARTY_NOTICES.md LICENSE-LUCIDE LICENSE-OPUS previous-installation.json release.json update-channel; do
+for resource in DeskFuse.icns LICENSE PRIVACY.md THIRD_PARTY_NOTICES.md LICENSE-LUCIDE LICENSE-OPUS previous-installation.json release.json update-channel; do
   [[ -s "$CONTENTS_DIR/Resources/$resource" ]] || { echo "error: bundle resource missing: $resource" >&2; exit 1; }
 done
 

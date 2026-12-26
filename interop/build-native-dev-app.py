@@ -828,7 +828,7 @@ def should_install_to_applications(*, install: bool, no_install: bool, auto_repl
 
 
 def copy_licenses(resources: Path) -> None:
-    for name in ("LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md"):
+    for name in ("LICENSE", "PRIVACY.md", "THIRD_PARTY_NOTICES.md"):
         shutil.copy2(ROOT / name, resources / name)
     shutil.copy2(ROOT / "resources/icons/LICENSE", resources / "LICENSE-LUCIDE")
     shutil.copy2(ROOT / "third-party/opus/COPYING", resources / "LICENSE-OPUS")
@@ -1058,6 +1058,7 @@ def main() -> None:
         plist = {
             "CFBundleIdentifier": bundle_id, "CFBundleExecutable": executable_name,
             "CFBundleName": app_name, "CFBundleDisplayName": app_name,
+            "NSHumanReadableCopyright": "© 2026 GodD6366 · MITNC-1.1",
             "CFBundleIconFile": "DeskFuse.icns",
             "CFBundlePackageType": "APPL", "CFBundleVersion": bundle_version, "CFBundleShortVersionString": short_version,
             "LSMinimumSystemVersion": "14.0", "LSUIElement": False,

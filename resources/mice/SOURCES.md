@@ -1,26 +1,13 @@
-# Product photography
+# DeskFuse 鼠标示意图
 
-G502 LIGHTSPEED product photographs are unmodified Logitech product images,
-used to identify the user's mouse in the local configuration interface.
-Copyright and trademarks remain with Logitech; these files are not covered by
-DeskFuse's source-code license. No affiliation or endorsement is implied.
+四张 SVG 由 DeskFuse 为按键设置页绘制。控件编号和位置使用
+[MouseButtonLayout.swift](../../DeskFuseAppSupport/MouseButtonLayout.swift)
+中的坐标，G502 画布比例为 1000 × 750，MX 系列为 1000 × 859。
+MX Master 4 与 MX Master 3 共享示意图。图形不含厂商照片、徽标或商标图案。
+设备名称仅用于说明兼容性，商标归各自权利人所有。
 
-Retrieved 2026-10-17 from the official product gallery:
-https://www.logitechg.com/en-us/shop/p/g502-lightspeed-wireless-gaming-mouse.910-005565
+在 macOS 上运行 `./scripts/render-device-assets.sh`，将各视图渲染到
+`DeskFuseApp/Resources/Mice/`。不要在源码目录另存一份 PNG。
+同一脚本还会将项目绘制的 [电脑图标](../windows-pc.svg) 输出到两个客户端。
 
-- g502-lightspeed-top.png:
-  https://resource.logitechg.com/content/dam/gaming/en/products/g502-lightspeed-gaming-mouse/g502-lightspeed-gallery-1.png
-- g502-lightspeed-side.png:
-  https://resource.logitechg.com/content/dam/gaming/en/products/g502-lightspeed-gaming-mouse/g502-lightspeed-gallery-4.png
-
-Physical button names and positions refer to the official setup guide:
-https://www.logitech.com/assets/65648/g502-lightspeed.pdf
-
-The diagram does not assume that G labels equal Button Spy bit positions.
-Positions are associated with observed events through explicit local calibration.
-
-MX Master 3 for Mac photos (same control layout, Space Gray finish), retrieved
-2026-10-18, unmodified Logitech product images under the same attribution above:
-https://www.logitech.com/en-ae/shop/p/mx-master-3-mac-wireless-mouse
-- mx-master-3-top.png: https://resource.logitech.com/content/dam/logitech/en/products/mice/mx-master-3-mac/gallery/mx-master-3-for-mac-gallery-top.png
-- mx-master-3-side.png: https://resource.logitech.com/content/dam/logitech/en/products/mice/mx-master-3-mac/gallery/mx-master-3-for-mac-gallery-3-4-left.png
+旧提交曾使用厂商产品照片。项目许可不覆盖那些照片，发布请使用当前源文件和构建产物。

@@ -34,12 +34,12 @@ class BuildNativeDevAppAutoTests(unittest.TestCase):
             self.mod.copy_licenses(resources)
             expected = {
                 "LICENSE": "LICENSE",
-                "LICENSE-MIT": "LICENSE-MIT",
-                "LICENSE-APACHE": "LICENSE-APACHE",
+                "PRIVACY.md": "PRIVACY.md",
                 "THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
                 "LICENSE-LUCIDE": "resources/icons/LICENSE",
                 "LICENSE-OPUS": "third-party/opus/COPYING",
             }
+            self.assertEqual({f.name for f in resources.iterdir()}, set(expected))
             for name, source in expected.items():
                 with self.subTest(name=name):
                     self.assertEqual((resources / name).read_bytes(), (ROOT / source).read_bytes())

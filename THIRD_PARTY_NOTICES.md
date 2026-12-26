@@ -17,7 +17,7 @@ cd third-party/opus && shasum -a 256 -c SHA256SUMS
 
 ## OpenSSL
 
-Windows 原生核心静态链接 [OpenSSL 3.5.4](https://github.com/openssl/openssl/tree/openssl-3.5.4)（Copyright The OpenSSL Project Authors）。[上游许可](https://github.com/openssl/openssl/blob/openssl-3.5.4/LICENSE.txt)为 Apache-2.0，随包的 `LICENSE-APACHE` 包含 Apache 2.0 条款全文。
+Windows 原生核心静态链接 [OpenSSL 3.5.4](https://github.com/openssl/openssl/tree/openssl-3.5.4)（Copyright The OpenSSL Project Authors）。[上游许可](https://github.com/openssl/openssl/blob/openssl-3.5.4/LICENSE.txt)为 Apache-2.0，Windows 随包的 `licenses/Apache-2.0.txt` 收录 [Apache 官方许可原文](https://www.apache.org/licenses/LICENSE-2.0.txt)，与历史项目许可分开保存。
 
 ## MsQuic
 
@@ -31,13 +31,14 @@ Windows 使用 [Microsoft.Native.Quic.MsQuic.OpenSSL 2.6.4](https://www.nuget.or
 
 - [TesseractOCR 5.5.8](https://www.nuget.org/packages/TesseractOCR/5.5.8)、[简体中文模型](https://www.nuget.org/packages/TesseractOCR.Languages.ChineseSimplified/1.0.0)和[英文模型](https://www.nuget.org/packages/TesseractOCR.Languages.English/1.0.0)采用 Apache-2.0。识别在本机运行，使用模型包提供的 `tessdata_fast` 数据。安装目录下的 `licenses` 保留上游 Tesseract 与 Leptonica 原生库许可。
 - [QRCoder 1.9.0](https://www.nuget.org/packages/QRCoder/1.9.0) 在本机生成二维码，采用 MIT 许可证。© 2013–2025 Raffael Herrmann，© 2024–2025 Shane Krueger。许可原文随安装包分发在 `licenses/QRCoder.txt`。
+- Windows 界面使用 Microsoft.WindowsAppSDK 1.8.260921001，运行时随应用自包含分发。公开包的 C++ 核心使用 MinGW-w64 工具链静态链接运行库。
 - 局域网接收服务使用 [ASP.NET Core Kestrel](https://github.com/dotnet/aspnetcore)，由 Microsoft.AspNetCore.App 框架随 Windows 自包含发布包分发。
 
 ## 图标与图形
 
-- `resources/icons/`：Lucide SVG，见该目录的 `LICENSE`（ISC）与 `README.md`，保留 Lucide／Feather 的原始署名。原生界面其余控件使用系统 SF Symbols。
+- `resources/icons/`：Lucide SVG，见该目录的 `LICENSE`（ISC）与 `README.md`，保留 Lucide／Feather 的原始署名。macOS 安装包提供 `LICENSE-LUCIDE`，Windows 安装包提供 `licenses/Lucide.txt`。Mac 还使用系统 SF Symbols。
 - `resources/DeskFuse-icon.svg`、`deskfuse-status-icon.svg`、`dmg-background.svg`：项目维护的品牌与安装图形源，自有部分按项目 MITNC-1.1 分发；派生 PNG 和 ICNS 由 `scripts/generate-assets.sh` 生成，透明中心图可用 `scripts/export-center-icon.py` 单独导出。
-- `resources/mice/` 和 `DeskFuseApp/Resources/Mice/` 中的 G502 LIGHTSPEED、MX Master 3 产品照片来自 Logitech，未作修改。来源见[产品图片清单](resources/mice/SOURCES.md)。项目许可不覆盖这些照片及商标。
+- 鼠标设置使用项目绘制的[按键示意图](resources/mice/SOURCES.md)，两端使用项目绘制的[电脑图标](resources/windows-pc.svg)。Logitech 和设备型号用于识别兼容产品，商标归各自权利人所有。
 - `resources/microphone/` 中的驱动安装与兼容脚本、`driver-identity.json` 由项目维护，用于本机虚拟麦克风组件的安装、修复与卸载。
 
 ## Apple 系统框架
