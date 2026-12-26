@@ -377,6 +377,56 @@ class ReleaseTests(unittest.TestCase):
             self.assertEqual(len(upload.call_args_list), len(release.ASSETS))
             self.assertIn("ad-hoc signed, not notarized", notes[0])
 
+    def test_stable_release_marks_latest_after_upload_verification(self):
+        self.data["version"] = "1.0.0"
+        self.save()
+        (self.root / ".signing").write_text("developer-id\ntrue\n")
+        self.make_inventory()
+        (self.root / "CHANGELOG.md").write_text("## [1.0.0]\nStable release")
+        digests = self.local_digests(release.ASSETS)
+        with (patch.object(release, "ROOT", self.root),
+              patch.object(release, "version", return_value="1.0.0"),
+              patch.object(release, "probe", side_effect=[False, True]),
+              patch.object(release, "draft_release", return_value=None),
+              patch.object(release, "upload_assets") as upload,
+              patch.object(release, "remote_asset_digests", return_value=digests),
+              patch.object(release.subprocess, "run") as runner):
+            release.publish(self.root, "owner/repo", "v1.0.0", self.commit)
+        upload.assert_called_once()
+        create, edit = [call.args[0] for call in runner.call_args_list]
+        self.assertIn("--draft", create)
+        self.assertNotIn("--prerelease", create)
+        self.assertEqual(create[create.index("--title") + 1], "DeskFuse v1.0.0")
+        self.assertIn("--draft=false", edit)
+        self.assertIn("--prerelease=false", edit)
+        self.assertIn("--latest=true", edit)
+
+    def test_stable_requires_both_mac_architectures_notarized(self):
+        self.data["version"] = "1.0.0"
+        self.save()
+        (self.root / ".signing-arm64").write_text("developer-id\ntrue\n")
+        (self.root / ".signing-x86_64").write_text("developer-id\nfalse\n")
+        with self.assertRaisesRegex(ValueError, "stable release requires"):
+            self.make_inventory()
+
+    def test_stable_probe_retries_only_matching_channel(self):
+        self.data["version"] = "1.0.0"
+        self.save()
+        remote = {"draft": False, "prerelease": False,
+                  "assets": [{"name": name} for name in release.ASSETS]}
+        with (patch.object(release, "ROOT", self.root),
+              patch.object(release, "version", return_value="1.0.0"),
+              patch.object(release, "api"),
+              patch.object(release, "remote_release", return_value=remote),
+              patch.object(release, "remote_asset_digests", return_value=None),
+              patch.object(release, "download_assets"),
+              patch.object(release, "verify_inventory") as verify):
+            self.assertTrue(release.probe("owner/repo", "v1.0.0", self.commit))
+            verify.assert_called_once()
+            remote["prerelease"] = True
+            with self.assertRaisesRegex(ValueError, "channel"):
+                release.probe("owner/repo", "v1.0.0", self.commit)
+
     def test_publish_notes_for_notarized_build(self):
         (self.root / ".signing").write_text("developer-id\ntrue\n")
         self.make_inventory()

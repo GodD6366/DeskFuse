@@ -19,7 +19,7 @@ export function useDownloads() {
   const { release } = useLatestRelease()
 
   const tag = computed(() => release.value?.tag || FALLBACK_RELEASE_TAG)
-  const prerelease = computed(() => release.value?.prerelease ?? true)
+  const prerelease = computed(() => release.value?.prerelease ?? FALLBACK_RELEASE_TAG.startsWith('v0.'))
   const releaseUrl = computed(
     () => release.value?.url || `${REPOSITORY_URL}/releases/tag/${tag.value}`,
   )

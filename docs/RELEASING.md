@@ -31,7 +31,7 @@
 
 1. 修改根 `VERSION` 为 `X.Y.Z`。
 2. 更新 `CHANGELOG.md`。
-3. 运行 `swift build` 与 `swift test --no-parallel`，确认工作树干净可构建。
+3. 运行 `./scripts/check.sh`，确认工作树干净可构建。
 4. 删除仅用于新版本生成的旧 `release.json`，运行 `python3 scripts/release.py prepare` 分配新的 build number 与 release id（构建号账本在仓库外，见 `$HOME/Library/Application Support/DeskFuse-release/build-ledger`）。
 5. 运行 `python3 scripts/release.py validate`。
 6. 提交并推送 main，等待 main CI 通过。变更 `VERSION` 或 `release.json` 会自动触发完整检查。如果随后补交了修复，在最新 main 上手动运行 CI 并选择 `full`，确认 `macOS arm64 checks` 成功。日常的 `macOS arm64 build` 不能用于发版。
@@ -48,7 +48,7 @@ tag 必须同时满足：tag 为 `vX.Y.Z`、tag 提交内 `VERSION` 为 `X.Y.Z`�
 2. **Windows 安装包**：`windows-core` job 在 macOS runner 上只用 MinGW 交叉编译 `dfw_native.dll`，`windows-package` job 在 GitHub 托管 runner（`windows-latest`，先装 NSIS）上执行 `native/windows/scripts/package-windows.ps1`：`dotnet publish` 从 `native/windows/ui/DeskFuse.Windows.csproj` 产出唯一的 WinUI 3 应用目录，NSIS（`native/windows/installer/DeskFuse.nsi`）打成按用户目录安装的 `DeskFuse-windows-x64-setup.exe`，并写出 `.manifest.json` 与 `.sha256`。当前没有代码签名证书，因此该产物固定为 `not-signed`；`scripts/release.py` 只要求签名声明与 Authenticode 实际状态一致，不会把未签名包当作签名包发布。旧 Win32 外壳不再构建或进入发布流程。
 3. **磁盘映像与校验**：打包脚本生成 `DeskFuse-arm64.dmg` / `DeskFuse-x86_64.dmg`，由 `scripts/verify-dmg.sh` 校验架构、最低系统 `14.0`、动态库、rpath、签名与元数据一致性。
 4. **公证与离线票据**：`scripts/notarize-macos.sh` 提交 DMG 至 Apple notarytool 并 staple，再对同一签名的 `DeskFuse.app` staple 后重建 `DeskFuse-<version>-<arch>.zip`。
-5. **发布、Cask 与站点**：`.github/workflows/release.yml` 在 `ubuntu-24.04` 上汇总双架构产物，通过 `scripts/release.py inventory --swift ...` 与 `publish` 把 macOS 与 Windows 产物一起发布为 GitHub Prerelease，更新 `Casks/deskfuse.rb` 与 `web/src/config/distribution.json`，并显式触发 `pages.yml` 部署。
+5. **发布、Cask 与站点**：`.github/workflows/release.yml` 在 `ubuntu-24.04` 上汇总双架构产物，通过 `scripts/release.py inventory --swift ...` 与 `publish` 把 macOS 与 Windows 产物一起发布到 GitHub Releases（0.x 为预发行，1.0.0 起为正式版并标记 Latest，Windows 客户端仍单独标注 Beta），更新 `Casks/deskfuse.rb` 与 `web/src/config/distribution.json`，并显式触发 `pages.yml` 部署。
 6. **实机验收**：CI 通过不等于实机双设备验收通过；签名包上的剪贴板、文件传输、输入共享与自动更新需单独验收。
 
 ## 发行仓库合并

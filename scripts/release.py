@@ -75,12 +75,17 @@ MACOS_TARGET_ASSETS = {name: target for name, target in TARGET_ASSETS.items()
 LEGACY_RELEASE_VERSIONS = {"0.4.5"}
 
 
+def is_prerelease(release_version: str) -> bool:
+    """Tags use numeric X.Y.Z only. The 0.x series was distributed as previews."""
+    return release_version.startswith("0.")
+
+
 def validate(path: Path, expected: str, tag: str | None = None) -> dict:
     data = json.loads(path.read_text())
     if set(data) != {"version", "build_number", "release_id"}:
         raise ValueError("unexpected release descriptor fields")
     if not re.fullmatch(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", expected):
-        raise ValueError("first-release pipeline requires X.Y.Z (GitHub marks it prerelease)")
+        raise ValueError("release version must be X.Y.Z")
     if data["version"] != expected or (tag is not None and tag != f"v{expected}"):
         raise ValueError("tag, workspace version and release descriptor must match")
     if type(data["build_number"]) is not int or not 1 <= data["build_number"] <= 9999:
@@ -263,6 +268,9 @@ def verify_inventory(directory: Path, release: dict, commit: str, include_window
             signed = target_info.get("authenticode") == "Valid"
             if target_info.get("signing") != ("authenticode" if signed else "not-signed"):
                 raise ValueError("Windows installer signing metadata is invalid")
+        elif not is_prerelease(release["version"]) and (
+                target_info["signing"] != "developer-id" or not target_info["notarized"]):
+            raise ValueError(f"stable release requires Developer ID and notarization: {asset}")
         by_asset[asset] = target_info
     if set(by_asset) != set(target_map):
         raise ValueError("existing build information conflicts with source")
@@ -511,8 +519,8 @@ def probe(repo: str, tag: str, commit: str, include_windows: bool = True) -> boo
         return False
     if remote["draft"]:
         raise ValueError("unfinished release draft exists; inspect/delete that draft before retrying (do not recreate the tag)")
-    if not remote["prerelease"]:
-        raise ValueError("existing release is not a prerelease; refusing to overwrite")
+    if remote["prerelease"] != is_prerelease(release["version"]):
+        raise ValueError("existing release channel differs from version; refusing to overwrite")
     digests = remote_asset_digests(repo, tag, release, include_windows, remote=remote)
     remote_assets = {item["name"] for item in remote["assets"]}
     with tempfile.TemporaryDirectory(prefix="deskfuse-release-verify-") as temporary:
@@ -536,12 +544,20 @@ def publish(directory: Path, repo: str, tag: str, commit: str, include_windows: 
         print("Existing published release verified; unchanged.")
         return
     info = json.loads((directory / "build-info.json").read_text())
+    preview = is_prerelease(release["version"])
     arm64_info = next(item for item in info["targets"] if item["asset"] == DISTRIBUTION["assets"]["arm64"])
     if arm64_info.get("signing") == "developer-id" and arm64_info.get("notarized") is True:
         signing_note = "**Developer ID signed and notarized.** Gatekeeper should accept the stapled app and DMG; do not disable SIP."
     else:
         signing_note = "**Experimental prerelease: ad-hoc signed, not notarized.** macOS may block launch; see README installation limitations."
+    windows_note = ""
+    if include_windows:
+        windows_note = "Windows 11 x64 (Beta)"
+        if any(item["signing"] == "not-signed" for item in info["targets"]):
+            windows_note += " — unsigned installer. Verify its SHA-256 against SHA256SUMS."
+        windows_note += "\n\n"
     notes = (f"macOS 14+ · Apple Silicon (arm64) and Intel (x86_64)\n\n"
+             f"{windows_note}"
              "Website download: open the app zip and follow the install window. "
              "Homebrew also installs the app zip. An installed Developer ID build replaces itself from "
              f"`{ARM64_APP_ZIP}` and does not show that window. "
@@ -561,7 +577,10 @@ def publish(directory: Path, repo: str, tag: str, commit: str, include_windows: 
         # A previous attempt may have left its draft behind; reusing it lets a
         # failed publish be retried without recreating the tag or the release.
         if draft_release(repo, tag) is None:
-            subprocess.run(["gh", "release", "create", tag, "--repo", repo, "--verify-tag", "--draft", "--prerelease", "--title", f"DeskFuse {tag} (prerelease)", "--notes-file", str(path)], check=True)
+            title = f"DeskFuse {tag}" + (" (prerelease)" if preview else "")
+            options = ["--prerelease"] if preview else []
+            subprocess.run(["gh", "release", "create", tag, "--repo", repo, "--verify-tag", "--draft",
+                            *options, "--title", title, "--notes-file", str(path)], check=True)
         asset_names = ASSETS if include_windows else MACOS_ASSETS
         upload_assets(directory, repo, tag, asset_names)
         # Verify the uploaded bytes while still a draft; a mismatch leaves an
@@ -581,7 +600,8 @@ def publish(directory: Path, repo: str, tag: str, commit: str, include_windows: 
             for name, digest in digests.items():
                 if checksum(directory / name) != digest:
                     raise ValueError(f"uploaded asset digest mismatch: {name}")
-        subprocess.run(["gh", "release", "edit", tag, "--repo", repo, "--draft=false", "--prerelease", "--latest=false"], check=True)
+        channel = ["--prerelease", "--latest=false"] if preview else ["--prerelease=false", "--latest=true"]
+        subprocess.run(["gh", "release", "edit", tag, "--repo", repo, "--draft=false", *channel], check=True)
     if not probe(repo, tag, commit, include_windows=include_windows):
         raise ValueError("release publication was not confirmed")
 

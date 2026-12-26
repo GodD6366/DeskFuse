@@ -4,7 +4,7 @@
 
 Please [report vulnerabilities privately](https://github.com/GodD6366/DeskFuse/security/advisories/new). Include the version, platform, minimal reproduction using synthetic data and likely impact. If unavailable, open a contact-only issue. Keep sensitive details, credentials, clipboard contents and identity files out of public reports.
 
-当前主要跟进开发分支与最新预发行版。旧实验版本没有长期支持或响应时限承诺。
+当前主要跟进开发分支与最新发行版。旧实验版本没有长期支持或响应时限承诺。
 
 ## 设备信任
 

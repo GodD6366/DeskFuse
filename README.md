@@ -47,7 +47,7 @@ brew install --cask godd6366/deskfuse/deskfuse
 
 ## 隐私与反馈
 
-配对前请阅读[哪些内容会同步、如何停用与解除信任](PRIVACY.md)。开发分支支持符合条件的敏感剪贴板内容跨设备传输，即使它们不会写入 DeskFuse 历史。不同版本可能有差异，请对照[发行记录](CHANGELOG.md)。
+配对前请阅读[哪些内容会同步、如何停用与解除信任](PRIVACY.md)。从 1.0.0 起，符合条件的敏感剪贴板内容可以跨设备传输，即使它们不会写入 DeskFuse 历史。不同版本可能有差异，请对照[发行记录](CHANGELOG.md)。
 
 [使用讨论](https://github.com/GodD6366/DeskFuse/discussions) · [报告问题](https://github.com/GodD6366/DeskFuse/issues/new/choose) · [私密报告漏洞](SECURITY.md) · [路线图](ROADMAP.md)
 

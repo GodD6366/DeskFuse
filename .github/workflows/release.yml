@@ -1,4 +1,4 @@
-name: Prerelease
+name: Release
 
 on:
   push:
@@ -16,7 +16,7 @@ permissions:
 # 自托管 macOS runner 仅执行受 tag ruleset 保护的 v* 发行提交。
 
 concurrency:
-  group: prerelease-${{ github.ref }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -319,7 +319,7 @@ jobs:
           cp dist/x86_64/signing-x86_64.txt dist/.signing-x86_64
           python3 scripts/release.py inventory --directory dist --commit "$GITHUB_SHA" \
             --swift "$(cat dist/arm64/swift.txt)"
-      - name: Verify, upload draft, then publish prerelease
+      - name: Verify, upload draft, then publish release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}

@@ -18,7 +18,7 @@
 
 **有可能。** 剪贴板同步开启时，普通文本、图片、文件信息等可发送到其他设备，并进入本地和对端历史。较大的内容可在需要时传输。收藏、自定义列表和其中的内容也可在重连后同步。
 
-- 当前 `main` 在两端都支持敏感剪贴板同步时，可以通过内存传输不超过 1 MiB 的**带敏感标记的内容**。两端均不写入 DeskFuse 历史，但接收端会将其放入系统剪贴板，其他有权限的应用仍可能读到。
+- 从 1.0.0 起，在两端都支持敏感剪贴板同步时，可以通过内存传输不超过 1 MiB 的**带敏感标记的内容**。两端均不写入 DeskFuse 历史，但接收端会将其放入系统剪贴板，其他有权限的应用仍可能读到。
 - [v0.14.9](https://github.com/GodD6366/DeskFuse/releases/tag/v0.14.9) 不支持上述敏感同步能力。当前版本不会通过这条路径向不支持的旧端发送带标记的内容。
 - 从网页、短信或其他应用复制的密码和验证码可能属于**未标记的普通文本**。DeskFuse 无法保证自动识别所有秘密。需要保密时，先关闭剪贴板功能，优先使用密码管理器自动填充。重新开启前，用无敏感信息的内容替换系统剪贴板。
 
@@ -53,6 +53,6 @@
 
 Pair only computers you trust. Clipboard and input sharing are on by default during setup. Members of the same trusted device network can introduce one another without another prompt. An authorized controller may operate a locked screen where the OS permits it.
 
-On `main`, two compatible devices can sync marked sensitive items to the system clipboard without adding them to DeskFuse history. This capability is absent from v0.14.9. Unmarked passwords and codes can enter ordinary history. Disable clipboard sharing before copying secrets. Unpair and remove stored copies on each device.
+Starting with 1.0.0, two compatible devices can sync marked sensitive items to the system clipboard without adding them to DeskFuse history. This capability is absent from v0.14.9. Unmarked passwords and codes can enter ordinary history. Disable clipboard sharing before copying secrets. Unpair and remove stored copies on each device.
 
 Paired desktop sessions use encrypted direct connections. Phone transfers use local HTTP. Connected AI tools may forward data to their providers. Public updates contact GitHub or the DeskFuse mirror. The website can count downloads and Homebrew copy clicks and use Cloudflare Web Analytics. See [SECURITY.md](SECURITY.md) to report a concern privately.

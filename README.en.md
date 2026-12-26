@@ -47,7 +47,7 @@ For Macs and iPads on the same Apple Account, try [Universal Control](https://su
 
 ## Privacy and support
 
-Read [what syncs and how to revoke trust](PRIVACY.md) before pairing. The development branch can transfer eligible concealed clipboard items even when they are excluded from DeskFuse history. Check the [release notes](CHANGELOG.md) for your build.
+Read [what syncs and how to revoke trust](PRIVACY.md) before pairing. Starting with 1.0.0, DeskFuse can transfer eligible concealed clipboard items even when they are excluded from DeskFuse history. Check the [release notes](CHANGELOG.md) for your build.
 
 [Discussions](https://github.com/GodD6366/DeskFuse/discussions) · [Report a bug](https://github.com/GodD6366/DeskFuse/issues/new/choose) · [Private security reports](SECURITY.md) · [Roadmap](ROADMAP.md)
 

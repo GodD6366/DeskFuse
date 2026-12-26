@@ -1,6 +1,6 @@
 # macOS Developer ID 与公证凭据
 
-公开 GitHub 预发行必须用 **Developer ID Application** 签名、打开 hardened runtime，再交给 Apple `notarytool` 公证并 staple。贡献者本机和 main 分支的 Homebrew artifact 仍可显式 `CODESIGN_IDENTITY=-`，不需要这些凭据。
+公开 GitHub 发行必须用 **Developer ID Application** 签名、打开 hardened runtime，再交给 Apple `notarytool` 公证并 staple。贡献者本机和 main 分支的 Homebrew artifact 仍可显式 `CODESIGN_IDENTITY=-`，不需要这些凭据。
 
 把下面 6 个值加到源码仓库 `GodD6366/DeskFuse` 的 **Settings → Environments → release → Environment secrets**（仅 `v*` tag 可部署），不要放在仓库级 secrets。不要提交到 Git，不要写进 issue 或 PR。本机调试可放在被忽略的 `.env`（变量名见根目录 `.env.example`）。
 
