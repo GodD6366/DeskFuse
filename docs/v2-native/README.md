@@ -9,7 +9,7 @@
 | 维度 | 方案 | 依据文档 |
 |---|---|---|
 | 客户端技术栈 | macOS 14+（arm64 / x86_64）使用 Swift 6 + AppKit/SwiftUI，Windows 11 x64 使用 C++23 + WinUI 3 | [ADR-001](ADR-001-native-per-platform-no-rust.md) |
-| 传输与安全 | macOS 支持 QUIC 与 TCP，Windows 使用 TLS over TCP。直接配对需确认，网内成员引入遵循本地排除策略，业务连接校验完整 SPKI pin | [ADR-002](ADR-002-quic-mtls-transport-and-vpn-bypass.md) |
+| 传输与安全 | macOS 支持 QUIC 与 TCP，Windows 支持 MsQuic 主动连接与 TLS over TCP 回退。直接配对需确认，网内成员引入遵循本地排除策略，业务连接校验完整 SPKI pin | [ADR-002](ADR-002-quic-mtls-transport-and-vpn-bypass.md) |
 | 输入正确性 | 租约、状态屏障、累计位移／滚动、可靠转换锚点；热切失败时撤权并释放输入，不承诺拖动无缝延续 | [协议草案](PROTOCOL_SPEC.md) |
 | 进程与内存 | macOS 主 App、专用输入线程、按需辅助进程与虚拟麦克风 HAL。Windows 在普通用户会话内加载原生核心，服务分层仍为设想 | [ADR-003](ADR-003-process-model-and-memory-reclamation.md)、[ADR-006](ADR-006-windows-session-and-privilege-boundaries.md) |
 | 鼠标自定义 | HID++ 按型号／连接方式验证能力与崩溃恢复；发送原始控制事件，由受控端按应用规则解析意图 | [ADR-004](ADR-004-hidpp-mouse-and-intent-sync.md) |

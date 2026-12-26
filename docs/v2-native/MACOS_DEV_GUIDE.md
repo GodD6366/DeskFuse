@@ -9,6 +9,8 @@
 
 ## 2. 常用开发命令
 
+初次参与请用 `swift build` 或 `./scripts/build.sh`，两者都无需团队证书。只有已配置团队签名的维护者才使用 `dev.sh`。
+
 ```sh
 # 仅编译 SwiftPM 目标（快速验证）
 swift build

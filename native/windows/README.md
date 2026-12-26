@@ -1,18 +1,19 @@
-# DeskFuse Windows（原生预览）
+# DeskFuse Windows（原生 Beta）
 
 这是 DeskFuse v2 的原生 Windows 端第一版，目标是与 macOS 原生客户端直接互通，不依赖
 Rust、Go 或 WebView。当前实现覆盖：
 
 - P-256 自签身份、TLS 1.3 双向认证、完整 SPKI pin 校验、首次配对与持久信任。
+- mDNS 发现、多设备互联、MsQuic 主动连接与 TLS over TCP 回退。支持检查和下载安装更新。
 - 基于 `deskfuse/2-tcp` 的 Control/InputControl/Motion 逻辑复用与心跳。
-- 双向剪贴板与本地历史：文本、PNG（读 DIB 转 PNG，写 PNG 转 DIB/PNG）、HTML、RTF，支持分类筛选、搜索、收藏、自定义列表与空格大尺寸预览；单个跨设备同步 Offer 总大小不超过 1 MiB。
+- 双向剪贴板与本地历史：文本、PNG（读 DIB 转 PNG，写 PNG 转 DIB/PNG）、HTML、RTF，支持分类筛选、搜索、收藏、自定义列表与空格大尺寸预览；大内容需双方协商独立传输链路。
 - 键鼠共享两个方向：
   - macOS 控制 Windows：声明显示器、租约、准可靠 Motion + 可靠 Transition，
     `SendInput` 键盘/鼠标注入，撤权时释放全部按键。
   - Windows 控制 macOS：低级键盘/鼠标 Hook 捕获并抑制本地输入，累计位移，
     请求 Mac 租约并发送输入；`Ctrl+Alt+Esc` 立即停止控制。
 - 远程控制：Windows 与 Mac 的普通物理桌面均可走 DeskFuse 原生串流；Windows Host 使用桌面采集、Media Foundation H.264 编码和 SendInput，RDP 仅作为特殊权限场景 fallback。
-- 局域网传输：与已配对 Mac 双向收发单个普通文件，支持直接拖拽文件发送；Windows 接收时选择保存位置，不覆盖已有文件。
+- 局域网传输：与已配对 Mac 双向收发文件与文件夹，共享暂存抽屉，支持直接拖拽文件发送；Windows 接收时选择保存位置，不覆盖已有文件。
 - C++23 原生核心（`dfw_native.dll`）+ WinUI 3 桌面主界面（`native/windows/ui/`），对齐 macOS DeskFuse 视觉体系，不使用 WebView。
 
 ## 构建
@@ -96,17 +97,14 @@ native/windows/scripts/test-windows-protocol.sh
 
 ## 已知边界
 
-- 只实现 TCP 传输；QUIC 主线、mDNS 发现、多个 peer、音频、工作流和
-  自动更新尚未接入。首次配对后如果 Mac 主连接端口变化，可在窗口的「主端口」填入 Mac 当前等待端口。
+- 双端互操作测试覆盖 TCP 主连接。MsQuic、发现与网络切换还需要独立实机验收。
 - Windows 端是普通用户会话进程，不是 Session 0 服务 + Agent；锁屏、UAC 安全桌面、
   管理员窗口（UIPI）和跨用户/RDP 隔离未实现。远程控制只适用于同一用户会话的普通桌面。
-- 剪贴板为主动快照，不使用 `WM_RENDERFORMAT` 延迟渲染；超过 1 MiB 的内容不会发送。
+- 剪贴板为主动快照，不使用 `WM_RENDERFORMAT` 延迟渲染。
 - Windows 与 Mac 的普通桌面均使用 DeskFuse 的独立 Remote View 串流；Mac 连接 Windows 时不再要求开启 RDP。RDP 仅在原生串流不可用、需要特殊权限或进入未支持的安全桌面场景时作为 fallback。Windows 端当前不提供虚拟显示器。
 - Windows 远程应用（实验性）使用 Windows Graphics Capture 采集单个窗口。配对后在「远程控制 → 远程应用」选择已打开的应用或开始菜单中的本地无参数 EXE 快捷方式。应用仍显示在被控机当前桌面，一次共享一个窗口。目标窗口被遮挡时无法点击被挡住的部分，键盘输入需要该窗口位于前台。关闭、隐藏或最小化会结束采集，采集失败不会改传整个桌面。
 - 反馈问题时在 Windows「设置 → 诊断日志」导出压缩包；包含引擎日志，不包含剪贴板数据库或设备密钥。
-- 文件传输不包含文件夹、剪贴板文件或断点续传。
-- 控制器只把本地捕获发送到 Mac；不支持边角切换、拖放、HID++ 或鼠标配置同步。
-- 未签名、未公证。Windows SmartScreen 可能提示；当前不提供自动启动，安装包为未签名 NSIS 安装器。
+- Windows Beta 使用未签名的 NSIS 安装器。SmartScreen 可能提示，请核对下载来源与文件校验和。
 - 实机 Windows 的桌面采集、Media Foundation 编码、WIC、剪贴板、SendInput、低级 Hook、UIPI 和防火墙矩阵仍需验证；
   当前的自动化证据只有 macOS 上对真实 Swift 核心的 TCP 互通和交叉编译。
 

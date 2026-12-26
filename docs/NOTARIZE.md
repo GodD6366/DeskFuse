@@ -33,7 +33,7 @@
 1. 打开 [https://developer.apple.com/account](https://developer.apple.com/account) 并登录。
 2. 进入 **Membership details**。
 3. 复制 **Team ID**（10 个大写字母/数字，例如 `A1B2C3D4E5`）。
-4. 仓库 → **Settings → Secrets and variables → Actions → New repository secret**，名称 `APPLE_TEAM_ID`，值粘贴 Team ID。
+4. 仓库 → **Settings → Environments → release → Environment secrets**，名称 `APPLE_TEAM_ID`，值粘贴 Team ID。
 
 本机核对：
 
@@ -118,8 +118,8 @@ base64 -i AuthKey_XXXXXXXXXX.p8 | pbcopy
 
 ## 5. 加到 GitHub 之后
 
-1. 六个主 secret 都在 **Settings → Secrets and variables → Actions** 里（备用两项可空）。
-2. 推送 `vX.Y.Z` tag 后，发行 workflow 的打包 job 应导入证书、用 Developer ID + hardened runtime 打包、`notarytool submit --wait`、staple，再写 `build-info.json` 的 `signing=developer-id`、`notarized=true`。`main` 目前还没有这条流水线，需要先补齐打包与 DMG 步骤，见 [发行指南](RELEASING.md#v2-发行流水线待补齐)。
+1. 六个主 secret 都在 **Settings → Environments → release → Environment secrets** 里（备用两项可空）。
+2. 推送 `vX.Y.Z` tag 后，发行 workflow 的打包 job 应导入证书、用 Developer ID + hardened runtime 打包、`notarytool submit --wait`、staple，再写 `build-info.json` 的 `signing=developer-id`、`notarized=true`。打包与 DMG 校验步骤见[发行指南](RELEASING.md#v2-发行流水线要点)。
 3. 缺任何必需 secret 时该 job 直接失败，**不会再发 ad-hoc 公开包**。
 4. 证书轮换：重新导出 `.p12` / 新建 API Key，更新对应 secret；不要改 bundle id `com.deskfuse.app`。
 
