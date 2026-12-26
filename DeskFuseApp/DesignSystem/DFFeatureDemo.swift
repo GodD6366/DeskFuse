@@ -92,7 +92,9 @@ struct DFFeatureDemo: View {
                                 y: (size.height - Self.size.height * scale) / 2)
             context.scaleBy(x: scale, y: scale)
             let art = DFDemoIllustration(context: context, dark: dark)
-            art.scene(feature, progress)
+            // A drag can reach exactly one cycle. Use the same phase as the timeline
+            // so periodic functions render the first and last frame identically.
+            art.scene(feature, progress - floor(progress))
         }
     }
 }

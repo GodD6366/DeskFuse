@@ -618,14 +618,37 @@ struct MouseShortcutRecordingSheet: View {
 
 // MARK: - Bottom Dock Popovers (Feel / SmartShift / Device Info / Sync)
 
+struct MouseDPIEdit {
+    private(set) var draft: UInt16?
+
+    mutating func begin(current: UInt16) {
+        draft = current
+    }
+
+    mutating func change(_ raw: Double, range: HIDPPDPILevels.Range, current: UInt16) -> UInt16? {
+        let bounded = min(Double(range.high), max(Double(range.low), raw))
+        let steps = ((bounded - Double(range.low)) / Double(range.step)).rounded()
+        let target = range.low + UInt16(steps) * range.step
+        // Keyboard and accessibility changes can arrive without a drag session.
+        guard draft != nil else { return target == current ? nil : target }
+        draft = target
+        return nil
+    }
+
+    mutating func end(current: UInt16) -> UInt16? {
+        defer { draft = nil }
+        guard let draft, draft != current else { return nil }
+        return draft
+    }
+}
+
 struct MouseFeelPopover: View {
     let address: MouseDeviceOption.Address
     let model: MousePhotoModel?
     @ObservedObject var live: MouseHardwareLiveController
     let manager: HIDPPManager
 
-    @State private var draftDPI: Double = 1000
-    @State private var draggingDPI = false
+    @State private var dpiEdit = MouseDPIEdit()
 
     private var commonPresets: [UInt16] {
         guard let levels = live.dpiLevels else { return [] }
@@ -649,7 +672,7 @@ struct MouseFeelPopover: View {
                     HStack {
                         Text("指针灵敏度").font(DFType.bodyMedium)
                         Spacer()
-                        Text("\(Int((draggingDPI ? draftDPI : Double(setting.dpi)).rounded()).formatted()) DPI")
+                        Text("\(Int(dpiEdit.draft ?? setting.dpi).formatted()) DPI")
                             .font(DFType.monoStrong)
                             .foregroundStyle(DFPalette.accent)
                             .monospacedDigit()
@@ -659,21 +682,19 @@ struct MouseFeelPopover: View {
                         // Snap in the binding only. Slider's step draws a tick for every DPI level.
                         Slider(
                             value: Binding(
-                                get: { draggingDPI ? draftDPI : Double(setting.dpi) },
+                                get: { Double(dpiEdit.draft ?? setting.dpi) },
                                 set: { raw in
-                                    let step = Double(max(1, range.step))
-                                    let snapped = Double(range.low) + ((raw - Double(range.low)) / step).rounded() * step
-                                    draftDPI = min(Double(range.high), max(Double(range.low), snapped))
+                                    if let target = dpiEdit.change(raw, range: range, current: setting.dpi) {
+                                        Task { await live.setDPI(target, address: address, manager: manager) }
+                                    }
                                 }
                             ),
                             in: Double(range.low)...Double(range.high),
                             onEditingChanged: { editing in
-                                draggingDPI = editing
-                                if !editing {
-                                    let target = UInt16(draftDPI.rounded())
-                                    if target != setting.dpi {
-                                        Task { await live.setDPI(target, address: address, manager: manager) }
-                                    }
+                                if editing {
+                                    dpiEdit.begin(current: setting.dpi)
+                                } else if let target = dpiEdit.end(current: setting.dpi) {
+                                    Task { await live.setDPI(target, address: address, manager: manager) }
                                 }
                             }
                         )
@@ -743,12 +764,7 @@ struct MouseFeelPopover: View {
         }
         .padding(DFSpace.l)
         .frame(width: 320, alignment: .leading)
-        .onAppear {
-            if let dpi = live.dpiSetting?.dpi { draftDPI = Double(dpi) }
-        }
-        .onChange(of: live.dpiSetting?.dpi) { _, newValue in
-            if !draggingDPI, let newValue { draftDPI = Double(newValue) }
-        }
+        .onChange(of: address) { _, _ in dpiEdit = MouseDPIEdit() }
     }
 }
 

@@ -554,7 +554,16 @@ struct MainShellView: View {
                 ClipboardPageView(runtime: runtime, model: state.history,
                                   openWorkflows: { state.page = .workflows })
             case .ai:
-                AIIntegrationPageView(runtime: runtime, model: runtime.aiIntegration)
+                if let model = runtime.readyAIIntegration {
+                    AIIntegrationPageView(runtime: runtime, model: model)
+                } else if let error = runtime.startupError {
+                    DFEmptyState(icon: .alert, title: "本机数据未能打开", message: error,
+                                 actionTitle: "重试", action: { runtime.start() },
+                                 secondaryTitle: "反馈问题", secondaryAction: { DeskFuseSupport.feedback(error: error) })
+                } else {
+                    ProgressView("正在打开本机数据…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             case .workflows:
                 let (model, automation) = state.workflows
                 WorkflowsPageView(runtime: runtime, model: model, automation: automation)

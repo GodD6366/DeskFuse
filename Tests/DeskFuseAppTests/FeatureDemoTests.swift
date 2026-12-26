@@ -48,17 +48,30 @@ struct FeatureDemoTests {
     func illustrationsRenderMotionAndAStableLoop(feature: NativeFeature) throws {
         _ = NSApplication.shared
         for dark in [false, true] {
+            // Compare independently drawn frames in the same bitmap format and color space.
+            let bounds = CGRect(origin: .zero, size: DFFeatureDemo.size)
+            let colorSpace = try #require(CGColorSpace(name: CGColorSpace.sRGB))
+            let context = try #require(CGContext(
+                data: nil, width: Int(bounds.width), height: Int(bounds.height),
+                bitsPerComponent: 8, bytesPerRow: Int(bounds.width) * 4,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
             func pixels(at progress: Double) throws -> Data {
                 let scene = DFFeatureDemo.frame(feature, progress: progress, dark: dark)
-                    .frame(width: 560, height: 244)
-                let image = try #require(ImageRenderer(content: scene).cgImage)
-                return try #require(image.dataProvider?.data) as Data
+                    .frame(width: bounds.width, height: bounds.height)
+                context.clear(bounds)
+                context.saveGState()
+                ImageRenderer(content: scene).render { _, draw in draw(context) }
+                context.restoreGState()
+                return Data(bytes: try #require(context.data), count: context.bytesPerRow * context.height)
             }
             let first = try pixels(at: 0)
             let final = try pixels(at: 1)
             let moving = try pixels(at: 0.43)
             let still = try pixels(at: DFFeatureDemo.still)
             #expect(first.elementsEqual(final))
+            #expect(try pixels(at: 0.25).elementsEqual(pixels(at: 1.25)))
             #expect(!first.elementsEqual(moving))
             #expect(!still.elementsEqual(moving))
         }

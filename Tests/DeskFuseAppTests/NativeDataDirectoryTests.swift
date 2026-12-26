@@ -63,6 +63,7 @@ struct NativeDataDirectoryTests {
             #expect(runtime.startupError != nil)
             #expect(!runtime.canResetPreferences)
             #expect(runtime.session == nil)
+            #expect(runtime.readyAIIntegration == nil)
             #expect(readyCount == 0)
             try fixture.complete(targetID: UUID().uuidString)
             runtime.start()
@@ -75,11 +76,13 @@ struct NativeDataDirectoryTests {
         try await waitUntilReady(runtime)
         #expect(readyCount == 1)
         #expect(runtime.directory == fixture.target)
+        #expect(runtime.readyAIIntegration != nil)
+        #expect(FileManager.default.fileExists(atPath: NativeAIEndpointStore.keyFileURL(forBaseDataDirectory: fixture.target).path))
         #expect(runtime.preferences.permissionOnboardingCompleted)
         #expect(try await runtime.session?.rows(query: "existing native entry", favorites: false).first?.id == entry)
         try await runtime.close()
         #expect(try Data(contentsOf: file) == original)
-        for path in ["history.sqlite", "Settings"] {
+        for path in ["history.sqlite", "Settings", NativeAIEndpointStore.keyFileName] {
             #expect(!FileManager.default.fileExists(atPath: fixture.base.appendingPathComponent(path).path))
         }
     }

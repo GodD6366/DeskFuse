@@ -115,6 +115,8 @@ final class AppRuntime: ObservableObject {
     let fileShelf = FileShelfController()
     lazy var lanWeb = LanWebSharingModel(runtime: self)
     lazy var aiIntegration = AIIntegrationModel(runtime: self)
+    // Creating the model also creates a persistent key in the active directory.
+    var readyAIIntegration: AIIntegrationModel? { isReady ? aiIntegration : nil }
     lazy var updates = NativeUpdateModel(runtime: self)
     lazy var remoteClipboardPaste = RemoteClipboardPasteController(
         board: board,

@@ -1,8 +1,24 @@
 import DeskFuseAppSupport
+import DeskFuseCore
 import Testing
 @testable import DeskFuseApp
 
 struct MouseButtonMapTests {
+    @Test func dpiOnlyCommitsAnActualChangeAndUsesTheCurrentPreset() throws {
+        let range = try #require(HIDPPDPILevels(rangeLow: 100, step: 50, high: 25600).range)
+        var edit = MouseDPIEdit()
+        edit.begin(current: 1200)
+        #expect(edit.draft == 1200)
+        #expect(edit.end(current: 1200) == nil)
+        edit.begin(current: 2400)
+        #expect(edit.draft == 2400)
+        #expect(edit.change(1627, range: range, current: 2400) == nil)
+        #expect(edit.end(current: 2400) == 1650)
+        #expect(edit.draft == nil)
+        #expect(edit.change(1700, range: range, current: 1650) == 1700)
+        #expect(edit.end(current: 1700) == nil)
+    }
+
     @Test(arguments: [MousePhotoModel?.none] + MousePhotoModel.allCases.map(Optional.some))
     func listCoversEveryControlAndKeepsTheSameNumbersAcrossViews(model: MousePhotoModel?) throws {
         let buttons = MouseButtonMap(model: model, hasDPI: false).entries
