@@ -68,9 +68,19 @@ def app_zip_name(version: str, arch: str) -> str:
     return f"DeskFuse-{version}-{arch}.zip"
 
 
+def published_version(active: dict, root: Path = ROOT) -> str:
+    # The release job refreshes the cask only after publishing the assets.
+    # main's release.json can already describe the next, unpublished build.
+    cask = root / "Casks" / f'{active["cask_token"]}.rb'
+    versions = re.findall(r'^  version "([0-9]+\.[0-9]+\.[0-9]+)"$', cask.read_text(), re.MULTILINE)
+    if len(versions) != 1:
+        raise ValueError("expected one published version in the generated cask")
+    return versions[0]
+
+
 def website_projection(active: dict, root: Path = ROOT) -> dict:
     legacy = active.get("legacy_release_repository", "")
-    version = release_version(root)
+    version = published_version(active, root)
     return {
         "schema_version": 1,
         "release_repository": active["release_repository"],

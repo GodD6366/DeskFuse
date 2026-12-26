@@ -366,11 +366,7 @@ jobs:
           set -euo pipefail
           cd source
           python3 scripts/update-cask.py --zip "../dist/$ARM64_ZIP" --version "${RELEASE_TAG#v}" --cask "$CASK_PATH"
-          git fetch --quiet --depth 1 origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
-          git show "$RELEASE_TAG:release.json" > /tmp/deskfuse-release-descriptor.json
-          cp /tmp/deskfuse-release-descriptor.json release.json
           python3 scripts/distribution-config.py --website-output web/src/config/distribution.json
-          git checkout -- release.json
           if git diff --quiet -- "$CASK_PATH" web/src/config/distribution.json; then
             echo "Homebrew cask already current"
             exit 0
