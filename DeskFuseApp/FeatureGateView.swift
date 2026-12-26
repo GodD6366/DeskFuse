@@ -35,7 +35,7 @@ extension NativeFeature {
         case .remoteControl: "把另一台电脑的窗口带到眼前"
         case .files: "把文件直接发到身边的电脑"
         case .microphone: "借用另一台 Mac 的麦克风"
-        case .mouse: "把常用操作放在鼠标侧键上"
+        case .mouse: "鼠标快捷键，设一次就够了"
         case .workflows: "把重复的步骤交给工作流"
         }
     }
@@ -53,7 +53,7 @@ extension NativeFeature {
         case .microphone:
             ["配对后，在本机应用里选择共享麦克风。应用使用时才传输声音。"]
         case .mouse:
-            ["为侧键指定切换桌面、返回或快捷键等操作。"]
+            ["在一台电脑上绑定侧键，快捷键会同步到已配对的电脑，切过去就能用。"]
         case .workflows:
             ["用模板压缩图片、清理文字，也可以自己组合步骤。", "重新开启会恢复之前启用的自动规则。"]
         }

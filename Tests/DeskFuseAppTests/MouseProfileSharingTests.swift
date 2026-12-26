@@ -43,9 +43,17 @@ struct MouseProfileSharingTests {
         receiver.register(incoming); receiver.attach(incoming)
         try await wait { receiver.selected == offline && sender.selectionAcknowledged && receiver.selectionAcknowledged }
         #expect(StandardMouseMapper.resolvedAction(controlID: 3, in: offline, bundleID: "com.apple.finder") == .copy)
+
+        let findShortcut = MouseActionIntent.keyChord([227, 9]) // Left Command + F
+        await sender.setButton(4, action: findShortcut)
+        let configured = try #require(sender.selected)
+        try await wait { receiver.selected == configured && sender.selectionAcknowledged && receiver.selectionAcknowledged }
+        let synced = try #require(receiver.selected)
+        #expect(StandardMouseMapper.resolvedAction(controlID: 4, in: synced, bundleID: nil) == findShortcut)
+
         await receiver.setButton(3, action: .paste, bundleID: "com.apple.finder")
         let edited = try #require(receiver.selected)
-        #expect(edited.version > offline.version)
+        #expect(edited.version > configured.version)
         try await wait { sender.selected == edited && receiver.selectionAcknowledged }
         await receiver.close(); await sender.close()
         let reopened = MouseProfilesModel(directory: firstProfiles)
