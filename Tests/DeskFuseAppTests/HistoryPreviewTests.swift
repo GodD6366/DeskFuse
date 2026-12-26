@@ -106,14 +106,20 @@ struct HistoryPreviewTests {
                 return panel.contentView
             }
             try await wait("\(name) preview missing overlay") { overlay(in: layout()) != nil }
-            let overlay = try #require(overlay(in: window()?.contentView))
-            try await wait("\(name) overlay bounds: \(overlay.bounds), content: \(String(describing: window()?.contentView?.bounds))") {
-                _ = layout()
-                return overlay.bounds.height > 0 && abs(overlay.bounds.width - overlay.bounds.height * 4 / 3) < 2
+            // SwiftUI can replace the AppKit view during a display pass. Check
+            // layout and Live Text on the same, currently attached overlay.
+            func fittedOverlay() -> ImageAnalysisOverlayView? {
+                guard let current = overlay(in: layout()), current.window === window(),
+                      current.bounds.height > 0,
+                      abs(current.bounds.width - current.bounds.height * 4 / 3) < 2 else { return nil }
+                return current
             }
+            try await wait("\(name) preview missing fitted overlay") { fittedOverlay() != nil }
             guard ImageAnalyzer.isSupported else { return false }
-            try await wait("\(name) preview missing VisionKit analysis") { overlay.analysis != nil }
-            let transcript = try #require(overlay.analysis?.transcript)
+            try await wait("\(name) preview missing VisionKit analysis on the visible image") {
+                fittedOverlay()?.analysis != nil
+            }
+            let transcript = try #require(fittedOverlay()?.analysis?.transcript)
             let environment = ProcessInfo.processInfo.environment
             if transcript.isEmpty, environment["GITHUB_ACTIONS"] == "true",
                environment["RUNNER_ENVIRONMENT"] == "github-hosted" {
