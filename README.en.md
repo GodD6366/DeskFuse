@@ -20,7 +20,7 @@ A macOS-first native desktop collaboration app (Swift 6 + SwiftUI): sync clipboa
 - Keyboard/mouse sharing workspace: real display layout, device activation, permission state and emergency reclaim; paired online Macs join automatically.
 - Remote control workspace: switch the target Mac in one page, preview its real display layout and open a remote desktop window, or pull a remote application into its own local window; hardware video codecs carry the screen while mouse, keyboard, scrolling and system shortcuts act on the remote Mac.
 - A health indicator in the sidebar footer summarizes anything that needs attention, and errors stay until handled or dismissed.
-- Workflows are an advanced feature, off by default and enabled from Settings → Advanced.
+- Workflows are off by default. Turn them on from Workflows or manage them in Settings → General → Feature Management. Turning them off keeps saved workflows and rules. Previously enabled rules resume when you turn Workflows back on.
 
 Behavior is defined by the [native architecture guide](docs/v2-native/README.md), [protocol specification](docs/v2-native/PROTOCOL_SPEC.md), and [domain glossary](docs/v2-native/GLOSSARY.md). The legacy v1 implementation is preserved on the `v1-mygo` branch.
 

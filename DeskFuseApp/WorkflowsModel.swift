@@ -108,7 +108,15 @@ final class WorkflowsModel: ObservableObject {
     @Published private(set) var bindings: [WorkflowShortcutBinding] = []
     @Published private(set) var conflicts: [WorkflowConflict] = []
     @Published var selection: String?
-    @Published var draft: WorkflowDefinition?
+    @Published var draft: WorkflowDefinition? {
+        didSet {
+            guard draft?.id != oldValue?.id || draft?.inputType != oldValue?.inputType else { return }
+            inputMode = draft?.inputType == .files ? .files : .clipboard
+            inputFiles = []
+            notice = nil
+            clearRunResult()
+        }
+    }
     @Published var loading = false
     @Published var saving = false
     @Published var running = false
@@ -118,7 +126,9 @@ final class WorkflowsModel: ObservableObject {
     @Published var notice: String?
     @Published var inputMode: WorkflowInputMode = .clipboard
     @Published var inputFiles: [URL] = []
-    @Published var shortcutOptions: [WorkflowShortcutDescriptor] = []
+    @Published private(set) var shortcutOptions: [WorkflowShortcutDescriptor] = []
+    @Published private(set) var loadingShortcuts = false
+    @Published private(set) var shortcutError: String?
     @Published var lastResultText = ""
     @Published var lastResultTextTruncated = false
     @Published var lastResultFiles: [URL] = []
@@ -146,10 +156,15 @@ final class WorkflowsModel: ObservableObject {
         return draft != savedDefinition
     }
 
+    var hasUnboundShortcut: Bool {
+        draft?.steps.contains { $0.kind == .systemShortcut && binding(for: $0.shortcutID) == nil } == true
+    }
+
     var canRun: Bool {
         runtime.workflowReady
             && !running
             && !saving
+            && !hasUnboundShortcut
             && (draft?.enabled ?? savedDefinition?.enabled) == true
             && (inputMode == .clipboard || !inputFiles.isEmpty)
     }
@@ -164,11 +179,12 @@ final class WorkflowsModel: ObservableObject {
                 return
             }
             let snapshot = try await session.snapshot()
+            guard runtime.workflows === session else { return }
             let previous = preserveDraft && isDirty ? draft : nil
             definitions = snapshot.definitions
             bindings = snapshot.bindings
             conflicts = snapshot.conflicts
-            if let previous {
+            if let previous, definitions.contains(where: { $0.id == previous.id }) {
                 selection = previous.id
                 draft = previous
             } else if let selection, definitions.contains(where: { $0.id == selection }) {
@@ -177,10 +193,7 @@ final class WorkflowsModel: ObservableObject {
                 selection = definitions.first?.id
                 draft = definitions.first
             }
-            error = snapshot.bindingError
-            if let bindingError = snapshot.bindingError {
-                notice = bindingError
-            }
+            error = definitions.isEmpty ? nil : snapshot.bindingError
         } catch {
             self.error = WorkflowPresentation.message(error)
         }
@@ -225,7 +238,9 @@ final class WorkflowsModel: ObservableObject {
         value.enabled = enabled
         draft = value
         await save()
-        if error == nil {
+        if isDirty {
+            draft?.enabled = savedDefinition?.enabled ?? !enabled
+        } else if error == nil {
             notice = enabled ? "已启用" : "已停用"
         }
     }
@@ -280,18 +295,19 @@ final class WorkflowsModel: ObservableObject {
     }
 
     func createWorkflow(template: WorkflowTemplate = .blank) async {
-        guard !running, let session = runtime.workflows else { return }
+        guard !running, !saving, !loading, let session = runtime.workflows else { return }
         if isDirty {
             await save()
             guard !isDirty else { return }
         }
         let definition = template.makeDefinition()
+        saving = true
+        defer { saving = false }
         do {
             try await session.save(definition)
-            await load()
             selection = definition.id
-            draft = definitions.first { $0.id == definition.id } ?? definition
-            notice = "已创建，可直接运行"
+            await load()
+            if draft?.id == definition.id { notice = "已创建，默认手动运行" }
         } catch {
             self.error = WorkflowPresentation.message(error)
         }
@@ -384,15 +400,15 @@ final class WorkflowsModel: ObservableObject {
     }
 
     func loadShortcuts() async {
-        guard let session = runtime.workflows else { return }
+        guard !loadingShortcuts, let session = runtime.workflows else { return }
+        loadingShortcuts = true
+        defer { loadingShortcuts = false }
+        shortcutOptions = []
+        shortcutError = nil
         do {
             shortcutOptions = try await session.listShortcuts()
-            if shortcutOptions.isEmpty {
-                notice = "本机没有可用的快捷指令"
-            }
-            error = nil
         } catch {
-            self.error = WorkflowPresentation.message(error)
+            shortcutError = "无法读取本机快捷指令，请检查「快捷指令」应用后重试。"
         }
     }
 
@@ -494,6 +510,13 @@ final class WorkflowsModel: ObservableObject {
         if running { cancelRun() }
     }
 
+    private func clearRunResult() {
+        lastResultSummary = nil
+        lastResultFiles = []
+        lastResultText = ""
+        lastResultTextTruncated = false
+    }
+
     private func performRun() async {
         guard !running, !saving else { return }
         if isDirty {
@@ -524,10 +547,7 @@ final class WorkflowsModel: ObservableObject {
         running = true
         error = nil
         notice = nil
-        lastResultSummary = nil
-        lastResultFiles = []
-        lastResultText = ""
-        lastResultTextTruncated = false
+        clearRunResult()
 
         var temporaryInput: NativeWorkflowTemporaryInput?
         var result: WorkflowExecutionResult?
@@ -546,6 +566,7 @@ final class WorkflowsModel: ObservableObject {
             )
             try Task.checkCancellation()
             guard let result else { throw NativeWorkflowError.invalidResult }
+            guard runtime.workflows === session else { throw NativeWorkflowError.closed }
             let publication = try await runtime.publishWorkflowResult(
                 result,
                 expectedGeneration: prepared.generation,
@@ -567,7 +588,7 @@ final class WorkflowsModel: ObservableObject {
                 }
             case .notRequested:
                 if publication.copied {
-                    if !result.text.isEmpty {
+                    if result.presentation.isText {
                         lastResultSummary = "已复制文字（\(result.text.count) 个字符）"
                     } else if let image = publication.files.first, publication.files.count == 1,
                               !result.presentation.images.isEmpty {
@@ -693,6 +714,18 @@ extension WorkflowDefinition {
     /// 不含末尾复制 / 粘贴的处理步骤数量。
     var processingStepCount: Int {
         resultTarget == .keep ? steps.count : steps.count - 1
+    }
+
+    /// The next step consumes the previous step's output, including a shortcut's declared type.
+    var processingOutputType: WorkflowContentType {
+        steps.prefix(processingStepCount).reduce(inputType) { type, step in
+            switch step.kind {
+            case .textReplace, .textTrim: .text
+            case .rename, .zip: .files
+            case .systemShortcut: step.shortcutOutput
+            case .compress, .resize, .convert, .copy, .paste: type
+            }
+        }
     }
 }
 

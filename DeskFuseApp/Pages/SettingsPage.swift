@@ -174,6 +174,10 @@ struct SettingsPageView: View {
                 HStack(spacing: DFSpace.m) {
                     DFIcon(feature.icon, size: 15).dfSecondaryText().frame(width: 20)
                     Text(feature.title).font(DFType.body)
+                    if feature == .workflows {
+                        Text("关闭后保留配置，再次开启会恢复已启用的自动规则")
+                            .font(DFType.caption).dfSecondaryText()
+                    }
                     if feature.isBeta { DFBadge(text: "Beta", tone: .beta) }
                     Spacer(minLength: DFSpace.m)
                     Toggle(feature.title, isOn: Binding(

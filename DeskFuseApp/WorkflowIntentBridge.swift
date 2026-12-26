@@ -198,6 +198,7 @@ final class WorkflowIntentBridge {
         }
         defer { result.lease?.close() }
         try Task.checkCancellation()
+        guard runtime.workflows === session else { throw WorkflowIntentError.cancelled }
 
         let publication: NativeWorkflowPublication
         do {
@@ -280,6 +281,9 @@ final class WorkflowIntentBridge {
                 try Task.checkCancellation()
                 if runtime.workflows != nil { break }
                 if runtime.isStopping { throw WorkflowIntentError.unavailable }
+                if runtime.preferencesLoaded, !runtime.preferences.isFeatureEnabled(.workflows) {
+                    throw WorkflowIntentError.workflowUnavailable("工作流已关闭。请在 DeskFuse 的「工作流」页面开启后重试。")
+                }
                 if let error = runtime.workflowError {
                     throw WorkflowIntentError.workflowUnavailable(error)
                 }
