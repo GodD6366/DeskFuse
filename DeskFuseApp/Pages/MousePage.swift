@@ -12,7 +12,6 @@ struct MousePageView: View {
     @StateObject private var live = MouseHardwareLiveController()
 
     @State private var deviceID: String?
-    @State private var canvasMode: MousePhotoModel.CanvasMode = .layout
     @State private var selectedAppBundleID: String?
     @State private var saving = false
     @State private var recording: MousePhotoModel.Control?
@@ -20,12 +19,10 @@ struct MousePageView: View {
     @State private var pendingClear: ScopeClear?
     @State private var appPickerPresented = false
     @State private var wheelPopoverPresented = false
-    @State private var activeDockPopover: DockPopover?
+    @State private var activeTool: ToolPopover?
     @State private var ioMessage: String?
-    @State private var hoveredDockItem: DockPopover?
-    @Namespace private var dockViewNS
+    @State private var hoveredTool: ToolPopover?
     @Environment(\.colorScheme) private var scheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     /// 确认弹窗始终对应用户点菜单时看到的配置范围。
     private struct ScopeClear {
@@ -36,7 +33,7 @@ struct MousePageView: View {
         let removeApp: Bool
     }
 
-    private enum DockPopover: Hashable {
+    private enum ToolPopover: Hashable {
         case feel
         case smartShift
         case deviceInfo
@@ -52,14 +49,6 @@ struct MousePageView: View {
 
     private var mouse: MouseDeviceOption? {
         inventory.options.first { $0.id == deviceID } ?? inventory.options.first
-    }
-
-    private var availableModes: [MousePhotoModel.CanvasMode] {
-        MousePhotoModel.availableModes(for: mouse?.model)
-    }
-
-    private var effectiveMode: MousePhotoModel.CanvasMode {
-        availableModes.contains(canvasMode) ? canvasMode : MousePhotoModel.defaultMode(for: mouse?.model)
     }
 
     private var editable: Bool {
@@ -91,90 +80,71 @@ struct MousePageView: View {
     }
 
     var body: some View {
-        ZStack {
-            stageBackground
-
-            VStack(spacing: 0) {
-                topOverlayBar
-                    .padding(.horizontal, DFMetrics.pageInset)
-                    .padding(.top, DFSpace.m)
-                    .padding(.bottom, DFSpace.xs)
-
-                if let banner = activeStatusBanner {
-                    banner
-                        .padding(.horizontal, DFMetrics.pageInset)
-                        .padding(.bottom, DFSpace.xs)
-                        .transition(.opacity)
-                }
-
-                MouseStageCanvas(
-                    model: mouse?.model,
-                    mode: effectiveMode,
-                    title: actionTitle,
-                    state: mappingState,
-                    isInheritedFromGlobal: isInheritedFromGlobal,
-                    liveDPI: live.dpiSetting.map { Int($0.dpi) },
-                    liveWheelMode: live.smartShift?.wheelMode,
-                    actionEditor: { controls, dismiss in
-                        MouseActionPickerPopover(
-                            controls: controls,
-                            scopeName: activeAppInfo?.name,
-                            directMapping: directMapping,
-                            globalMapping: globalMapping,
-                            state: mappingState,
-                            requiresGlobalMXFirst: requiresGlobalMXFirst,
-                            allowsDisable: allowsDisable,
-                            enabled: editable,
-                            save: { control, action in
-                                dismiss()
-                                save(control, action: action)
-                            },
-                            record: { control in
-                                dismiss()
-                                recording = control
-                            },
-                            switchToGlobal: {
-                                dismiss()
-                                withMotion(DFMotion.snappy) { selectedAppBundleID = nil }
-                            }
-                        )
-                    },
-                    dpiEditor: { _ in
-                        if let address = mouse?.address {
-                            MouseFeelPopover(
-                                address: address,
-                                model: mouse?.model,
-                                live: live,
-                                manager: hardware.manager
-                            )
-                        }
-                    }
-                )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                bottomFloatingDock
-                    .padding(.horizontal, DFMetrics.pageInset)
-                    .padding(.bottom, DFSpace.l)
+        VStack(spacing: DFSpace.m) {
+            deviceHeader
+            if let banner = activeStatusBanner {
+                banner.transition(.opacity)
             }
+            MouseStageCanvas(
+                model: mouse?.model,
+                title: actionTitle,
+                state: mappingState,
+                isInheritedFromGlobal: isInheritedFromGlobal,
+                liveDPI: live.dpiSetting.map { Int($0.dpi) },
+                liveWheelMode: live.smartShift?.wheelMode,
+                scope: { scopeHeader },
+                sync: { syncFooter },
+                actionEditor: { controls, dismiss in
+                    MouseActionPickerPopover(
+                        controls: controls,
+                        scopeName: activeAppInfo?.name,
+                        directMapping: directMapping,
+                        globalMapping: globalMapping,
+                        state: mappingState,
+                        requiresGlobalMXFirst: requiresGlobalMXFirst,
+                        allowsDisable: allowsDisable,
+                        enabled: editable,
+                        save: { control, action in
+                            dismiss()
+                            save(control, action: action)
+                        },
+                        record: { control in
+                            dismiss()
+                            recording = control
+                        },
+                        switchToGlobal: {
+                            dismiss()
+                            withMotion(DFMotion.snappy) { selectedAppBundleID = nil }
+                        }
+                    )
+                },
+                dpiEditor: { _ in
+                    if let address = mouse?.address {
+                        MouseFeelPopover(
+                            address: address,
+                            model: mouse?.model,
+                            live: live,
+                            manager: hardware.manager
+                        )
+                    }
+                }
+            )
+            .id(mouse?.id)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(.horizontal, DFMetrics.pageInset)
+        .padding(.top, DFSpace.m)
+        .padding(.bottom, DFSpace.l)
+        .background(DFPalette.glassStageFill(scheme))
         .task { hardware.startBackground() }
         .task { if !profiles.loaded { await profiles.refresh() } }
         .task(id: mouse?.address) {
             await live.observe(address: mouse?.address, model: mouse?.model, hardware: hardware)
         }
-        .onAppear {
-            canvasMode = MousePhotoModel.defaultMode(for: mouse?.model)
-            profiles.refreshEnvironment()
-        }
+        .onAppear { profiles.refreshEnvironment() }
         .onChange(of: mouse?.id) { _, _ in
-            canvasMode = MousePhotoModel.defaultMode(for: mouse?.model)
-            activeDockPopover = nil
-        }
-        .onChange(of: mouse?.model) { _, next in
-            if !MousePhotoModel.availableModes(for: next).contains(canvasMode) {
-                canvasMode = MousePhotoModel.defaultMode(for: next)
-            }
+            activeTool = nil
+            wheelPopoverPresented = false
         }
         .onChange(of: configuredApplications.map(\.bundleID)) { _, ids in
             if let current = selectedAppBundleID, !ids.contains(current) {
@@ -232,47 +202,41 @@ struct MousePageView: View {
         }
     }
 
-    // MARK: - Stage Background
+    // MARK: - Device controls and application scope
 
-    private var stageBackground: some View {
-        ZStack {
-            DFPalette.glassCanvasWell(scheme)
-            DFDotGrid()
-        }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-
-    // MARK: - Top Overlay Bar (Device Identity + Wheel Popover + App Scope Switcher)
-
-    private var topOverlayBar: some View {
-        HStack(alignment: .top, spacing: DFSpace.m) {
-            VStack(alignment: .leading, spacing: DFSpace.xs) {
+    private var deviceHeader: some View {
+        HStack(spacing: DFSpace.s) {
+            VStack(alignment: .leading, spacing: DFSpace.xxs) {
                 deviceIdentityCluster.frame(height: 30)
                 HStack(spacing: DFSpace.xs + 2) {
                     Circle().fill(deviceStatusTone.color).frame(width: 6, height: 6)
                     Text(deviceStatusLabel).font(DFType.caption).dfSecondaryText().lineLimit(1)
                 }
-                .frame(minHeight: 22)
             }
-            Spacer(minLength: DFSpace.s)
-            VStack(alignment: .trailing, spacing: DFSpace.xs) {
-                HStack(spacing: DFSpace.s) {
-                    wheelPopoverButton
-                    appScopeCluster
-                    overflowMenuButton
-                }
-                HStack(spacing: DFSpace.s) {
-                    Text(scopeSummary).font(DFType.caption).dfSecondaryText()
-                    if selectedAppBundleID != nil {
-                        Button("切回全局") {
-                            withMotion(DFMotion.snappy) { selectedAppBundleID = nil }
-                        }
-                        .buttonStyle(.df(.plain, compact: true))
+            Spacer(minLength: DFSpace.xs)
+            wheelPopoverButton
+            deviceTools
+        }
+    }
+
+    private var scopeHeader: some View {
+        VStack(alignment: .leading, spacing: DFSpace.xs) {
+            HStack(spacing: DFSpace.s) {
+                Text("按键配置").font(DFType.title)
+                Spacer(minLength: 0)
+                appScopeCluster
+                overflowMenuButton
+            }
+            HStack(spacing: DFSpace.s) {
+                Text(scopeSummary).font(DFType.caption).dfSecondaryText().lineLimit(1)
+                if selectedAppBundleID != nil {
+                    Button("切回全局") {
+                        withMotion(DFMotion.snappy) { selectedAppBundleID = nil }
                     }
+                    .buttonStyle(.df(.plain, compact: true))
                 }
-                .frame(minHeight: 22)
             }
+            .frame(minHeight: 22)
         }
     }
 
@@ -281,8 +245,8 @@ struct MousePageView: View {
         if selectedAppBundleID != nil {
             return "专属设置 \(currentScopeMappingCount) 项 · 其余按键沿用全局设置"
         }
-        if currentScopeMappingCount == 0 { return "点击鼠标图旁的按键标签，设置全局动作" }
-        return "全局设置 \(currentScopeMappingCount) 项 · \(configuredApplications.count) 个应用有专属配置"
+        if currentScopeMappingCount == 0 { return "点按列表或鼠标上的编号来设置动作" }
+        return "全局设置 \(currentScopeMappingCount) 项 · 专属应用 \(configuredApplications.count) 个"
     }
 
     private var deviceIdentityCluster: some View {
@@ -468,7 +432,7 @@ struct MousePageView: View {
                         .foregroundStyle(Color.primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .frame(maxWidth: 155)
+                        .frame(maxWidth: 110)
                     DFIcon(.chevronDown, size: 11)
                         .dfSecondaryText()
                 }
@@ -688,20 +652,13 @@ struct MousePageView: View {
         .dfGlassPill()
     }
 
-    // MARK: - Bottom Floating Capsule Dock (Meso-inspired)
+    // MARK: - Device tools
 
-    private var bottomFloatingDock: some View {
+    private var deviceTools: some View {
         HStack(spacing: DFSpace.xs) {
-            if availableModes.count > 1 {
-                dockViewSwitcher
-                DFVerticalDivider()
-                    .frame(height: 18)
-                    .padding(.horizontal, DFSpace.xs)
-            }
-
             if let address = mouse?.address,
                live.supportsFeelControls || mouse?.model == .g502Lightspeed {
-                dockToolButton(.feel, icon: .sliders, title: "手感") {
+                toolButton(.feel, icon: .sliders, title: "手感") {
                     MouseFeelPopover(
                         address: address,
                         model: mouse?.model,
@@ -714,7 +671,7 @@ struct MousePageView: View {
             if let address = mouse?.address,
                live.supportsSmartShift,
                mouse?.model != .g502Lightspeed {
-                dockToolButton(
+                toolButton(
                     .smartShift,
                     icon: .arrowUpDown,
                     title: "SmartShift",
@@ -728,7 +685,7 @@ struct MousePageView: View {
                 }
             }
 
-            dockToolButton(
+            toolButton(
                 .deviceInfo,
                 icon: .info,
                 title: "设备信息",
@@ -742,88 +699,65 @@ struct MousePageView: View {
                     hardware: hardware,
                     live: live,
                     openPermissions: {
-                        activeDockPopover = nil
+                        activeTool = nil
                         requestOrOpenMousePermissions()
                     }
                 )
             }
-
-            dockToolButton(
-                .sync,
-                icon: .link,
-                title: "同步",
-                accentDot: profiles.selectionAcknowledged ? DFPalette.success : nil
-            ) {
-                MouseSyncPopover(
-                    profiles: profiles,
-                    onExport: {
-                        activeDockPopover = nil
-                        exportCurrentProfile()
-                    },
-                    onImport: {
-                        activeDockPopover = nil
-                        importProfileFromDisk()
-                    }
-                )
-            }
         }
-        .padding(.horizontal, 6)
-        .frame(height: 44)
-        .dfGlassPill()
+        .fixedSize()
     }
 
-    private var dockViewSwitcher: some View {
-        HStack(spacing: 2) {
-            ForEach(availableModes, id: \.self) { mode in
-                let selected = effectiveMode == mode
-                let shape = Capsule()
-                Button {
-                    withMotion(DFMotion.snappy) { canvasMode = mode }
-                } label: {
-                    Text(mode.title)
-                        .font(DFType.caption.weight(selected ? .semibold : .medium))
-                        .foregroundStyle(selected ? Color.primary : DFPalette.secondaryText(scheme))
-                        .lineLimit(1)
-                        .padding(.horizontal, DFSpace.m)
-                        .frame(height: 28)
-                        .background {
-                            if selected {
-                                shape
-                                    .fill(DFPalette.glassNestedActivePill(scheme))
-                                    .overlay {
-                                        shape.strokeBorder(DFPalette.glassNestedActiveBorder(scheme), lineWidth: DFMetrics.hairline)
-                                    }
-                                    .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 3.5, y: 1)
-                                    .matchedGeometryEffect(id: "mouse-dock-view", in: dockViewNS)
-                            }
-                        }
-                        .contentShape(shape)
+    private var syncFooter: some View {
+        let confirmed = profiles.selectionAcknowledged
+        let status = confirmed ? "对端已确认" : (profiles.canPublish ? "待确认" : "仅本机")
+        return Button {
+            activeTool = .sync
+        } label: {
+            HStack(spacing: DFSpace.s) {
+                DFIcon(.link, size: 15).foregroundStyle(DFPalette.accent)
+                Text("跨设备同步").font(DFType.bodyMedium)
+                Spacer()
+                DFStatusPill(text: status, tone: confirmed ? .success : .neutral)
+                DFIcon(.chevronRight, size: 12).dfSecondaryText()
+            }
+            .padding(.horizontal, DFSpace.m)
+            .frame(height: 44)
+            .background(DFPalette.accentFaint, in: RoundedRectangle(cornerRadius: DFRadius.row))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .popover(isPresented: Binding(
+            get: { activeTool == .sync },
+            set: { if !$0 && activeTool == .sync { activeTool = nil } }
+        ), arrowEdge: .top) {
+            MouseSyncPopover(
+                profiles: profiles,
+                onExport: {
+                    activeTool = nil
+                    exportCurrentProfile()
+                },
+                onImport: {
+                    activeTool = nil
+                    importProfileFromDisk()
                 }
-                .buttonStyle(.plain)
-                .accessibilityAddTraits(selected ? .isSelected : [])
-            }
+            )
         }
-        .animation(reduceMotion ? nil : DFMotion.snappy, value: effectiveMode)
-        .padding(3)
-        .background(
-            DFPalette.glassNestedTrack(scheme),
-            in: Capsule()
-        )
     }
 
-    private func dockToolButton<PopoverContent: View>(
-        _ item: DockPopover,
+    private func toolButton<PopoverContent: View>(
+        _ item: ToolPopover,
         icon: DFLucideIcon,
         title: String,
         accentDot: Color? = nil,
         @ViewBuilder popover: @escaping () -> PopoverContent
     ) -> some View {
-        let isOpen = activeDockPopover == item
-        let isHovered = hoveredDockItem == item
+        let isOpen = activeTool == item
+        let isHovered = hoveredTool == item
         let shape = Capsule()
 
         return Button {
-            activeDockPopover = isOpen ? nil : item
+            activeTool = isOpen ? nil : item
         } label: {
             HStack(spacing: 5) {
                 ZStack(alignment: .topTrailing) {
@@ -840,7 +774,7 @@ struct MousePageView: View {
                     .font(DFType.caption.weight(.medium))
                     .foregroundStyle(isOpen ? Color.primary : Color.primary.opacity(0.88))
                     .lineLimit(1)
-                Image(systemName: "chevron.up")
+                Image(systemName: "chevron.down")
                     .font(DFType.tiny.weight(.semibold))
                     .foregroundStyle(DFPalette.tertiaryText(scheme))
                     .rotationEffect(.degrees(isOpen ? 180 : 0))
@@ -857,16 +791,16 @@ struct MousePageView: View {
         }
         .buttonStyle(.plain)
         .onHover { inside in
-            hoveredDockItem = inside ? item : (hoveredDockItem == item ? nil : hoveredDockItem)
+            hoveredTool = inside ? item : (hoveredTool == item ? nil : hoveredTool)
         }
         .popover(
             isPresented: Binding(
-                get: { activeDockPopover == item },
+                get: { activeTool == item },
                 set: { presented in
-                    if !presented, activeDockPopover == item { activeDockPopover = nil }
+                    if !presented, activeTool == item { activeTool = nil }
                 }
             ),
-            arrowEdge: .top
+            arrowEdge: .bottom
         ) {
             popover()
         }

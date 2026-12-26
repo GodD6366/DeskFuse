@@ -3,145 +3,285 @@ import DeskFuseAppSupport
 import DeskFuseCore
 import SwiftUI
 
-/// Full-stage interactive mouse diagram supporting photo angles (side / top)
-/// and the unified top-down schematic ("按钮布局") with floating callout cards,
-/// crisp hairline leader lines, and subtle white anchor dots on the mouse.
-struct MouseStageCanvas<ActionEditor: View, DPIEditor: View>: View {
+/// Numbers belong to controls, never to the current camera angle. The schematic
+/// includes every binding, including grouped wheel actions and off-camera keys.
+struct MouseButtonMap {
+    enum Group: String, CaseIterable {
+        case side = "侧键"
+        case basic = "基本按键"
+        case extra = "扩展控制"
+    }
+
+    struct Entry: Identifiable {
+        let number: Int
+        let group: Group
+        let pin: MousePhotoModel.Pin?
+        let top: CGPoint?
+        let side: CGPoint?
+        var id: Int { number }
+
+        func anchor(in mode: MousePhotoModel.CanvasMode) -> CGPoint? {
+            switch mode {
+            case .layout: pin?.anchor ?? CGPoint(x: 0.50, y: 0.64)
+            case .top: top
+            case .side: side
+            }
+        }
+
+        func preview(from mode: MousePhotoModel.CanvasMode) -> MousePhotoModel.CanvasMode {
+            if anchor(in: mode) != nil { return mode }
+            if side != nil { return .side }
+            return top != nil ? .top : .layout
+        }
+    }
+
+    let entries: [Entry]
+
+    init(model: MousePhotoModel?, hasDPI: Bool) {
+        let pins = MousePhotoModel.schematicPins(for: model)
+        let side = model?.pins(.side) ?? []
+        let top = model?.pins(.top) ?? []
+        let groups: [(Group, [UInt16])] = [
+            (.side, [4, 3]), (.basic, [StandardMouseControl.primaryID, 1, 2])
+        ]
+        var result: [Entry] = []
+        func append(_ pin: MousePhotoModel.Pin, group: Group) {
+            result.append(Entry(number: result.count + 1, group: group, pin: pin,
+                                top: top.first { $0.id == pin.id }?.anchor,
+                                side: side.first { $0.id == pin.id }?.anchor))
+        }
+        for (group, ids) in groups {
+            for id in ids {
+                if let pin = pins.first(where: { $0.id == id }) { append(pin, group: group) }
+            }
+        }
+        for pin in pins where !result.contains(where: { $0.pin?.id == pin.id }) {
+            append(pin, group: .extra)
+        }
+        if hasDPI {
+            result.append(Entry(number: result.count + 1, group: .extra, pin: nil,
+                                top: CGPoint(x: 0.56, y: 0.66), side: nil))
+        }
+        entries = result
+    }
+}
+
+struct MouseStageCanvas<Scope: View, Sync: View, ActionEditor: View, DPIEditor: View>: View {
     let model: MousePhotoModel?
-    let mode: MousePhotoModel.CanvasMode
     let title: (MousePhotoModel.Control) -> String
     let state: (MousePhotoModel.Control) -> MousePhotoModel.MappingState
     let isInheritedFromGlobal: (MousePhotoModel.Control) -> Bool
     let liveDPI: Int?
     let liveWheelMode: HIDPPWheelMode?
+    @ViewBuilder let scope: () -> Scope
+    @ViewBuilder let sync: () -> Sync
     @ViewBuilder let actionEditor: ([MousePhotoModel.Control], @escaping () -> Void) -> ActionEditor
     @ViewBuilder let dpiEditor: (@escaping () -> Void) -> DPIEditor
 
-    @State private var hoveredID: CanvasItemID?
-    @State private var openID: CanvasItemID?
+    private struct Trigger: Equatable {
+        let number: Int
+        let onPhoto: Bool
+    }
+
+    private enum ValueKind { case active, defaultValue, inherited, muted, warning }
+
+    @State private var selectedMode: MousePhotoModel.CanvasMode?
+    @State private var hovered: Trigger?
+    @State private var editor: Trigger?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private enum CanvasItemID: Hashable {
-        case pin(UInt16)
-        case dpi
-    }
-
-    private struct ResolvedCallout: Identifiable {
-        let id: CanvasItemID
-        let left: Bool
-        let anchor: CGPoint
-        let title: String
-        let value: String
-        let valueKind: ValueKind
-        let pin: MousePhotoModel.Pin?
-
-        enum ValueKind {
-            case active
-            case defaultValue
-            case inherited
-            case muted
-            case warning
-        }
-
-        func point(in visual: CGRect) -> CGPoint {
-            CGPoint(x: visual.minX + anchor.x * visual.width, y: visual.minY + anchor.y * visual.height)
-        }
-    }
-
     var body: some View {
+        let entries = MouseButtonMap(model: model, hasDPI: liveDPI != nil).entries
+        let focus = entries.first { $0.number == (editor ?? hovered)?.number }
+        let mode = selectedMode ?? MousePhotoModel.defaultMode(for: model)
+        GeometryReader { geometry in
+            HStack(spacing: DFSpace.l) {
+                VStack(alignment: .leading, spacing: DFSpace.m) {
+                    scope()
+                    mappingList(entries)
+                    sync()
+                }
+                .frame(width: min(460, max(342, geometry.size.width * 0.46)))
+
+                VStack(spacing: 0) {
+                    if model != nil {
+                        DFSegmented(
+                            options: MousePhotoModel.availableModes(for: model).map { ($0, $0.title) },
+                            selection: Binding(get: { mode }, set: { selectedMode = $0 })
+                        )
+                        .frame(maxWidth: 248)
+                        .padding(.top, DFSpace.l)
+                    }
+                    diagram(entries, mode: mode)
+                    HStack(spacing: DFSpace.s) {
+                        if let focus {
+                            Text(name(focus)).font(DFType.bodyMedium)
+                            Text(value(focus).0).font(DFType.detail).dfSecondaryText()
+                        } else {
+                            Text("悬停查看按键位置，点按编号编辑").font(DFType.detail).dfSecondaryText()
+                        }
+                    }
+                    .lineLimit(1)
+                    .frame(height: 28)
+                    .padding(.horizontal, DFSpace.m)
+                    .padding(.bottom, DFSpace.m)
+                }
+                .background {
+                    let shape = RoundedRectangle(cornerRadius: DFRadius.glassInner, style: .continuous)
+                    shape.fill(LinearGradient(colors: [DFPalette.accentSoft, DFPalette.glassCanvasWell(scheme),
+                                                       DFPalette.accentFaint], startPoint: .topLeading, endPoint: .bottomTrailing))
+                    shape.strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
+                }
+                .clipShape(RoundedRectangle(cornerRadius: DFRadius.glassInner, style: .continuous))
+            }
+        }
+        .onChange(of: editor ?? hovered) { _, source in
+            // Leave this angle visible when moving from the list to the matching hotspot.
+            guard let source, !source.onPhoto,
+                  let entry = entries.first(where: { $0.number == source.number }) else { return }
+            selectedMode = entry.preview(from: mode)
+        }
+        .onChange(of: model) { _, _ in
+            selectedMode = nil
+            hovered = nil
+            editor = nil
+        }
+    }
+
+    private func mappingList(_ entries: [MouseButtonMap.Entry]) -> some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: DFSpace.m) {
+                    ForEach(MouseButtonMap.Group.allCases, id: \.self) { group in
+                        let rows = entries.filter { $0.group == group }
+                        if !rows.isEmpty {
+                            VStack(alignment: .leading, spacing: DFSpace.xs) {
+                                Text(group.rawValue).font(DFType.section).dfSecondaryText()
+                                    .padding(.leading, DFSpace.xs)
+                                VStack(spacing: 0) {
+                                    ForEach(rows) { entry in
+                                        if entry.id != rows.first?.id { DFDivider().padding(.leading, 46) }
+                                        trigger(entry, onPhoto: false).id(entry.id)
+                                    }
+                                }
+                                .dfGlassBlock(cornerRadius: DFRadius.card)
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, DFSpace.xs)
+                .padding(.bottom, DFSpace.s)
+            }
+            .onChange(of: editor ?? hovered) { _, source in
+                if let source, source.onPhoto { proxy.scrollTo(source.number) }
+            }
+        }
+    }
+
+    private func diagram(_ entries: [MouseButtonMap.Entry], mode: MousePhotoModel.CanvasMode) -> some View {
         GeometryReader { geometry in
             let size = geometry.size
-            let callouts = resolvedCallouts()
-            let layout = computeLayout(in: size, callouts: callouts)
-            let highlightedID = openID ?? hoveredID
-
+            let frame = visualFrame(size, mode: mode)
+            let diameter = min(size.width, size.height) * 0.87
             ZStack(alignment: .topLeading) {
-                visualCenterpiece(in: layout.visual)
-                    .id(VisualTransitionKey(model: model, mode: mode))
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.96)))
-
-                leaderLines(callouts: callouts, layout: layout, highlightedID: highlightedID)
-                    .allowsHitTesting(false)
-
-                ForEach(callouts) { callout in
-                    if let card = layout.cards[callout.id] {
-                        calloutCardTrigger(
-                            callout: callout,
-                            card: card,
-                            highlighted: highlightedID == callout.id
-                        )
-                        .position(x: card.midX, y: card.midY)
+                ForEach([0.72, 1.0, 1.28], id: \.self) { ratio in
+                    Circle()
+                        .stroke(DFPalette.accent.opacity(0.11), lineWidth: 1)
+                        .frame(width: diameter * ratio, height: diameter * ratio)
+                        .position(x: size.width / 2, y: size.height / 2)
+                }
+                visualCenterpiece(in: frame, mode: mode)
+                    .id(mode)
+                    .transition(.opacity)
+                ForEach(entries) { entry in
+                    if let anchor = entry.anchor(in: mode) {
+                        trigger(entry, onPhoto: true)
+                            .position(x: frame.minX + anchor.x * frame.width,
+                                      y: frame.minY + anchor.y * frame.height)
                     }
-
-                    anchorDotTrigger(
-                        callout: callout,
-                        highlighted: highlightedID == callout.id
-                    )
-                    .position(callout.point(in: layout.visual))
                 }
             }
             .frame(width: size.width, height: size.height)
-            .animation(reduceMotion ? .easeOut(duration: 0.16) : DFMotion.snappy, value: mode)
-            .animation(reduceMotion ? .easeOut(duration: 0.16) : DFMotion.snappy, value: model)
-        }
-        .onChange(of: mode) { _, _ in
-            hoveredID = nil
-            openID = nil
-        }
-        .onChange(of: model) { _, _ in
-            hoveredID = nil
-            openID = nil
+            .clipped()
+            .animation(reduceMotion ? nil : DFMotion.page, value: mode)
         }
     }
 
-    private struct VisualTransitionKey: Hashable {
-        let model: MousePhotoModel?
-        let mode: MousePhotoModel.CanvasMode
+    private func visualFrame(_ size: CGSize, mode: MousePhotoModel.CanvasMode) -> CGRect {
+        let source = mode == .layout ? MousePhotoModel.schematicSize : model?.photoSize ?? MousePhotoModel.schematicSize
+        // Top photos have transparent horizontal margins. Fit the mouse itself.
+        let fraction: CGFloat = mode == .top ? (model == .g502Lightspeed ? 0.46 : 0.58) : 1
+        let width = max(1, size.width - 40) / fraction
+        let height = max(1, min(460, size.height - 36))
+        let box = CGRect(x: (size.width - width) / 2, y: (size.height - height) / 2, width: width, height: height)
+        return MousePhotoModel.fittedPhoto(in: box, source: source)
     }
 
-    // MARK: - Data Mapping
-
-    private func resolvedCallouts() -> [ResolvedCallout] {
-        let pins: [MousePhotoModel.Pin]
-        switch mode {
-        case .side:
-            pins = model?.pins(.side) ?? MousePhotoModel.schematicPins(for: nil)
-        case .top:
-            pins = model?.pins(.top) ?? MousePhotoModel.schematicPins(for: nil)
-        case .layout:
-            pins = MousePhotoModel.schematicPins(for: model)
+    private func trigger(_ entry: MouseButtonMap.Entry, onPhoto: Bool) -> some View {
+        let source = Trigger(number: entry.number, onPhoto: onPhoto)
+        let highlighted = (editor ?? hovered)?.number == entry.number
+        let (action, kind) = value(entry)
+        let color = kind == .warning ? DFPalette.warning : DFPalette.accent
+        let filled = highlighted || kind == .active || kind == .warning
+        let badge = Text(String(entry.number))
+            .font(DFType.keycap.weight(.semibold))
+            .foregroundStyle(filled ? Color.white : (onPhoto ? Color.black : DFPalette.secondaryText(scheme)))
+            .frame(width: 22, height: 22)
+            .background(filled ? color : (onPhoto ? Color.white : DFPalette.glassNestedTrack(scheme)), in: Circle())
+        return Button {
+            editor = source
+        } label: {
+            if onPhoto {
+                badge
+                    .shadow(color: Color.black.opacity(0.35), radius: 3, y: 1)
+                    .frame(width: 28, height: 28)
+                    .background(highlighted ? color.opacity(0.4) : Color.clear, in: Circle())
+                    .contentShape(Circle())
+            } else {
+                HStack(spacing: DFSpace.s) {
+                    badge
+                    Text(name(entry)).font(DFType.bodyMedium).layoutPriority(1)
+                    Spacer(minLength: DFSpace.xs)
+                    Text(action).font(DFType.detail)
+                        .foregroundStyle(filled ? color : DFPalette.secondaryText(scheme))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.trailing)
+                    DFIcon(.chevronRight, size: 12).dfSecondaryText()
+                }
+                .padding(.horizontal, DFSpace.m)
+                .frame(maxWidth: .infinity, minHeight: 43)
+                .background(highlighted ? DFPalette.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: DFRadius.row))
+                .contentShape(Rectangle())
+            }
         }
-
-        var items: [ResolvedCallout] = pins.map { pin in
-            let label = pinTitle(pin)
-            let (value, kind) = pinSummary(pin)
-            return ResolvedCallout(
-                id: .pin(pin.id),
-                left: pin.left,
-                anchor: pin.anchor,
-                title: label,
-                value: value,
-                valueKind: kind,
-                pin: pin
-            )
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(entry.number)，\(name(entry))")
+        .accessibilityValue(action)
+        .onHover { inside in
+            if inside { hovered = source }
+            else if hovered == source { hovered = nil }
         }
-
-        if let liveDPI, (mode == .layout || mode == .top) {
-            let anchor = mode == .layout ? CGPoint(x: 0.50, y: 0.64) : CGPoint(x: 0.56, y: 0.66)
-            items.append(
-                ResolvedCallout(
-                    id: .dpi,
-                    left: false,
-                    anchor: anchor,
-                    title: "指针",
-                    value: "\(liveDPI.formatted()) DPI",
-                    valueKind: .defaultValue,
-                    pin: nil
-                )
-            )
+        .popover(isPresented: Binding(
+            get: { editor == source },
+            set: { if !$0 && editor == source { editor = nil } }
+        ), arrowEdge: onPhoto ? .trailing : .leading) {
+            if let pin = entry.pin {
+                actionEditor(pin.controls) { editor = nil }
+            } else {
+                dpiEditor { editor = nil }
+            }
         }
-        return items
+    }
+
+    private func name(_ entry: MouseButtonMap.Entry) -> String {
+        guard let pin = entry.pin else { return "指针速度" }
+        return pinTitle(pin)
+    }
+
+    private func value(_ entry: MouseButtonMap.Entry) -> (String, ValueKind) {
+        guard let pin = entry.pin else { return ("\((liveDPI ?? 0).formatted()) DPI", .defaultValue) }
+        return pinSummary(pin)
     }
 
     private func pinTitle(_ pin: MousePhotoModel.Pin) -> String {
@@ -151,7 +291,7 @@ struct MouseStageCanvas<ActionEditor: View, DPIEditor: View>: View {
         return control.title
     }
 
-    private func pinSummary(_ pin: MousePhotoModel.Pin) -> (String, ResolvedCallout.ValueKind) {
+    private func pinSummary(_ pin: MousePhotoModel.Pin) -> (String, ValueKind) {
         if pin.controls.count > 1 {
             let editable = pin.controls.filter { state($0).allowsNewMapping }
             guard let primary = editable.first else {
@@ -171,7 +311,7 @@ struct MouseStageCanvas<ActionEditor: View, DPIEditor: View>: View {
                 }
                 return (label, valueKind(for: onlyState, inherited: isInheritedFromGlobal(only)))
             }
-            let summaryKind: ResolvedCallout.ValueKind
+            let summaryKind: ValueKind
             if configured.contains(where: { state($0) == .waitingForInputAccess }) {
                 summaryKind = .warning
             } else if configured.contains(where: { state($0) == .active && !isInheritedFromGlobal($0) }) {
@@ -196,7 +336,7 @@ struct MouseStageCanvas<ActionEditor: View, DPIEditor: View>: View {
     private func valueKind(
         for mappingState: MousePhotoModel.MappingState,
         inherited: Bool
-    ) -> ResolvedCallout.ValueKind {
+    ) -> ValueKind {
         switch mappingState {
         case .active:
             return inherited ? .inherited : .active
@@ -211,109 +351,10 @@ struct MouseStageCanvas<ActionEditor: View, DPIEditor: View>: View {
         }
     }
 
-    // MARK: - Geometry Layout
-
-    private struct StageLayout {
-        let visual: CGRect
-        let cards: [CanvasItemID: CGRect]
-    }
-
-    private func opaqueWidthFraction() -> CGFloat {
-        switch mode {
-        case .layout:
-            return 0.84
-        case .top:
-            switch model {
-            case .g502Lightspeed: return 0.46
-            case .mxMaster3, .mxMaster4: return 0.58
-            case .none: return 0.84
-            }
-        case .side:
-            return 0.92
-        }
-    }
-
-    private func computeLayout(in size: CGSize, callouts: [ResolvedCallout]) -> StageLayout {
-        let cardWidth = min(176, max(134, size.width * 0.195))
-        let cardHeight: CGFloat = 54
-        let edgeInset: CGFloat = max(DFSpace.l, min(40, size.width * 0.04))
-        let verticalInset: CGFloat = mode == .layout ? DFSpace.l : DFSpace.m
-
-        let sourceSize: CGSize = switch mode {
-        case .layout:
-            MousePhotoModel.schematicSize
-        case .top, .side:
-            model?.photoSize ?? MousePhotoModel.schematicSize
-        }
-
-        let opaqueFraction = opaqueWidthFraction()
-        let minLeaderGap: CGFloat = max(36, min(68, size.width * 0.055))
-        let maxOpaqueWidth = max(140, size.width - 2 * (edgeInset + cardWidth + minLeaderGap))
-        // Allow transparent photo side margins to extend behind the leader gap so the physical mouse stays commanding.
-        let maxVisualWidth = maxOpaqueWidth / opaqueFraction
-        let heightCap: CGFloat = mode == .layout ? 460 : 540
-        let maxVisualHeight = min(heightCap, max(180, size.height - 2 * verticalInset))
-        let visualBox = CGRect(
-            x: (size.width - maxVisualWidth) / 2,
-            y: (size.height - maxVisualHeight) / 2,
-            width: maxVisualWidth,
-            height: maxVisualHeight
-        )
-        let visual = MousePhotoModel.fittedPhoto(in: visualBox, source: sourceSize)
-
-        // Position cards at a calm visual distance from the opaque mouse silhouette.
-        let opaqueHalfWidth = (visual.width * opaqueFraction) / 2
-        let opaqueLeft = visual.midX - opaqueHalfWidth
-        let opaqueRight = visual.midX + opaqueHalfWidth
-        let availableSideSpace = max(0, opaqueLeft - edgeInset - cardWidth)
-        let preferredGap = min(84, max(36, availableSideSpace * 0.42))
-        let leftCardX = max(edgeInset, opaqueLeft - preferredGap - cardWidth)
-        let rightCardX = min(size.width - edgeInset - cardWidth, opaqueRight + preferredGap)
-
-        var frames: [CanvasItemID: CGRect] = [:]
-        let verticalSpacing: CGFloat = DFSpace.m
-        let step = cardHeight + verticalSpacing
-
-        for isLeft in [true, false] {
-            let column = callouts
-                .filter { $0.left == isLeft }
-                .sorted { $0.anchor.y < $1.anchor.y }
-            guard !column.isEmpty else { continue }
-
-            let minY = verticalInset
-            let maxY = max(minY, size.height - verticalInset - cardHeight)
-
-            // First pass: ideal Y anchored directly to each dot, nudged downward on overlap.
-            var ys: [CGFloat] = []
-            for (index, item) in column.enumerated() {
-                let ideal = item.point(in: visual).y - cardHeight / 2
-                let remaining = CGFloat(column.count - index - 1)
-                let upperBound = max(minY, maxY - remaining * step)
-                let floorY = index == 0 ? minY : ys[index - 1] + step
-                ys.append(max(floorY, min(ideal, upperBound)))
-            }
-
-            // Second pass: pull upward if bottom items got pushed down too far while room remains above.
-            if let last = ys.last, last > maxY {
-                ys[ys.count - 1] = maxY
-                for index in stride(from: ys.count - 2, through: 0, by: -1) {
-                    ys[index] = min(ys[index], ys[index + 1] - step)
-                }
-            }
-
-            let columnX = isLeft ? leftCardX : rightCardX
-            for (item, y) in zip(column, ys) {
-                frames[item.id] = CGRect(x: columnX, y: y, width: cardWidth, height: cardHeight)
-            }
-        }
-
-        return StageLayout(visual: visual, cards: frames)
-    }
-
     // MARK: - Visual Centerpiece
 
     @ViewBuilder
-    private func visualCenterpiece(in frame: CGRect) -> some View {
+    private func visualCenterpiece(in frame: CGRect, mode: MousePhotoModel.CanvasMode) -> some View {
         switch mode {
         case .layout:
             MouseSchematicIllustration(model: model)
@@ -323,7 +364,7 @@ struct MouseStageCanvas<ActionEditor: View, DPIEditor: View>: View {
                 .accessibilityHidden(true)
         case .top, .side:
             if let model,
-               let image = Self.mouseImage(model: model, angle: mode == .top ? .top : .side) {
+               let image = MousePhotoCache.image(model: model, angle: mode == .top ? .top : .side) {
                 Image(nsImage: image)
                     .resizable()
                     .interpolation(.high)
@@ -345,211 +386,19 @@ struct MouseStageCanvas<ActionEditor: View, DPIEditor: View>: View {
             }
         }
     }
-
-    private static func mouseImage(model: MousePhotoModel, angle: MousePhotoModel.Angle) -> NSImage? {
-        let name = model.imageName(angle)
-        guard let url = Bundle.module.resourceURL?.appendingPathComponent("Resources/Mice/\(name).png") else {
-            return nil
-        }
-        return NSImage(contentsOf: url)
-    }
-
-    // MARK: - Leader Lines
-
-    private func leaderLines(
-        callouts: [ResolvedCallout],
-        layout: StageLayout,
-        highlightedID: CanvasItemID?
-    ) -> some View {
-        Canvas { context, _ in
-            for callout in callouts {
-                guard let card = layout.cards[callout.id] else { continue }
-                let point = callout.point(in: layout.visual)
-                let start = CGPoint(x: callout.left ? card.maxX : card.minX, y: card.midY)
-                let active = highlightedID == callout.id
-
-                var path = Path()
-                path.move(to: start)
-                if abs(start.y - point.y) <= 2.5 {
-                    path.addLine(to: point)
-                } else {
-                    let dx = point.x - start.x
-                    let stub = min(20, abs(dx) * 0.28) * (dx >= 0 ? 1 : -1)
-                    path.addLine(to: CGPoint(x: start.x + stub, y: start.y))
-                    path.addLine(to: point)
-                }
-
-                let lineColor = active
-                    ? DFPalette.accent.opacity(0.92)
-                    : DFPalette.secondaryText(scheme).opacity(scheme == .dark ? 0.46 : 0.36)
-                context.stroke(
-                    path,
-                    with: .color(lineColor),
-                    style: StrokeStyle(lineWidth: active ? 1.5 : 1, lineCap: .round, lineJoin: .round)
-                )
-            }
-        }
-    }
-
-    // MARK: - Callout Card & Anchor Dot Triggers
-
-    private func calloutCardTrigger(
-        callout: ResolvedCallout,
-        card: CGRect,
-        highlighted: Bool
-    ) -> some View {
-        let presented = Binding(
-            get: { openID == callout.id },
-            set: { isPresented in
-                if isPresented {
-                    openID = callout.id
-                } else if openID == callout.id {
-                    openID = nil
-                }
-            }
-        )
-        return Button {
-            openID = callout.id
-        } label: {
-            calloutCardBody(callout: callout, width: card.width, height: card.height, highlighted: highlighted)
-        }
-        .buttonStyle(MouseCalloutButtonStyle())
-        .accessibilityLabel("\(callout.title)，按键卡片")
-        .accessibilityValue(callout.value)
-        .onHover { inside in
-            if inside {
-                hoveredID = callout.id
-            } else if hoveredID == callout.id {
-                hoveredID = nil
-            }
-        }
-        .popover(isPresented: presented, arrowEdge: callout.left ? .trailing : .leading) {
-            popoverContent(for: callout) { openID = nil }
-        }
-    }
-
-    private func anchorDotTrigger(
-        callout: ResolvedCallout,
-        highlighted: Bool
-    ) -> some View {
-        Button {
-            openID = callout.id
-        } label: {
-            ZStack {
-                if highlighted {
-                    Circle()
-                        .fill(DFPalette.accent.opacity(0.22))
-                        .frame(width: 20, height: 20)
-                }
-                Circle()
-                    .fill(Color.white)
-                    .frame(width: highlighted ? 10 : 8.5, height: highlighted ? 10 : 8.5)
-                    .overlay {
-                        Circle()
-                            .strokeBorder(
-                                highlighted ? DFPalette.accent : Color.black.opacity(0.28),
-                                lineWidth: highlighted ? 1.8 : 1
-                            )
-                    }
-                    .shadow(color: Color.black.opacity(0.28), radius: 3, y: 1)
-            }
-            .frame(width: 28, height: 28)
-            .contentShape(Circle())
-            .animation(reduceMotion ? nil : DFMotion.snappy, value: highlighted)
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(callout.title)，鼠标热点")
-        .accessibilityValue(callout.value)
-        .onHover { inside in
-            if inside {
-                hoveredID = callout.id
-            } else if hoveredID == callout.id {
-                hoveredID = nil
-            }
-        }
-    }
-
-    private func calloutCardBody(
-        callout: ResolvedCallout,
-        width: CGFloat,
-        height: CGFloat,
-        highlighted: Bool
-    ) -> some View {
-        let alignment: HorizontalAlignment = callout.left ? .trailing : .leading
-        let frameAlignment: Alignment = callout.left ? .trailing : .leading
-
-        let valueColor: Color = switch callout.valueKind {
-        case .active:
-            DFPalette.accent
-        case .defaultValue:
-            Color.primary
-        case .inherited, .muted:
-            DFPalette.secondaryText(scheme)
-        case .warning:
-            DFPalette.warning
-        }
-
-        let cardShape = RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous)
-
-        return VStack(alignment: alignment, spacing: DFSpace.xxs + 1) {
-            Text(callout.title)
-                .font(DFType.caption)
-                .dfSecondaryText()
-                .lineLimit(1)
-
-            HStack(spacing: 5) {
-                if callout.left {
-                    statusDotIfNeeded(for: callout.valueKind)
-                }
-                Text(callout.value)
-                    .font(DFType.bodyMedium.weight(.semibold))
-                    .foregroundStyle(valueColor)
-                    .lineLimit(1)
-                if !callout.left {
-                    statusDotIfNeeded(for: callout.valueKind)
-                }
-            }
-        }
-        .padding(.horizontal, DFSpace.m)
-        .frame(width: width, height: height, alignment: frameAlignment)
-        .dfGlassBlock(cornerRadius: DFRadius.card, selected: highlighted, hovering: highlighted)
-        .contentShape(cardShape)
-        .animation(reduceMotion ? nil : DFMotion.snappy, value: highlighted)
-    }
-
-    @ViewBuilder
-    private func statusDotIfNeeded(for kind: ResolvedCallout.ValueKind) -> some View {
-        switch kind {
-        case .warning:
-            Circle()
-                .fill(DFPalette.warning)
-                .frame(width: 5.5, height: 5.5)
-        case .active:
-            Circle()
-                .fill(DFPalette.accent)
-                .frame(width: 5.5, height: 5.5)
-        case .defaultValue, .inherited, .muted:
-            EmptyView()
-        }
-    }
-
-    @ViewBuilder
-    private func popoverContent(for callout: ResolvedCallout, dismiss: @escaping () -> Void) -> some View {
-        if let pin = callout.pin {
-            actionEditor(pin.controls, dismiss)
-        } else {
-            dpiEditor(dismiss)
-        }
-    }
 }
 
-private struct MouseCalloutButtonStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+@MainActor
+private enum MousePhotoCache {
+    private static let photos = NSCache<NSString, NSImage>()
 
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed && !reduceMotion ? 0.98 : 1)
-            .animation(reduceMotion ? nil : DFMotion.snappy, value: configuration.isPressed)
+    static func image(model: MousePhotoModel, angle: MousePhotoModel.Angle) -> NSImage? {
+        let name = model.imageName(angle)
+        if let cached = photos.object(forKey: name as NSString) { return cached }
+        guard let url = Bundle.module.resourceURL?.appendingPathComponent("Resources/Mice/\(name).png"),
+              let image = NSImage(contentsOf: url) else { return nil }
+        photos.setObject(image, forKey: name as NSString)
+        return image
     }
 }
 
