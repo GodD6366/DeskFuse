@@ -18,7 +18,7 @@
 
 **有可能。** 剪贴板同步开启时，普通文本、图片、文件信息等可发送到其他设备，并进入本地和对端历史。较大的内容可在需要时传输。收藏、自定义列表和其中的内容也可在重连后同步。
 
-- 从 1.0.0 起，在两端都支持敏感剪贴板同步时，可以通过内存传输不超过 1 MiB 的**带敏感标记的内容**。两端均不写入 DeskFuse 历史，但接收端会将其放入系统剪贴板，其他有权限的应用仍可能读到。
+- 从 1.0.0 起，在两端都支持敏感剪贴板同步时，可以同步不超过 1 MiB 的**带敏感标记的内容**。两端均不写入 DeskFuse 历史。Mac 的采集进程会把内容以明文写入仅当前用户可读写的临时文件，处理结束后尝试删除，异常退出时可能残留。接收端会将内容放入系统剪贴板，其他有权限的应用仍可能读到。
 - [v0.14.9](https://github.com/GodD6366/DeskFuse/releases/tag/v0.14.9) 不支持上述敏感同步能力。当前版本不会通过这条路径向不支持的旧端发送带标记的内容。
 - 从网页、短信或其他应用复制的密码和验证码可能属于**未标记的普通文本**。DeskFuse 无法保证自动识别所有秘密。需要保密时，先关闭剪贴板功能，优先使用密码管理器自动填充。重新开启前，用无敏感信息的内容替换系统剪贴板。
 
@@ -28,6 +28,7 @@
 
 | 功能 | 共享范围与控制方法 |
 | --- | --- |
+| Mac 上的 Wi-Fi 环境 | 读取当前连接的 Wi-Fi 名称需要系统定位授权。[环境观察器](DeskFuseAppSupport/NativeWifiEnvironment.swift)不会请求位置坐标或扫描周围网络。可在系统设置中撤销授权。 |
 | 键鼠共享 | 跨屏时，键盘输入、鼠标移动和按键会发送给被控电脑。Mac 需要相应的辅助功能等权限。已授权的主控在系统允许时仍可操作锁屏界面，解锁由操作系统验证。离开前如需停止控制，请关闭键鼠共享。详见[锁屏说明](docs/v2-native/LOCK_SCREEN_INPUT.md)。 |
 | 远程桌面和应用 | 开启后，目标电脑上的画面可能包含窗口、通知和其他私人信息。Mac 录屏权限用于采集画面，辅助功能权限用于执行远程输入。可在被控端停止共享并在系统设置中撤销权限。 |
 | 麦克风 | 开启麦克风共享并授予权限后，对端应用使用共享麦克风时可接收声音。不需要时关闭共享。 |
@@ -53,6 +54,6 @@
 
 Pair only computers you trust. Clipboard and input sharing are on by default during setup. Members of the same trusted device network can introduce one another without another prompt. An authorized controller may operate a locked screen where the OS permits it.
 
-Starting with 1.0.0, two compatible devices can sync marked sensitive items to the system clipboard without adding them to DeskFuse history. This capability is absent from v0.14.9. Unmarked passwords and codes can enter ordinary history. Disable clipboard sharing before copying secrets. Unpair and remove stored copies on each device.
+Starting with 1.0.0, two compatible devices can sync marked sensitive items to the system clipboard without adding them to DeskFuse history. On macOS, the capture helper writes a private, unencrypted temporary file. Cleanup runs after processing but may be interrupted by a crash. This sync capability is absent from v0.14.9. Unmarked passwords and codes can enter ordinary history. Disable clipboard sharing before copying secrets. macOS location authorization is used to read the connected Wi-Fi name without requesting coordinates. Unpair and remove stored copies on each device.
 
 Paired desktop sessions use encrypted direct connections. Phone transfers use local HTTP. Connected AI tools may forward data to their providers. Public updates contact GitHub or the DeskFuse mirror. The website can count downloads and Homebrew copy clicks and use Cloudflare Web Analytics. See [SECURITY.md](SECURITY.md) to report a concern privately.

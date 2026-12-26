@@ -3,7 +3,7 @@
 ## 仓库现状
 
 - `main` 同时包含 macOS 原生实现（v2，SwiftPM package，macOS 14+）与 Windows 11 原生客户端（`native/windows/`，C++23 协议核心 + WinUI 3），使用 `.github/workflows/release.yml`、`scripts/package-macos.sh`、`scripts/verify-dmg.sh`、`scripts/release.py`、`scripts/update-cask.py` 与 `scripts/distribution-config.py` 完成双架构 macOS 打包、签名、公证，Windows 安装包构建，Release 发布、Homebrew cask 更新和站点部署。
-- v1（`0.8.3` 及更早）的 Rust/Go/Windows 源码与旧发行脚本归档在 `v1-mygo` 分支。
+- v1（`0.8.3` 及更早）的 Rust/Go/Windows 源码与旧发行脚本由维护者单独归档，不参与当前发行流程。
 
 ## 资产契约（继续有效）
 

@@ -2,7 +2,7 @@
 
 项目的 MITNC-1.1 仅适用于有权依此许可的自有材料；下列第三方材料按各自许可保留，不因放入本仓库而重新授权。
 
-macOS 客户端使用 Swift 和系统框架，另链接仓库内固定版本的 libopus。Windows 客户端使用原生 C++ 核心与 WinUI 3，依赖声明见 `native/windows/ui/DeskFuse.Windows.csproj`。v1 的这些组件及其完整第三方声明保留在 `v1-mygo` 分支的同一文件名下，历史已发布安装包继续按其原有声明分发。
+macOS 客户端使用 Swift 和系统框架，另链接仓库内固定版本的 libopus。Windows 客户端使用原生 C++ 核心与 WinUI 3，依赖声明见 `native/windows/ui/DeskFuse.Windows.csproj`。历史已发布安装包继续按其原有声明分发。
 
 ## libopus
 
@@ -25,7 +25,7 @@ Windows 使用 [Microsoft.Native.Quic.MsQuic.OpenSSL 2.6.4](https://www.nuget.or
 
 ## SQLite
 
-`CSQLite` 是 SwiftPM 的 system library，链接 macOS 自带的 `libsqlite3`。项目的 SQLite 属于公有领域，不随应用复制二进制，也不修改系统库。
+`CSQLite` 是 SwiftPM 的 system library，链接 macOS 自带的 `libsqlite3`。Windows 核心静态编入 [SQLite 源码](native/windows/third_party/sqlite/sqlite3.c)，见 [CMake 构建配置](native/windows/CMakeLists.txt)。
 
 ## Windows 图片文字识别和手机扫码传输
 
@@ -36,7 +36,8 @@ Windows 使用 [Microsoft.Native.Quic.MsQuic.OpenSSL 2.6.4](https://www.nuget.or
 ## 图标与图形
 
 - `resources/icons/`：Lucide SVG，见该目录的 `LICENSE`（ISC）与 `README.md`，保留 Lucide／Feather 的原始署名。原生界面其余控件使用系统 SF Symbols。
-- `resources/DeskFuse-icon.svg`、`deskfuse-status-icon.svg`、`dmg-background.svg`、`macos_center_icon.svg`、`resources/mice/`：项目维护的品牌、安装与设备图形源，自有部分按项目 MITNC-1.1 分发；派生 PNG 和 ICNS 由 `scripts/generate-assets.sh` 生成，透明中心图可用 `scripts/export-center-icon.py` 单独导出。
+- `resources/DeskFuse-icon.svg`、`deskfuse-status-icon.svg`、`dmg-background.svg`：项目维护的品牌与安装图形源，自有部分按项目 MITNC-1.1 分发；派生 PNG 和 ICNS 由 `scripts/generate-assets.sh` 生成，透明中心图可用 `scripts/export-center-icon.py` 单独导出。
+- `resources/mice/` 和 `DeskFuseApp/Resources/Mice/` 中的 G502 LIGHTSPEED、MX Master 3 产品照片来自 Logitech，未作修改。来源见[产品图片清单](resources/mice/SOURCES.md)。项目许可不覆盖这些照片及商标。
 - `resources/microphone/` 中的驱动安装与兼容脚本、`driver-identity.json` 由项目维护，用于本机虚拟麦克风组件的安装、修复与卸载。
 
 ## Apple 系统框架
