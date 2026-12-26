@@ -148,7 +148,7 @@ struct SettingsPageView: View {
             )
             DFDivider()
             DFToggleRow("文件暂存抽屉", detail: prefs.isFeatureEnabled(.files)
-                        ? "拖动文件时晃动鼠标即可打开。" : "局域网传输已关闭，可在功能管理中开启。", isOn: Binding(
+                        ? "拖住文件或文件夹，快速左右晃动鼠标 3 个来回即可打开。" : "局域网传输已关闭，可在功能管理中开启。", isOn: Binding(
                 get: { runtime.preferences.fileShelfEnabled },
                 set: { enabled in runtime.updatePreferences { $0.fileShelfEnabled = enabled } }
             ))

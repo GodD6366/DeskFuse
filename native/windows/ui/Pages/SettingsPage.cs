@@ -389,7 +389,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         _contentStack.Children.Add(MakeSection("常用工具", new UIElement[]
         {
             tools,
-            MakeSettingRow("文件暂存抽屉", "拖动文件时晃动鼠标即可打开。", shelfToggle),
+            MakeSettingRow("文件暂存抽屉", "拖住文件或文件夹，快速左右晃动鼠标 3 个来回即可打开。", shelfToggle),
         }));
     }
 
