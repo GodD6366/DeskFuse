@@ -1,8 +1,22 @@
-import DeskFuseCore
+@testable import DeskFuseCore
 import Foundation
 import Testing
 
 struct CLITransportTests {
+    @Test func requestFramingDistinguishesInvalidLengthsFromPartialBodies() throws {
+        func parse(_ headers: String, body: String = "") throws -> NativeAIMCPHTTPServer.ParsedHTTPRequest? {
+            try NativeAIMCPHTTPServer.parseHTTPRequest(from: Data("POST / HTTP/1.1\r\n\(headers)\r\n\r\n\(body)".utf8))
+        }
+        for length in ["-1", "+2", "", "invalid", String(CLIProtocol.maxFrameBytes + 1), String(repeating: "9", count: 30)] {
+            #expect(throws: (any Error).self) { try parse("Content-Length: " + length) }
+        }
+        #expect(throws: (any Error).self) { try parse("Content-Length: 0\r\ncontent-length: 1") }
+        #expect(throws: (any Error).self) { try parse("Transfer-Encoding: chunked") }
+        #expect(try parse("Content-Length: 2", body: "a") == nil)
+        #expect(try parse("Content-Length: 2", body: "ab")?.body == Data("ab".utf8))
+        #expect(try parse("Host: localhost")?.body.isEmpty == true)
+    }
+
     @Test
     func httpServerHandlesCLIAndMCPWithBearerAuth() async throws {
         // Build the bearer token at runtime so the repository never carries a key-shaped literal.
