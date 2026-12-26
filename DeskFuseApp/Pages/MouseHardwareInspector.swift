@@ -656,6 +656,7 @@ struct MouseFeelPopover: View {
                     }
 
                     if let range = live.dpiLevels?.range, range.high > range.low {
+                        // Snap in the binding only. Slider's step draws a tick for every DPI level.
                         Slider(
                             value: Binding(
                                 get: { draggingDPI ? draftDPI : Double(setting.dpi) },
@@ -666,7 +667,6 @@ struct MouseFeelPopover: View {
                                 }
                             ),
                             in: Double(range.low)...Double(range.high),
-                            step: Double(max(1, range.step)),
                             onEditingChanged: { editing in
                                 draggingDPI = editing
                                 if !editing {
