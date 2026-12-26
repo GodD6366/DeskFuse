@@ -103,13 +103,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             directory = NativeAppIdentity.baseDataDirectory()
             board = .general
         }
-        do {
-            let active = selfChecking ? directory : try NativeDataDirectory.active(in: directory)
-            runtime = AppRuntime(directory: active, board: board, ephemeral: selfChecking)
-        } catch {
-            runtime = AppRuntime(directory: directory, board: board, ephemeral: selfChecking,
-                                 locationFailure: "当前数据目录无法打开，请检查目录及访问权限。\(error.localizedDescription)")
-        }
+        runtime = AppRuntime(directory: directory, board: board, ephemeral: selfChecking)
         if !selfChecking {
             runtime.onReady = { [weak self] in self?.evaluatePermissionOnboardingIfNeeded() }
             runtime.onPairingRequest = { [weak self] in
@@ -129,9 +123,6 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         WorkflowIntentBridge.shared.attach(runtime)
         configurePermissionCoordinator()
         installMenus()
-        if !selfChecking {
-            HistoryPanelLayoutPreference.seedDefaultIfNeeded(runtimeDirectory: runtime.directory)
-        }
         runtime.start()
         observeHistoryPanelPreferences()
         HistoryPanelTargetTracker.shared.start()

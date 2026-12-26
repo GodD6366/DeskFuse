@@ -124,7 +124,7 @@ struct CLITransportTests {
     }
 
     @Test
-    func candidateEndpointFilesUseTheSameActiveDirectoryAsTheApp() throws {
+    func candidateEndpointFilesPreferThePublishedBaseBeforeTheActiveDirectory() throws {
         let home = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("df-ai-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: home) }
@@ -146,7 +146,7 @@ struct CLITransportTests {
         let candidates = NativeAIEndpointStore.candidateEndpointFiles(
             environment: [:], executableURL: nil, homeDirectory: home
         )
-        let expected = [imported, development].map {
+        let expected = [production, imported, development].map {
             NativeAIEndpointStore.endpointFileURL(forBaseDataDirectory: $0).standardizedFileURL
         }
         #expect(candidates == expected)

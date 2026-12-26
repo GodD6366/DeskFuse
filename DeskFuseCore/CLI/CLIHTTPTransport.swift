@@ -113,6 +113,8 @@ public enum NativeAIEndpointStore {
         let preferProd = inferPrefersProduction(executableURL: executableURL)
         let ordered = preferProd ? [prodBase, devBase] : [devBase, prodBase]
         for base in ordered {
+            // The installed app publishes its endpoint at the stable base.
+            appendUnique(endpointFileURL(forBaseDataDirectory: base))
             guard let active = try? NativeDataDirectory.active(in: base) else { continue }
             appendUnique(endpointFileURL(forBaseDataDirectory: active))
         }

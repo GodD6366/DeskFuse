@@ -47,7 +47,7 @@ final class AppRuntime: ObservableObject {
         didSet { DFLog.change("runtime", "workflowError", from: oldValue, to: workflowError, level: .warning) }
     }
     let keepAwake = NativeKeepAwake()
-    private let preferencesStore: NativePreferencesStore
+    private var preferencesStore: NativePreferencesStore?
     private var preferencesWriter: Task<Void, Never>?
     private var preferencesDirty = false
     var onLocalClipboardChange: (@MainActor (ObservedClipboard) -> Void)?
@@ -82,11 +82,10 @@ final class AppRuntime: ObservableObject {
     private var fileReference: FileReference?
     private var fileGeneration: Int?
     private var retiredFiles: Set<FileReference> = []
-    let directory: URL
+    private(set) var directory: URL
     let downloadsDirectory: URL
     let board: NSPasteboard
-    var canResetPreferences: Bool { locationFailure == nil }
-    private let locationFailure: String?
+    var canResetPreferences: Bool { preferencesStore != nil }
     let ephemeral: Bool
     private let clipboardReader: ClipboardCaptureWorkerClient
     private var opening = false
@@ -127,14 +126,12 @@ final class AppRuntime: ObservableObject {
         let pasteTarget: NativeWorkflowPasteTarget?
     }
 
-    init(directory: URL, board: NSPasteboard, ephemeral: Bool, locationFailure: String? = nil,
+    init(directory: URL, board: NSPasteboard, ephemeral: Bool,
          downloadsDirectory: URL = .downloadsDirectory) {
         self.directory = directory
         self.downloadsDirectory = downloadsDirectory
-        self.locationFailure = locationFailure
         self.board = board
         self.ephemeral = ephemeral
-        preferencesStore = NativePreferencesStore(directory: directory.appendingPathComponent("Settings"))
         clipboardReader = ClipboardCaptureWorkerClient(
             executable: ClipboardCaptureWorkerClient.resolveExecutable(
                 near: OCRWorkerClient.bundledExecutable
@@ -142,8 +139,25 @@ final class AppRuntime: ObservableObject {
         )
     }
     func start() {
-        if let locationFailure { startupError = locationFailure; return }
         guard !opening, !isReady, !stopping else { return }
+        // Retry a failed selection from the original base. Once admitted, keep
+        // all services and settings bound to the same store for this process.
+        if preferencesStore == nil {
+            do {
+                directory = try NativeDataDirectory.active(in: directory)
+            } catch {
+                if error is DecodingError || (error as? CocoaError)?.code == .fileReadCorruptFile {
+                    startupError = "数据目录记录格式不正确或与完成记录不匹配。请检查记录后重试。"
+                } else {
+                    startupError = "无法读取数据目录记录或对应的本机数据。请检查文件是否齐全及访问权限后重试。"
+                }
+                recordFailure(error)
+                return
+            }
+            if !ephemeral { HistoryPanelLayoutPreference.seedDefaultIfNeeded(runtimeDirectory: directory) }
+            preferencesStore = NativePreferencesStore(directory: directory.appendingPathComponent("Settings"))
+        }
+        guard let preferencesStore else { return }
         opening = true
         stopping = false
         startupError = nil
@@ -400,7 +414,7 @@ final class AppRuntime: ObservableObject {
     }
 
     func updatePreferences(_ next: NativePreferences) {
-        guard preferencesLoaded, !stopping else { return }
+        guard let preferencesStore, preferencesLoaded, !stopping else { return }
         let previous = preferences
         do {
             let validated = try next.validated()
@@ -520,7 +534,7 @@ final class AppRuntime: ObservableObject {
         }
     }
     func resetPreferencesAndRetry() {
-        guard canResetPreferences else { return }
+        guard let preferencesStore else { return }
         guard !opening, !stopping, !preferencesLoaded else { return }
         opening = true; preferencesSaving = true
         startupTask = Task {
@@ -1171,7 +1185,7 @@ final class AppRuntime: ObservableObject {
         automaticCaptureTask?.cancel(); await automaticCaptureTask?.value; automaticCaptureTask = nil
             onLocalClipboardChange = nil
             updates.stop()
-            aiIntegration.shutdown()
+            if preferencesStore != nil { aiIntegration.shutdown() }
             await lanWeb.shutdown()
             await devices?.close()
         do {
@@ -1192,7 +1206,7 @@ final class AppRuntime: ObservableObject {
             // File URLs already handed to pasteboard survive quit; their current
             // durable protection is reconciled on the next app startup.
             await transfers?.close(); transfers = nil
-            await preferencesStore.close()
+            await preferencesStore?.close()
             await clipboardReader.close()
             manualWorkflowRunActive = false
             localDeviceFingerprint = nil
