@@ -116,10 +116,17 @@ struct HistoryPreviewTests {
             }
             try await wait("\(name) preview missing fitted overlay") { fittedOverlay() != nil }
             guard ImageAnalyzer.isSupported else { return false }
-            try await wait("\(name) preview missing VisionKit analysis on the visible image") {
-                fittedOverlay()?.analysis != nil
+            // The system OCR service took 21.6 s on a cold Apple Silicon runner.
+            // Keep the 10 s UI deadlines independent of recognition. A detached
+            // or incorrectly sized overlay must fail even while OCR is pending.
+            let recognitionDeadline = ContinuousClock.now.advanced(by: .seconds(60))
+            while ContinuousClock.now < recognitionDeadline {
+                let visible = try #require(fittedOverlay(), "\(name) lost its fitted preview during OCR")
+                if visible.analysis != nil { break }
+                try await Task.sleep(for: .milliseconds(100))
             }
-            let transcript = try #require(fittedOverlay()?.analysis?.transcript)
+            let transcript = try #require(fittedOverlay()?.analysis?.transcript,
+                                          "\(name) VisionKit did not return an analysis within 60 s")
             let environment = ProcessInfo.processInfo.environment
             if transcript.isEmpty, environment["GITHUB_ACTIONS"] == "true",
                environment["RUNNER_ENVIRONMENT"] == "github-hosted" {
