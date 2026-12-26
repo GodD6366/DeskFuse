@@ -51,9 +51,17 @@ struct MouseProfileSharingTests {
         let synced = try #require(receiver.selected)
         #expect(StandardMouseMapper.resolvedAction(controlID: 4, in: synced, bundleID: nil) == findShortcut)
 
+        await sender.setButton(3, action: .switchDesktopLeft)
+        await sender.setButton(4, action: .switchDesktopRight)
+        let desktops = try #require(sender.selected)
+        try await wait { receiver.selected == desktops && sender.selectionAcknowledged && receiver.selectionAcknowledged }
+        let received = try #require(receiver.selected)
+        #expect(StandardMouseMapper.resolvedAction(controlID: 3, in: received, bundleID: nil) == .switchDesktopLeft)
+        #expect(StandardMouseMapper.resolvedAction(controlID: 4, in: received, bundleID: nil) == .switchDesktopRight)
+
         await receiver.setButton(3, action: .paste, bundleID: "com.apple.finder")
         let edited = try #require(receiver.selected)
-        #expect(edited.version > configured.version)
+        #expect(edited.version > desktops.version)
         try await wait { sender.selected == edited && receiver.selectionAcknowledged }
         await receiver.close(); await sender.close()
         let reopened = MouseProfilesModel(directory: firstProfiles)

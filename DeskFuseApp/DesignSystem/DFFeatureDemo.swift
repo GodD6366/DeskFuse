@@ -275,73 +275,65 @@ private extension DFDemoIllustration {
         caption("另一台 Mac", "本机输入", active: 0.5)
     }
 
-    /// A binds the shortcut once. B receives the profile, then a side click opens Find.
+    /// Only A shows setup. B uses both side buttons to switch Spaces and back.
     func mouse(_ p: Double) {
-        let reset = 1 - ease(p, 0.91, 1)
-        let bound = ease(p, 0.07, 0.18) * reset
-        let travel = ease(p, 0.24, 0.54)
-        let arrived = ease(p, 0.49, 0.58) * reset
-        let press = ease(p, 0.58, 0.65) - ease(p, 0.67, 0.78)
-        let find = ease(p, 0.64, 0.72) * reset
+        let reset = 1 - ease(p, 0.93, 1)
+        let bound = ease(p, 0.04, 0.15) * reset
+        let travel = ease(p, 0.20, 0.43)
+        let arrived = ease(p, 0.39, 0.46) * reset
+        let right = ease(p, 0.47, 0.51) - ease(p, 0.55, 0.63)
+        let left = ease(p, 0.69, 0.73) - ease(p, 0.79, 0.85)
+        let space = ease(p, 0.51, 0.63) - ease(p, 0.73, 0.85)
 
         computer(x: 28, notebook: true) { a in
             a.desktop(cool: false)
             a.panel(21, 21, 182, 89, 11)
-            a.layer(64, 66, scale: 0.38, angle: 13) { $0.sideButtonMouse(bound) }
-            a.text("鼠标侧键", 142, 44, 14, ink)
+            a.layer(64, 66, scale: 0.38, angle: 13) { $0.sideButtonMouse() }
+            a.text("切换桌面", 142, 44, 14, ink)
             a.layer(opacity: 1 - bound) { b in
                 b.box(100, 59, 84, 31, 7, ink.opacity(0.07))
-                b.text("录制快捷键", 142, 74, 12, muted)
+                b.text("绑定侧键", 142, 74, 12, muted)
             }
-            a.layer(142, 74, opacity: bound) { $0.findKeys() }
+            a.layer(142, 74, opacity: bound) { $0.desktopDirections() }
         }
 
         computer(x: 307, notebook: false) { a in
-            a.desktop(cool: true)
-            a.panel(20, 20, 184, 88, 10)
-            for (i, c) in [0xff6559, 0xffbd48, 0x3cd06f].enumerated() {
-                a.dot(32 + CGFloat(i)*9, 31, 3, Self.rgb(c))
-            }
-            a.box(20, 41, 184, 0.6, 0, ink.opacity(0.12))
-            for (i, width) in [138.0, 104, 122, 83].enumerated() {
-                a.box(37, 51 + CGFloat(i)*13, width, 5, 2.5, ink.opacity(0.12))
-            }
-            a.layer(0, -6 * (1-find), opacity: find) { b in
-                b.box(30, 46, 160, 29, 7, paper)
-                b.context.stroke(rect(30, 46, 160, 29, 7), with: .color(blue), lineWidth: 2)
-                b.context.stroke(Path(ellipseIn: CGRect(x: 40, y: 54, width: 10, height: 10)),
-                                 with: .color(muted), lineWidth: 1.6)
-                b.stroke([.init(x: 49, y: 63), .init(x: 53, y: 67)], muted, 1.8)
-                b.box(60, 52, 1.5, 17, 0, blue)
-                b.text("查找", 68, 60, 14, muted, anchor: .leading)
-                b.check(173, 60, scale: 0.78)
+            for i in 0...1 {
+                let offset = Double(i) - space
+                a.layer(offset * 224, 0) { b in
+                    b.desktop(cool: i == 0)
+                    b.layer(opacity: 1 - ease(abs(offset), 0.12, 0.33)) { c in
+                        c.box(76, 31, 72, 28, 14, .black.opacity(0.54))
+                        c.text(i == 0 ? "桌面 1" : "桌面 2", 112, 45, 14, .white)
+                    }
+                }
             }
         }
 
         let flight = sin(.pi * travel)
         arrow(280, 105, flight)
-        // The shortcut lands on B without showing a second editor.
-        layer(170 + 248*travel, 122 - 59*flight, scale: 1 + 0.15*flight,
-              opacity: ease(p, 0.24, 0.29) * reset) { a in
-            a.panel(-36, -20, 72, 40, 10)
-            a.findKeys()
+        layer(170 + 249*travel, 122 - 59*flight - 8*travel, scale: 1 + 0.15*flight,
+              opacity: ease(p, 0.20, 0.25) * reset) { a in
+            a.panel(-39, -20, 78, 40, 10)
+            a.desktopDirections(left: left, right: right)
         }
-        layer(509, 157, scale: 0.49 - 0.04*press, angle: 14) { a in
-            a.sideButtonMouse(press)
+        layer(509, 157, scale: 0.51, angle: 14) { a in
+            a.sideButtonMouse(front: right, rear: left)
         }
-        caption("电脑 A · 绑定侧键", "电脑 B · 按侧键查找", active: arrived)
+        caption("电脑 A · 绑定侧键", "电脑 B · 左右切换桌面", active: arrived)
     }
 
-    func findKeys() {
-        for (x, key) in [(-16.0, "⌘"), (16.0, "F")] {
-            box(x-14, -14, 28, 29, 6, blue.opacity(0.35))
-            box(x-14, -14, 28, 27, 6, Self.rgb(dark ? 0x204774 : 0xe1efff))
-            text(key, x, -1, 17, blue)
+    func desktopDirections(left: Double = 0, right: Double = 0) {
+        for (x, label, press) in [(-17.0, "←", left), (17.0, "→", right)] {
+            box(x-15, -14, 30, 29, 6, blue.opacity(0.35))
+            box(x-15, -14 + 2*press, 30, 27, 6, Self.rgb(dark ? 0x204774 : 0xe1efff))
+            box(x-15, -14 + 2*press, 30, 27, 6, blue.opacity(press))
+            text(label, x, -1 + 2*press, 20, press > 0.5 ? paper : blue)
         }
     }
 
-    func sideButtonMouse(_ pulse: Double) {
-        layer(scale: 1 - 0.035 * pulse) { a in
+    func sideButtonMouse(front: Double = 0, rear: Double = 0) {
+        layer(scale: 1 - 0.07 * max(front, rear)) { a in
             let shell = rect(-55, -88, 110, 176, 53)
             a.shadow(shell, blur: 12, y: 9, strength: 0.3)
             a.gradient(shell, [0x505764, 0x232831, 0x15181e, 0x313741], horizontal: true)
@@ -357,14 +349,17 @@ private extension DFDemoIllustration {
             a.box(-8, -66, 18, 40, 9, .black.opacity(0.74))
             a.gradient(rect(-5, -63, 12, 34, 6), [0x69727f, 0xe2e5ea, 0x484e57], horizontal: true)
             for i in 0..<8 { a.box(-4, -59 + CGFloat(i)*3.6, 10, 1, 0, .black.opacity(0.6)) }
-            a.box(-56, -30, 7, 26, 3, Self.rgb(0x61c5ff))
-            a.box(-56, 1, 7, 25, 3, Self.rgb(0x161b24))
-            let radius = 16 + pulse * 15
-            a.dot(-54, -17, radius, blue.opacity(0.18 + pulse * 0.18))
-            let ring = Path(ellipseIn: CGRect(x: -54-radius, y: -17-radius, width: 2*radius, height: 2*radius))
-            a.context.stroke(ring, with: .color(blue.opacity(pulse)), lineWidth: 3)
-            a.dot(-54, -17, 8 + 3*pulse, .white)
-            a.dot(-54, -17, 5 + 2*pulse, blue)
+            for (y, press) in [(-17.0, front), (14.0, rear)] {
+                a.box(-56, y-13, 8, 26, 4, Self.rgb(0x61c5ff))
+                a.layer(-52, y, opacity: press) { b in
+                    let r = 16 + press * 14
+                    b.dot(0, 0, r, blue.opacity(0.36))
+                    let ring = Path(ellipseIn: CGRect(x: -r, y: -r, width: 2*r, height: 2*r))
+                    b.context.stroke(ring, with: .color(blue), lineWidth: 3)
+                    b.dot(0, 0, 11, .white)
+                    b.dot(0, 0, 7, blue)
+                }
+            }
         }
     }
 }
