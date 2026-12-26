@@ -142,19 +142,19 @@ final class AIIntegrationModel: ObservableObject {
     }
 
     func copyClaudeCodeMCPConfig() {
-        writeToSystemPasteboard(NativeAIIntegrationManager.claudeCodeMCPCommand(mcpURL: mcpURL, apiKey: apiKey))
+        copyCredential(NativeAIIntegrationManager.claudeCodeMCPCommand(mcpURL: mcpURL, apiKey: apiKey))
     }
 
     func copyCodexMCPConfig() {
-        writeToSystemPasteboard(NativeAIIntegrationManager.codexMCPTomlConfig(mcpURL: mcpURL, apiKey: apiKey))
+        copyCredential(NativeAIIntegrationManager.codexMCPTomlConfig(mcpURL: mcpURL, apiKey: apiKey))
     }
 
     func copyGenericMCPConfig() {
-        writeToSystemPasteboard(NativeAIIntegrationManager.genericMCPJSONConfig(mcpURL: mcpURL, apiKey: apiKey))
+        copyCredential(NativeAIIntegrationManager.genericMCPJSONConfig(mcpURL: mcpURL, apiKey: apiKey))
     }
 
     func copyAPIKey() {
-        writeToSystemPasteboard(apiKey)
+        copyCredential(apiKey)
     }
 
     func shutdown() {
@@ -291,8 +291,24 @@ final class AIIntegrationModel: ObservableObject {
         }
     }
 
+    private func copyCredential(_ text: String) {
+        guard let board = runtime?.board else { return }
+        // Sensitive items can still sync between compatible peers. Mark these
+        // as our own publication so the capture worker rejects them entirely.
+        let item = NSPasteboardItem()
+        guard item.setString(text, forType: .string),
+              item.setData(Data(), forType: NativeClipboardPublication.originType),
+              item.setData(Data(), forType: NativeClipboardPublication.concealedType),
+              item.setData(Data(), forType: NativeClipboardPublication.transientType) else {
+            actionError = "无法安全复制凭据。"
+            return
+        }
+        board.prepareLocalContents()
+        actionError = board.writeObjects([item]) ? nil : "无法安全复制凭据。"
+    }
+
     private func writeToSystemPasteboard(_ text: String) {
-        let pb = NSPasteboard.general
+        guard let pb = runtime?.board else { return }
         pb.clearContents()
         pb.setString(text, forType: .string)
     }

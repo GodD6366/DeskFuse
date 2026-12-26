@@ -8,6 +8,46 @@ import Testing
 
 @MainActor
 struct AIIntegrationCLITests {
+    @Test func credentialsStayLocalEvenWhenConcealedSyncIsAllowed() async throws {
+        _ = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let runtime = AppRuntime(directory: directory, board: board, ephemeral: true)
+        runtime.start()
+        for _ in 0..<250 where !runtime.isReady && runtime.startupError == nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let model = try #require(runtime.readyAIIntegration)
+        final class TestBundle {}
+        let products = Bundle(for: TestBundle.self).bundleURL.deletingLastPathComponent()
+        let session = try await HistorySession.open(
+            directory: directory.appendingPathComponent("Capture"), ephemeralIdentity: true,
+            clipboardWorkerExecutable: ClipboardCaptureWorkerClient.resolveExecutable(near: products.appendingPathComponent("DeskFuseClipboardWorker"))
+        )
+        for copy in [model.copyAPIKey, model.copyClaudeCodeMCPConfig,
+                     model.copyCodexMCPConfig, model.copyGenericMCPConfig] {
+            copy()
+            #expect(board.string(forType: .string)?.contains(model.currentAPIKey) == true)
+            #expect(board.types?.contains(NativeClipboardPublication.concealedType) == true)
+            #expect(board.types?.contains(NativeClipboardPublication.transientType) == true)
+            await #expect(throws: ClipboardCaptureError.ownPublication) {
+                try await session.captureConcealed(pasteboardName: board.name.rawValue)
+            }
+            await #expect(throws: ClipboardCaptureError.sensitive) {
+                try await session.capture(pasteboardName: board.name.rawValue)
+            }
+        }
+        #expect(try await session.rowCount(query: "", favorites: false) == 0)
+        model.copyMCPURL()
+        #expect(board.string(forType: .string) == model.mcpURL)
+        #expect(board.types?.contains(NativeClipboardPublication.originType) == false)
+        _ = try await session.capture(pasteboardName: board.name.rawValue)
+        try await session.close()
+        try await runtime.close()
+    }
+
     @Test
     func p0CLIHandlersWorkEndToEndAgainstAppRuntime() async throws {
         _ = NSApplication.shared
