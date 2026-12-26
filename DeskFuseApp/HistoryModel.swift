@@ -30,7 +30,7 @@ final class AppRuntime: ObservableObject {
     @Published private(set) var historyCaptureNotice: String? {
         didSet { DFLog.change("runtime", "historyCaptureNotice", from: oldValue, to: historyCaptureNotice, level: .info) }
     }
-    @Published private(set) var preferences = NativePreferences() {
+    @Published private(set) var preferences = NativePreferences.appDefaults {
         didSet {
             if preferences.keepAwakeMode != oldValue.keepAwakeMode {
                 keepAwake.select(preferences.keepAwakeMode)
@@ -107,7 +107,7 @@ final class AppRuntime: ObservableObject {
     @Published private(set) var devices: DevicesModel?
     private(set) var workflows: NativeWorkflowSession?
     private(set) var localDeviceFingerprint: String?
-    private var workflowOpening = false
+    private var workflowTransition: Task<Void, Never>?
     private(set) var automation: NativeWorkflowAutomationController?
     private var automationBridge: WorkflowAutomationBridge?
     private var automationContexts: [UUID: AutomationRunContext] = [:]
@@ -169,7 +169,6 @@ final class AppRuntime: ObservableObject {
                 let opened = try await HistorySession.open(directory: directory, ephemeralIdentity: ephemeral, limits: limits)
                 session = opened
                 let source = await opened.source
-                localDeviceFingerprint = source.fingerprint
                 // Marker reads run in the disposable helper. A timeout, an
                 // unknown reply or a generation change skips reconciliation:
                 // no materialization or protection token is released on a
@@ -192,6 +191,10 @@ final class AppRuntime: ObservableObject {
                 } else if markers != nil {
                     recordFailure(ClipboardCaptureError.changedDuringRead)
                 }
+                // Device sessions negotiate workflow support once, when the main connection opens.
+                localDeviceFingerprint = source.fingerprint
+                retryWorkflows()
+                await workflowTransition?.value
                 isReady = true
                 DFLog.info("runtime", "运行时已就绪：ephemeral=\(ephemeral)，功能=\(NativeFeature.allCases.filter { loaded.isFeatureEnabled($0) }.map { String(describing: $0) }.joined(separator: ","))")
                 updates.start(ephemeral: ephemeral)
@@ -202,7 +205,6 @@ final class AppRuntime: ObservableObject {
                     aiIntegration.restoreIfEnabled(loaded.aiMcpEnabled, preferredPort: loaded.aiMcpPort)
                 }
                 if !stopping { monitorOwnership(); startHistoryMaintenance(); scheduleAutomaticOCR() }
-                await openWorkflows(deviceID: source.fingerprint)
                 if !stopping, !ephemeral {
                     if loaded.fileShelfAvailable { fileShelf.start(runtime: self) }
                     devicesModel().mouseProfilesModel.setFeatureAllowsMapping(loaded.isFeatureEnabled(.mouse))
@@ -211,8 +213,7 @@ final class AppRuntime: ObservableObject {
             } catch {
                 try? await session?.close()
                 await transfers?.close(); transfers = nil
-                await workflows?.close(); workflows = nil
-                workflowReady = false
+                localDeviceFingerprint = nil
                 session = nil
                 recordFailure(error)
                 startupError = HistoryPresentation.recovery(error)
@@ -299,53 +300,79 @@ final class AppRuntime: ObservableObject {
         devices?.session(forFingerprint: fingerprint)
     }
     func retryWorkflows() {
-        guard !stopping, workflows == nil, !workflowOpening,
+        guard !stopping, preferences.isFeatureEnabled(.workflows), workflows == nil,
               let fingerprint = localDeviceFingerprint else { return }
+        workflowError = nil
+        let previous = workflowTransition
+        workflowTransition = Task {
+            await previous?.value
+            guard !Task.isCancelled, !stopping, preferences.isFeatureEnabled(.workflows),
+                  workflows == nil else { return }
+            await openWorkflows(deviceID: fingerprint)
+        }
+    }
+
+    private func disableWorkflows() {
+        let previous = workflowTransition
+        previous?.cancel()
+        let controller = automation
+        let session = workflows
         workflowReady = false
         workflowError = nil
-        Task { await openWorkflows(deviceID: fingerprint) }
+        for peer in devices?.sessions ?? [] { peer.stopWorkflows() }
+        automation = nil
+        automationBridge = nil
+        workflows = nil
+        automationContexts.removeAll()
+        automationContextOrder.removeAll()
+        automationWarnings.removeAll()
+        // Reopening must wait for the old store leases, even after a rapid off/on toggle.
+        workflowTransition = Task {
+            await previous?.value
+            await controller?.shutdown()
+            await session?.close()
+        }
     }
+
     private func openWorkflows(deviceID: String) async {
-        guard workflows == nil, !workflowOpening, !stopping else { return }
-        workflowOpening = true
-        defer { workflowOpening = false }
         do {
             let opened = try await NativeWorkflowSession.open(
                 directory: directory.appendingPathComponent("Workflows", isDirectory: true),
                 localDeviceID: deviceID
             )
-            guard !stopping else {
+            guard !stopping, !Task.isCancelled else {
                 await opened.close()
                 return
             }
-            workflows = opened
             let bridge = WorkflowAutomationBridge(runtime: self)
-            automationBridge = bridge
             let controller = NativeWorkflowAutomationController(
                 directory: directory.appendingPathComponent("Workflows/Automation", isDirectory: true),
                 hooks: bridge.hooks(),
                 pasteboard: board
             )
-            automation = controller
-            automationContexts.removeAll()
-            automationContextOrder.removeAll()
-            workflowReady = true
-            workflowError = nil
             if !ephemeral {
-                Task { @MainActor [weak self, weak controller] in
-                    guard let self, let controller, !self.stopping else { return }
-                    try? await controller.loadDocument()
+                do {
+                    try await controller.loadDocument()
                     let snapshot = await controller.snapshot()
-                    if snapshot.rules.contains(where: { $0.isEnabled }), !snapshot.isStarted {
-                        try? await controller.start()
+                    if !stopping, !Task.isCancelled, snapshot.rules.contains(where: { $0.isEnabled }) {
+                        try await controller.start()
                     }
+                } catch {
+                    if !Task.isCancelled { recordFailure(error) }
                 }
             }
+            guard !stopping, !Task.isCancelled else {
+                await controller.shutdown()
+                await opened.close()
+                return
+            }
+            workflows = opened
+            automationBridge = bridge
+            automation = controller
+            workflowReady = true
         } catch {
-            automation = nil
-            automationBridge = nil
-            workflowReady = false
-            workflowError = "工作流目录未能打开：\(String(describing: error))。历史与设备功能不受影响。"
+            guard !stopping, !Task.isCancelled else { return }
+            workflowError = "请确认工作流目录可读写，并退出其他 DeskFuse 实例后重试。剪贴板历史和设备连接不受影响。"
             recordFailure(error)
         }
     }
@@ -487,9 +514,9 @@ final class AppRuntime: ObservableObject {
                 }
             }
         }
-        if previous.isFeatureEnabled(.workflows), !current.isFeatureEnabled(.workflows) {
-            let controller = automation
-            Task { await controller?.stop() }
+        if previous.isFeatureEnabled(.workflows) != current.isFeatureEnabled(.workflows) {
+            if current.isFeatureEnabled(.workflows) { retryWorkflows() }
+            else { disableWorkflows() }
         }
         if previous.automaticPeerUpdate != current.automaticPeerUpdate {
             updates.automaticPeerUpdateChanged(enabled: current.automaticPeerUpdate)
@@ -501,7 +528,7 @@ final class AppRuntime: ObservableObject {
         opening = true; preferencesSaving = true
         startupTask = Task {
             do {
-                let defaults = NativePreferences()
+                let defaults = NativePreferences.appDefaults
                 try await preferencesStore.save(defaults)
                 preferences = defaults; preferencesLoaded = true; preferencesError = nil
                 preferencesSaving = false; opening = false
@@ -1002,7 +1029,7 @@ final class AppRuntime: ObservableObject {
         expectedGeneration: Int,
         pasteTarget: NativeWorkflowPasteTarget? = nil
     ) async throws -> NativeWorkflowPublication {
-        guard !stopping else { throw NativeWorkflowError.closed }
+        guard !stopping, let workflowSession = workflows else { throw NativeWorkflowError.closed }
         guard !workflowPublishing else { throw NativeWorkflowError.publicationFailed }
         if result.output == .copy, board.changeCount != expectedGeneration {
             throw NativeWorkflowError.clipboardChanged
@@ -1016,7 +1043,7 @@ final class AppRuntime: ObservableObject {
             materializeText: result.output != .copy
         )
         do {
-            guard !stopping else { throw NativeWorkflowError.closed }
+            guard !stopping, workflows === workflowSession else { throw NativeWorkflowError.closed }
             if result.output == .returnResult {
                 return NativeWorkflowPublication(
                     files: staged.files.map(\.url),
@@ -1161,21 +1188,17 @@ final class AppRuntime: ObservableObject {
             retiredProtections.removeAll()
             // Automatic rules, Carbon hot keys and clipboard observation are
             // stopped before the workflow session and history database close.
-            if let automation { await automation.shutdown() }
-            automation = nil
-            automationBridge = nil
-            automationContexts.removeAll()
-            automationContextOrder.removeAll()
-            automationWarnings.removeAll()
+            disableWorkflows()
+            await workflowTransition?.value
+            workflowTransition = nil
             try await session?.close()
             // File URLs already handed to pasteboard survive quit; their current
             // durable protection is reconciled on the next app startup.
             await transfers?.close(); transfers = nil
             await preferencesStore.close()
-            await workflows?.close(); workflows = nil
             await clipboardReader.close()
-            workflowReady = false
             manualWorkflowRunActive = false
+            localDeviceFingerprint = nil
             session = nil
             keepAwake.select(.off)
             isReady = false
@@ -1186,7 +1209,7 @@ final class AppRuntime: ObservableObject {
             // a fresh Devices model instead of reusing its terminal owner.
             devices = nil
             recordFailure(error)
-            if isReady { monitorOwnership() }
+            if isReady { monitorOwnership(); retryWorkflows() }
             throw error
         }
     }
@@ -1251,10 +1274,10 @@ final class AppRuntime: ObservableObject {
     /// automatic run is cancelled explicitly so it can never look like the
     /// manual run cancelled itself.
     func beginManualWorkflowRun() async -> Bool {
-        guard !stopping, !manualWorkflowRunActive else { return false }
+        guard !stopping, !manualWorkflowRunActive, let session = workflows else { return false }
         manualWorkflowRunActive = true
         if let automation { await automation.cancelActive() }
-        guard !stopping else { manualWorkflowRunActive = false; return false }
+        guard !stopping, workflows === session else { manualWorkflowRunActive = false; return false }
         return true
     }
 

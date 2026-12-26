@@ -45,7 +45,7 @@ extension NativeFeature {
         case .mouse:
             "给鼠标侧键分配常用动作。"
         case .workflows:
-            "把重复操作串成一条流水线，用快捷键或自动规则一键完成处理。"
+            "用模板清理文字、压缩图片或打包文件，也可以自己组合步骤。"
         }
     }
 
@@ -83,8 +83,9 @@ extension NativeFeature {
             ]
         case .workflows:
             [
-                "支持串联裁剪、转换、重命名或复制等多个步骤",
-                "可绑定全局快捷键或按来源自动触发",
+                "新建的工作流默认手动运行，可另设快捷键或复制时自动运行",
+                "关闭后保留工作流和规则，再次开启时恢复已启用的自动规则",
+                "两台 Mac 都开启后，重新连接即可同步工作流",
             ]
         }
     }
@@ -101,6 +102,7 @@ extension NativeFeature {
 /// 对应旧版 `FeatureGate.vue`：功能在「设置 › 通用 › 功能」中关闭后显示的矢量演示与引导页。
 struct FeatureDisabledGateView: View {
     let feature: NativeFeature
+    @ObservedObject var runtime: AppRuntime
     let openSettings: () -> Void
     @ObservedObject private var permissions = PermissionCoordinator.shared
 
@@ -164,8 +166,16 @@ struct FeatureDisabledGateView: View {
                         }
                     }
 
-                    DFGlassPrimaryActionPill("打开设置开启\(feature.title)", keycap: nil, action: openSettings)
-                        .padding(.top, DFSpace.xs)
+                    if feature == .workflows {
+                        DFGlassPrimaryActionPill("开启工作流", keycap: nil, disabled: !runtime.preferencesLoaded) {
+                            runtime.setFeature(.workflows, enabled: true)
+                        }
+                        Button("前往功能管理", action: openSettings)
+                            .buttonStyle(.df(.plain, compact: true))
+                    } else {
+                        DFGlassPrimaryActionPill("打开设置开启\(feature.title)", keycap: nil, action: openSettings)
+                            .padding(.top, DFSpace.xs)
+                    }
                 }
                 .frame(maxWidth: 480)
                 .padding(.horizontal, DFMetrics.pageInset)

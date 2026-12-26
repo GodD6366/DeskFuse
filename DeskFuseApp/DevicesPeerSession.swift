@@ -295,7 +295,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
 
     var audioAvailable: Bool { mainActive && main?.audioAvailable == true }
     var audioReady: Bool { audioAvailable && audio != nil }
-    var remoteWorkflowAvailable: Bool { main?.workflowRemoteAvailable == true }
+    var remoteWorkflowAvailable: Bool { remoteWorkflows != nil && main?.workflowRemoteAvailable == true }
     var remoteWorkflowEnabled: Bool { remoteWorkflowSnapshot?.receivingEnabled == true }
     var remoteWorkflowRules: [WorkflowRemoteRuleDescriptor] { remoteWorkflowSnapshot?.remoteRules ?? [] }
     var remoteWorkflowLocalRules: [WorkflowRemoteRuleDescriptor] { remoteWorkflowSnapshot?.localGrantedRules ?? [] }
@@ -646,9 +646,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                     if self.runtime != nil {
                         do {
                             try self.attachInput(to: opened)
-                            try self.attachWorkflowSync(to: opened)
+                            self.attachWorkflows(to: opened)
                             self.syncClipboardCollectionAttachment()
-                            self.attachRemoteWorkflows(to: opened)
                             self.attachAudio(to: opened)
                             self.attachUpdates(to: opened)
                         } catch {
@@ -837,6 +836,13 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
 
     var isLockScreenConnection: Bool { mainActive && main?.isInputOnly == true }
 
+    func prepareForScreenLockChange() -> Bool {
+        guard let coordinator, coordinator.receiveOwner === self,
+              coordinator.inputStackOwner == .receive(id), coordinator.controlSession == nil,
+              coordinator.shouldAllowIncomingInput(from: self) else { return false }
+        return inputTarget?.prepareForScreenLockChange() == true
+    }
+
     func retainLockScreenInput() {
         guard let main, main.isActive, let inputTarget else { suspend(); return }
         autoRouteUpgradeTask?.cancel(); autoRouteUpgradeTask = nil
@@ -858,7 +864,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
 
     func environmentResumed() {
         // Preserve the live receiver across unlock, without upgrading the input-only binding.
-        if isLockScreenConnection, coordinator?.receiveOwner === self,
+        if isLockScreenConnection, prepareForScreenLockChange(),
            let target = inputTarget, let leaseID = target.lease?.id {
             recoveryMessage = "键鼠仍由主控端控制。移回主控端后将按原设置恢复连接。"
             target.onLeaseReleased = { [weak self, weak target] releasedID in
@@ -2141,6 +2147,22 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         }
     }
 
+    private func attachWorkflows(to opened: NativeMainNode) {
+        guard runtime?.workflowReady == true else {
+            // A connection negotiated before the switch changed can still receive late frames.
+            opened.onWorkflow = { _ in }
+            return
+        }
+        do {
+            try attachWorkflowSync(to: opened)
+        } catch {
+            opened.onWorkflow = { _ in }
+            workflowSyncStatus = "工作流同步未完成，请重连后重试"
+            coordinator?.recordDiagnostic("workflow-attach: \(error)")
+        }
+        attachRemoteWorkflows(to: opened)
+    }
+
     private func attachWorkflowSync(to opened: NativeMainNode) throws {
         guard workflowSync == nil, opened.workflowsAvailable, let session = runtime?.workflows else { return }
         let connection = try WorkflowSyncConnection(
@@ -2262,7 +2284,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         }
     }
 
-    private func stopRemoteWorkflows() {
+    func stopWorkflows() {
+        workflowSync?.close(); workflowSync = nil; workflowSyncStatus = ""
         remoteWorkflows?.close()
         remoteWorkflows = nil
         remoteWorkflowSnapshot = nil
@@ -2837,9 +2860,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         probingRoutes = false
         stopUpdateConnection()
         stopAudioConnection()
-        workflowSync?.close(); workflowSync = nil; workflowSyncStatus = ""
         clipboardCollectionSync?.close(); clipboardCollectionSync = nil
-        stopRemoteWorkflows()
+        stopWorkflows()
         mouseForeground?.close(); mouseForeground = nil
         coordinator?.detachMouseProfiles(self)
         mouseProfiles?.close(); mouseProfiles = nil

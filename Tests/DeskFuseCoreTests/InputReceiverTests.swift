@@ -159,6 +159,34 @@ struct InputReceiverTests {
         #expect(r.revoke(reason).injections.isEmpty)
     }
 
+    @Test func lockAndUnlockKeepPointerAndDeadlineButReleaseHeldInputsOnce() {
+        let f = Fixture()
+        var r = f.receiver(held: [keyA, button], ttl: 100)
+        _ = r.receiveMotion(sample(1, dx: 7), binding: f.lease, now: 1)
+        #expect(r.screenLockChanged(now: 2).injections == [
+            .semantic(.release(keyA)), .semantic(.release(button)),
+        ])
+        #expect(r.screenLockChanged(now: 3).injections.isEmpty)
+        #expect(r.lease == f.lease)
+        #expect(r.receiveMotion(sample(2, dx: 10), binding: f.lease, now: 4).injections == [
+            .motion(MotionTotals(dx: 3)),
+        ])
+        let events: [SemanticInput] = [.keyRepeat(keyA), .release(keyA), .release(button), .press(keyA)]
+        for (index, event) in events.enumerated() {
+            let epoch = UInt64(index + 1)
+            let transition = ReliableInput.transition(
+                final: sample(epoch + 2, epoch: epoch, dx: epoch == 1 ? 10 : 0),
+                nextEpoch: epoch + 1, anchor: origin, event: event
+            )
+            let result = r.receiveReliable(transition, sequence: epoch + 1, binding: f.lease, now: 4 + epoch)
+            #expect(result.disposition == .accepted)
+            #expect(result.injections == (event == .press(keyA) ? [.anchor(origin), .semantic(event)] : [.anchor(origin)]))
+        }
+        let expired = r.tick(now: 100)
+        #expect(expired.disposition == .revoked(.expired))
+        #expect(expired.injections == [.semantic(.release(keyA))])
+    }
+
     @Test func motionCannotRenewAndTTLExpiresAtExactDeadlineWithoutTraffic() {
         let f = Fixture()
         var r = f.receiver(held: [button], ttl: 100)

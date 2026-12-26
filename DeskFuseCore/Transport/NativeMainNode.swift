@@ -151,7 +151,8 @@ public final class NativeMainNode {
     public var screenLayoutSyncAvailable: Bool { businessActive && socket?.screenLayoutSyncAvailable == true }
     public var wallpaperPullAvailable: Bool { businessActive && socket?.wallpaperPullAvailable == true }
     public var inputEnvironmentAvailable: Bool { isActive && socket?.inputEnvironmentAvailable == true }
-    public var mouseProfilesAvailable: Bool { businessActive && socket?.mouseProfilesAvailable == true }
+    var mouseProfilesNegotiated: Bool { socket?.mouseProfilesAvailable == true }
+    public var mouseProfilesAvailable: Bool { businessActive && mouseProfilesNegotiated }
     public var workflowsAvailable: Bool { businessActive && socket?.workflowsAvailable == true }
     public var workflowRemoteAvailable: Bool { businessActive && socket?.workflowRemoteAvailable == true }
     public var updatesAvailable: Bool { businessActive && socket?.updatesAvailable == true }

@@ -305,13 +305,14 @@ final class HistoryPanelModel: ObservableObject {
     }
 
     func reloadWorkflows() {
-        guard runtime.workflowReady, let session = runtime.workflows else {
+        guard workflowsEnabled, let session = runtime.workflows else {
             workflows = []
             return
         }
         Task { [weak self] in
-            guard let snapshot = try? await session.snapshot() else { return }
-            self?.workflows = snapshot.definitions
+            guard let snapshot = try? await session.snapshot(),
+                  let self, self.runtime.workflows === session else { return }
+            self.workflows = snapshot.definitions
         }
     }
 

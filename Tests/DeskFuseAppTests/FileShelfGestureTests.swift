@@ -5,7 +5,7 @@ import Testing
 
 @MainActor
 struct FileShelfGestureTests {
-    private let oscillation: [CGFloat] = [0, 4, 8, 12, 8, 4, 0, 4, 8, 12, 8, 4, 0]
+    private let oscillation: [CGFloat] = [0, 8, 16, 24, 16, 8, 0, 8, 16, 24, 16, 8, 0, 8, 16, 24, 16, 8, 0]
 
     private func revealed(_ shake: inout FileShelfShake, points: [CGFloat], count: Int, files: Bool, interval: TimeInterval = 0.035) -> Int {
         points.enumerated().filter { index, point in
@@ -19,6 +19,19 @@ struct FileShelfGestureTests {
         #expect(revealed(&shake, points: oscillation + oscillation, count: 5, files: true) == 1)
         shake.begin(pasteboardCount: 5)
         #expect(revealed(&shake, points: oscillation, count: 6, files: true) == 1)
+    }
+
+    @Test func requiresThreeFullRapidRoundTrips() {
+        var shake = FileShelfShake()
+        let small: [CGFloat] = [0, 4, 8, 12, 8, 4, 0, 4, 8, 12, 8, 4, 0]
+        shake.begin(pasteboardCount: 4)
+        #expect(revealed(&shake, points: small + small, count: 5, files: true, interval: 0.02) == 0)
+        shake.begin(pasteboardCount: 4)
+        #expect(revealed(&shake, points: Array(oscillation.dropLast()), count: 5, files: true) == 0)
+        let completed = shake.sample(x: 0, time: 0.63, pasteboardCount: 5, hasFiles: true)
+        #expect(completed)
+        shake.begin(pasteboardCount: 4)
+        #expect(revealed(&shake, points: [0, 24, 0, 24, 0, 24, 0], count: 5, files: true, interval: 0.17) == 0)
     }
 
     @Test func staleFilePasteboardTextDragsAndOrdinaryMotionCannotReveal() {

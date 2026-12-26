@@ -598,7 +598,7 @@ struct MainShellView: View {
 
     @ViewBuilder private var page: some View {
         if let feature = state.page.feature, !runtime.preferences.isFeatureEnabled(feature) {
-            FeatureDisabledGateView(feature: feature) {
+            FeatureDisabledGateView(feature: feature, runtime: runtime) {
                 state.openFeatureSettings(feature)
             }
         } else {

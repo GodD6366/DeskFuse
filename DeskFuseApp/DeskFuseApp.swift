@@ -1298,6 +1298,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             report["step"] = "await-runtime"
             try await waitForPairing { runtime.isReady }
             report["step"] = "seed-fixtures"
+            runtime.setFeature(.workflows, enabled: true)
+            try await waitForPairing { runtime.workflowReady }
             try await seedGalleryFixtures()
             peerRuntime.start()
             try await waitForPairing { peerRuntime.isReady }
@@ -1418,6 +1420,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             }
             DFFeatureDemo.galleryUseStillFrame = false
 
+            try await waitForPairing { runtime.workflowReady }
             images += try await galleryAuxiliaryShots(controller: controller, devices: devices, evidence: evidence)
             report["images"] = images
             report["passed"] = images.count == pages.count + NativeSettingsCategory.allCases.count + 34

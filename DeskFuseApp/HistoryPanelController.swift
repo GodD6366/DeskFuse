@@ -1238,6 +1238,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
                     NativeWorkflowRunRequest(workflowID: definition.id, input: input)
                 )
                 result = executed
+                guard self.runtime.workflows === workflows else { throw NativeWorkflowError.closed }
                 let publication = try await self.runtime.publishWorkflowResult(
                     executed,
                     expectedGeneration: generation,

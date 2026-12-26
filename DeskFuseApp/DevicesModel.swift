@@ -531,7 +531,9 @@ final class DevicesModel: ObservableObject {
                 blocks == [.lockedScreen] && session.inputReceiving && session.mainActive &&
                     shouldAllowIncomingInput(from: session)
             }
-            stopInput()
+            // stopInput also tears down the receive owner and its input-stack
+            // lease. Only the active, authorized receiver can keep both.
+            if receiver?.prepareForScreenLockChange() != true { stopInput() }
             for session in sessions {
                 if session === receiver { session.retainLockScreenInput() }
                 else { session.suspend() }
