@@ -87,6 +87,20 @@ struct NativeDataDirectoryTests {
         }
     }
 
+    @Test func confirmedSettingsOnlyStoreDoesNotRequireAHistoryCount() async throws {
+        let fixture = Fixture()
+        defer { try? FileManager.default.removeItem(at: fixture.base) }
+        try fixture.prepare()
+        let settings = NativePreferencesStore(directory: fixture.target.appendingPathComponent("Settings"))
+        try await settings.save(.appDefaults)
+        await settings.close()
+        try fixture.write(["schema": 1, "status": "completed", "targetID": fixture.id],
+                          name: "auto-migration.json")
+        #expect(try NativeDataDirectory.active(in: fixture.base) == fixture.target)
+        try fixture.complete()
+        #expect(throws: (any Error).self) { try NativeDataDirectory.active(in: fixture.base) }
+    }
+
     @Test func invalidConfirmationOrMissingFilesNeverSelectAnEmptyStore() throws {
         let fixture = Fixture()
         defer { try? FileManager.default.removeItem(at: fixture.base) }

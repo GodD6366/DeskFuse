@@ -21,7 +21,7 @@ private struct ParsedCommand {
 
 private enum DeskFuseCLI {
     static let usageText = """
-    deskfuse — DeskFuse 本地命令行工具（P0）
+    deskfuse — DeskFuse 本地命令行工具
 
     用法:
       deskfuse <command> [options]

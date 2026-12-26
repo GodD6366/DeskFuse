@@ -44,7 +44,7 @@ public enum NativeDataDirectory {
                 let confirmation = try JSONDecoder().decode(Completion.self, from: data)
                 guard confirmation.schema == 1, confirmation.status == "completed",
                       confirmation.targetID == id else { throw CocoaError(.fileReadCorruptFile) }
-                if confirmation.importedEntries != 0 {
+                if let count = confirmation.importedEntries, count > 0 {
                     try selected.child("History").openFile("history.sqlite").close()
                 }
             }
