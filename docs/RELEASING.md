@@ -7,13 +7,13 @@
 
 ## 资产契约（继续有效）
 
-已安装客户端按以下约定检查和安装更新，v2 首发不能改变它：
+1.0 起，已安装的客户端按以下约定检查并安装更新。
 
 | 产物 | 用途 |
 | --- | --- |
 | `DeskFuse-<version>-arm64.zip` | 签过名的 `DeskFuse.app`；已安装的正式版用它直接替换应用 |
 | `DeskFuse-<version>-x86_64.zip` | Intel 应用包；当前自动更新只在 Apple Silicon 上静默安装 |
-| `DeskFuse-arm64.dmg` / `DeskFuse-x86_64.dmg` | 仅供只认磁盘映像的旧客户端；`build-info.json` 的 `dmg_sha256` 固定指 arm64 DMG |
+| `DeskFuse-arm64.dmg` / `DeskFuse-x86_64.dmg` | 供手动下载与安装；`build-info.json` 的 `dmg_sha256` 固定指 arm64 DMG |
 | `DeskFuse-windows-x64-setup.exe` | Windows 11 x64 安装包（NSIS，按用户目录安装）；未做 Authenticode 签名，`.manifest.json` 如实记录 `authenticode` 与 `release_signed: false`，`build-info.json` 中该目标为 `not-signed` |
 | `release.json` | 版本、单调构建号和唯一发行 ID；与 bundle 内副本一致 |
 | `build-info.json` | 源 commit、Swift 工具链、各目标签名状态与资产哈希，`minimum_macos` 为 `14.0` |

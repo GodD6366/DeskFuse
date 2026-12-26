@@ -463,7 +463,7 @@ struct ClipboardHistoryTests {
         try await store.close()
     }
 
-    @Test func sourceAppIDPersistsUpdatesOnDedupAndBackfillsMissingRows() async throws {
+    @Test func sourceAppIDPersistsAcrossReopenAndUpdatesOnDedup() async throws {
         let f = HistoryFixture()
         defer { f.remove() }
         let store = try f.store()
@@ -485,28 +485,16 @@ struct ClipboardHistoryTests {
         _ = try await store.store(prepared(anonymous), sourceAppID: nil)
         #expect(try await store.search("safari").first?.sourceAppID == "com.apple.Terminal")
 
-        // Missing rows are backfilled without overwriting rows that already have a sourceAppID.
-        let missing = try snapshot("needs backfill")
+        let missing = try snapshot("unknown source")
         _ = try await store.store(prepared(missing), sourceAppID: nil)
-        #expect(try await store.search("backfill").first?.sourceAppID == nil)
-
-        let firstHex = first.offer.contentHash.map { String(format: "%02x", $0) }.joined()
-        let missingHex = missing.offer.contentHash.map { String(format: "%02x", $0) }.joined()
-        let updated = try await store.backfillSourceAppIDs([
-            firstHex: "com.apple.finder",
-            missingHex: "com.apple.Notes",
-        ])
-        #expect(updated == 1)
-        #expect(try await store.search("safari").first?.sourceAppID == "com.apple.Terminal")
-        #expect(try await store.search("backfill").first?.sourceAppID == "com.apple.Notes")
-
-        // Second pass is a no-op.
-        let secondPass = try await store.backfillSourceAppIDs([
-            missingHex: "com.apple.Preview",
-        ])
-        #expect(secondPass == 0)
-        #expect(try await store.search("backfill").first?.sourceAppID == "com.apple.Notes")
+        #expect(try await store.search("unknown").first?.sourceAppID == nil)
         try await store.close()
+
+        let reopened = try f.store()
+        #expect(try await reopened.search("safari").first?.sourceAppID == "com.apple.Terminal")
+        let unknown = try #require(try await reopened.search("unknown").first)
+        #expect(unknown.sourceAppID == nil)
+        try await reopened.close()
     }
 
     @Test func syncBufferLimitWithdrawsOlderOffersWithoutBlockingAdmission() async throws {

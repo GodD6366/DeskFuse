@@ -91,4 +91,4 @@ OCR 只对本地可用且已校验图片运行；收藏远端引用与下载后�
 | 代理代次 | `agent_epoch` / `service_epoch` | 进程重启和归属变化时隔离旧 IPC/共享内存，立即撤回旧输入权限 |
 | 工作流规则 | `WorkflowRule` | Trigger → Conditions → 有序 Actions；防回环，远端触发受本地授权约束 |
 
-发行迁移不属于网络兼容层。v1 维护、数据备份、重新配对、更新资产和回退合同见 [ADR-007](ADR-007-migration-and-release-contract.md)。
+首次启动、数据目录和发行约定见 [ADR-007](ADR-007-first-launch-and-release.md)。

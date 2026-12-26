@@ -2231,7 +2231,62 @@ static void testClipboardCollectionSyncWireAndDigestVector() {
     }
 }
 
-static void testClipboardHistoryCollectionSyncBatchDeleteAndMigration() {
+static void testClipboardHistoryIgnoresOldIndex() {
+    const auto dir = std::filesystem::temp_directory_path() / ("dfw_sqlite_only_" + uuidString(randomUuid()));
+    const auto history = dir / "history";
+    const auto index = history / "index.json";
+    const auto blob = history / "blobs" / "old.txt";
+    std::filesystem::create_directories(blob.parent_path());
+    const std::string oldIndex = R"json({"schema":1,"lists":[{"id":"work","name":"work"}],
+        "items":[{"id":"old","kind":"text","favorite":true,"textBlobFile":"old.txt"}]})json";
+    std::ofstream(index, std::ios::binary) << oldIndex;
+    std::ofstream(blob, std::ios::binary) << "old";
+
+    const Bytes payload = {'n', 'e', 'w'};
+    const std::map<std::string, Bytes> formats{{"public.utf8-plain-text", payload}};
+    // An unavailable SQLite store must not fall back to a JSON index.
+    std::filesystem::create_directory(history / "history.sqlite");
+    {
+        ClipboardHistoryStore blocked(dir.string());
+        blocked.load();
+        CHECK(blocked.items().empty() && blocked.lists().empty());
+        CHECK(!blocked.record(formats, "local", false, 1000));
+    }
+    std::filesystem::remove(history / "history.sqlite");
+    {
+        ClipboardHistoryStore fresh(dir.string());
+        fresh.load();
+        CHECK(std::filesystem::is_regular_file(history / "history.sqlite"));
+        CHECK(fresh.items().empty() && fresh.lists().empty());
+        CHECK(fresh.record(formats, "local", false, 1000));
+    }
+    {
+        ClipboardHistoryStore reopened(dir.string());
+        reopened.load();
+        CHECK(reopened.items().size() == 1 && reopened.lists().empty());
+        if (reopened.items().size() == 1) {
+            const auto& item = reopened.items().front();
+            CHECK(reopened.loadText(item.id) == "new");
+            ClipboardOffer expectedOffer;
+            expectedOffer.representations.push_back(ClipboardRepresentation{
+                .type = "public.utf8-plain-text",
+                .byteCount = static_cast<std::uint32_t>(payload.size()),
+                .sha256 = sha256(payload),
+            });
+            CHECK(item.contentHashHex == lowerHex(computeClipboardContentHash(expectedOffer)));
+        }
+    }
+    const auto read = [](const auto& path) {
+        std::ifstream input(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(input), {});
+    };
+    CHECK(read(index) == oldIndex);
+    CHECK(read(blob) == "old");
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+}
+
+static void testClipboardHistoryCollectionSyncBatchDelete() {
     const auto base = std::filesystem::temp_directory_path() / ("dfw_col_sync_" + uuidString(randomUuid()));
     const auto dirA = (base / "winA").string();
     const auto dirB = (base / "winB").string();
@@ -2243,56 +2298,7 @@ static void testClipboardHistoryCollectionSyncBatchDeleteAndMigration() {
         };
     };
 
-    // 1. Test schema v1 -> v2 content hash migration on load.
-    {
-        std::filesystem::create_directories(base / "migrate" / "history" / "blobs");
-        const Bytes payload = {'m', 'i', 'g', 'r', 'a', 't', 'e'};
-        {
-            std::ofstream out(base / "migrate" / "history" / "blobs" / "item1.txt",
-                              std::ios::binary);
-            out.write(reinterpret_cast<const char*>(payload.data()),
-                      static_cast<std::streamsize>(payload.size()));
-        }
-        Json::Object itemObj;
-        itemObj["id"] = Json("item1");
-        itemObj["kind"] = Json("text");
-        itemObj["title"] = Json("migrate");
-        itemObj["preview"] = Json("migrate");
-        itemObj["formatLabel"] = Json("纯文本");
-        itemObj["source"] = Json("本机");
-        itemObj["isRemote"] = Json(false);
-        itemObj["byteCount"] = Json(static_cast<std::int64_t>(payload.size()));
-        itemObj["createdAtMs"] = Json(static_cast<std::int64_t>(1700000000000LL));
-        itemObj["favorite"] = Json(true);
-        itemObj["contentHashHex"] = Json(std::string(64, '0'));  // legacy hash
-        itemObj["textBlobFile"] = Json("item1.txt");
-        itemObj["listIds"] = Json(Json::Array{});
-        Json::Object root;
-        root["schema"] = Json(1);
-        root["lists"] = Json(Json::Array{});
-        root["items"] = Json(Json::Array{Json(std::move(itemObj))});
-        {
-            std::ofstream out(base / "migrate" / "history" / "index.json", std::ios::binary);
-            const auto text = Json(std::move(root)).dump();
-            out.write(text.data(), static_cast<std::streamsize>(text.size()));
-        }
-        ClipboardHistoryStore migrated((base / "migrate").string());
-        migrated.setSyncActorId(std::string(64, 'c'));
-        migrated.load();
-        CHECK(std::filesystem::exists(base / "migrate" / "history" / "history.sqlite"));
-        CHECK(migrated.items().size() == 1);
-        if (migrated.items().size() == 1) {
-            ClipboardOffer expectedOffer;
-            expectedOffer.representations.push_back(ClipboardRepresentation{
-                .type = "public.utf8-plain-text",
-                .byteCount = static_cast<std::uint32_t>(payload.size()),
-                .sha256 = sha256(payload),
-            });
-            CHECK(migrated.items()[0].contentHashHex == lowerHex(computeClipboardContentHash(expectedOffer)));
-        }
-    }
-
-    // 2. Test batch delete (unprotected vs protected) + renameList + offline LWW collection sync + large blob chunks.
+    // Test batch delete (unprotected vs protected) + renameList + offline LWW collection sync + large blob chunks.
     {
         ClipboardHistoryStore winA(dirA);
         ClipboardHistoryStore winB(dirB);
@@ -4295,7 +4301,8 @@ int main(int argc, char** argv) {
     testClipboardEchoGuardAndLoopBreaker();
     testClipboardImageLoopBreakerAndSemanticDedupe();
     testClipboardCollectionSyncWireAndDigestVector();
-    testClipboardHistoryCollectionSyncBatchDeleteAndMigration();
+    testClipboardHistoryIgnoresOldIndex();
+    testClipboardHistoryCollectionSyncBatchDelete();
     testEngineClipboardBusyRetryAndLimits();
     testEngineConcealedClipboardSyncWithoutHistory();
     testEngineReusesAutomaticClipboardFingerprint();

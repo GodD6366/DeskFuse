@@ -14,7 +14,7 @@ DeskFuse v1 经历了“Rust 共享核心 + Swift 原生 UI + WinUI 3”向“Go
 
 ## 决策
 
-1. **最终 v2 客户端及发行构建移除 Rust、Go 与 Vue WebView 依赖**。开发期保留旧工作区与 v1 维护路径；替代发布工具、迁移和回退验收完成后再清理，见 [ADR-007](ADR-007-migration-and-release-contract.md)。
+1. **最终 v2 客户端及发行构建移除 Rust、Go 与 Vue WebView 依赖**。早期实现已归档，当前首次启动与发行约定见 [ADR-007](ADR-007-first-launch-and-release.md)。
 2. **各端采用原生语言与框架，实际收益通过同负载基准验证**：
    - **一期（macOS 15+，Apple Silicon + Intel x86_64）**：Swift 6（严格并发检查 + Actors）+ AppKit（核心浮窗、菜单栏、列表、Quick Look、拖放）+ SwiftUI（设置与次级视图）+ `Network.framework` + `CryptoKit` + `CoreAudio` + `IOKit/IOHIDManager` + `Vision`。
    - **二期（Windows 11 23H2+，x64 + ARM64）**：C++23 + Win32（热路径服务、输入 Hook/注入、剪贴板延迟渲染、非激活浮窗）+ WinUI 3（主界面与设置页）+ `MsQuic` + `CNG/Schannel` + `WASAPI/VAD` + `RawInput/HID`。

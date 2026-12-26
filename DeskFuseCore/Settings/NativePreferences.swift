@@ -92,7 +92,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
     public var permissionOnboardingCompleted = false
     public init() {}
 
-    /// Apply device defaults at the settings boundary, including for legacy and migrated profiles.
+    /// Apply device defaults when the user has not made an explicit choice.
     fileprivate var applyingFeatureDefaults: Self {
         guard !hasWorkflowPreference else { return self }
         var value = self
@@ -349,15 +349,7 @@ public actor NativePreferencesStore {
     public func load(requiringPersisted: Bool = false) throws -> NativePreferences {
         let directory = try opened()
         if !requiringPersisted, try !directory.exists("preferences.json") { return .appDefaults }
-        return try Self.decodePersisted(from: directory)
-    }
-    static func readPersisted(at url: URL) throws -> NativePreferences {
-        let directory = try MigrationPrivateDirectory.openExisting(url)
-        defer { directory.close() }
-        return try decodePersisted(from: directory)
-    }
-    private static func decodePersisted(from directory: TransferDirectory) throws -> NativePreferences {
-        try JSONDecoder().decode(NativePreferences.self, from: directory.read("preferences.json", maximum: 128 * 1024)).validated().applyingFeatureDefaults
+        return try JSONDecoder().decode(NativePreferences.self, from: directory.read("preferences.json", maximum: 128 * 1024)).validated().applyingFeatureDefaults
     }
     public func save(_ value: NativePreferences) throws {
         let value = try value.validated(), directory = try opened()

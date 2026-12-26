@@ -38,7 +38,7 @@ struct HistoryPanelInteractionTests {
             #expect(defaults.object(forKey: HistoryPanelLayoutPreference.horizontalKey) as? Bool == true)
         }
 
-        // Case 2: Upgrade from existing install (native v2 root artifacts, legacy migration dirs, or defaults keys) -> preserves vertical (false).
+        // Case 2: Existing native data or defaults keys -> preserves vertical (false).
         for marker in ["history.sqlite", "identity.p256.key", "Peers", "Transfers", "Workflows", "Settings/preferences.json", "Identity", "History"] {
             let (defaults, suite) = makeIsolatedDefaults()
             defer { defaults.removePersistentDomain(forName: suite) }

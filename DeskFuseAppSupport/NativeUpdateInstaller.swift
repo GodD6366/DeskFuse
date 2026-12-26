@@ -21,7 +21,7 @@ public enum NativeUpdateError: Error, LocalizedError, Equatable, Sendable {
     }
 }
 
-/// Manages bundle verification, v1-compatible `--update-self-test` handshakes,
+/// Manages bundle verification, `--update-self-test` handshakes,
 /// self-packaging for LAN updates, atomic staging, and recovery.
 public enum NativeUpdateInstaller {
     private static let installSourceFileName = "install-source.json"
@@ -35,10 +35,6 @@ public enum NativeUpdateInstaller {
             case sha256
             case fileName = "file_name"
         }
-    }
-
-    public static func v1UpdateRoot() -> URL {
-        NativeAppIdentity.legacyDataDirectory().appendingPathComponent("updates", isDirectory: true)
     }
 
     public static func v2UpdateRoot(baseDirectory: URL = NativeAppIdentity.baseDataDirectory()) -> URL {
@@ -284,7 +280,7 @@ public enum NativeUpdateInstaller {
         )
     }
 
-    // MARK: - Self-Test Bridge (compatible with both v1 deskfuse-update-helper and native v2 DeskFuseUpdateHelper)
+    // MARK: - Self-Test Bridge
 
     public enum SelfTestOutcome: Equatable, Sendable {
         case notRequested
@@ -293,10 +289,6 @@ public enum NativeUpdateInstaller {
     }
 
     /// Handles `--update-self-test <transaction_id>` at process startup before any UI launches.
-    /// Searches both v1 (`~/Library/Application Support/DeskFuse/updates`) and v2
-    /// (`~/Library/Application Support/DeskFuse-v2/updates`) roots so an already-shipped v1
-    /// `deskfuse-update-helper` upgrading in place to native v2 receives the exact JSON
-    /// acknowledgement it expects.
     public static func handleSelfTestIfRequested(
         arguments: [String] = CommandLine.arguments,
         bundleOverride: URL? = nil,
@@ -313,7 +305,7 @@ public enum NativeUpdateInstaller {
         guard UUID(uuidString: transactionID) != nil else {
             return .failed("更新自检事务 ID 格式无效")
         }
-        let roots = rootsOverride ?? [v1UpdateRoot(), v2UpdateRoot()]
+        let roots = rootsOverride ?? [v2UpdateRoot()]
         do {
             let bundle = try bundleOverride?.resolvingSymlinksInPath() ?? currentBundle()
             var lastError = "未找到匹配的更新自检事务"
@@ -343,8 +335,7 @@ public enum NativeUpdateInstaller {
                     requirement: requirement,
                     skipCodesign: skipCodesignForTesting
                 )
-                // Preserve exact raw `status` JSON object from `install.json` so v1 Rust
-                // `serde_json` equality (`confirmed == journal.status`) matches byte-for-field.
+                // Preserve the exact status object the update helper expects.
                 let ackBytes: Data
                 if let obj = try JSONSerialization.jsonObject(with: rawJournalData) as? [String: Any],
                    let statusObj = obj["status"] {

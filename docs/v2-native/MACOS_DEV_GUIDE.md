@@ -53,14 +53,14 @@ swift run deskfuse-remote-desktop-poc --main-display
 
 | 模块 / 目录 | 职责 | 关键约束 |
 | :--- | :--- | :--- |
-| `DeskFuseCore/` | 协议、P-256 身份、配对、TCP/QUIC 传输、输入状态机、剪贴板/历史 SQLite 存储、文件快照、HID++、音频、工作流、远程控制协议与迁移 | 不依赖 SwiftUI 或具体窗口；可选子通道（Bulk/Audio/Data Stream）异常必须隔离，不得撕毁已认证主连接。 |
+| `DeskFuseCore/` | 协议、P-256 身份、配对、TCP/QUIC 传输、输入状态机、剪贴板/历史 SQLite 存储、文件快照、HID++、音频、工作流、远程控制协议 | 不依赖 SwiftUI 或具体窗口；可选子通道（Bulk/Audio/Data Stream）异常必须隔离，不得撕毁已认证主连接。 |
 | `DeskFuseAppSupport/` | 历史会话、剪贴板与大对象传输编排、音频会话、Finder 粘贴、文件暂存、保活、更新器、远程画面编解码与 AI 集成服务 | 协调平台能力与后台 I/O，不直接操作主窗口视图。 |
 | `DeskFuseApp/` | SwiftUI/AppKit 主窗口、菜单栏面板、暂存抽屉、安装窗口、权限引导与 `DesignSystem/` | 唯一令牌源 `DFTokens.swift`；遵循 [DESIGN.md](../../DESIGN.md) 与 `scripts/check-ui-tokens.sh`。 |
 | `DeskFuseCLI/` | `deskfuse` 本地命令行与 MCP 入口 | 经本地 Bearer 认证端点与运行中的应用通信。 |
 | `DeskFuseOCR/` + `DeskFuseOCRWorker/` | 按需派生的单请求 Vision OCR worker | 主 App 不链接 Vision；worker 单次识别后退出/reap，支持取消与 30s watchdog。 |
 | `DeskFuseClipboardWorker/` | 一次性剪贴板采集 worker | 隔离阻塞式剪贴板读取，防止主进程卡死。 |
 | `DeskFuseHIDRecoveryHelper/` | Logitech HID++ Divert 崩溃恢复 helper | 仅在有本地 manifest 与有效状态时执行恢复。 |
-| `DeskFuseUpdateHelper/` / `DeskFuseMigrationTool/` | 应用外更新替换与离线 v1 数据迁移工具 | 独立进程完成原子替换与迁移回滚。 |
+| `DeskFuseUpdateHelper/` | 应用外更新替换 | 独立进程完成原子替换和失败回滚。 |
 | `DeskFuseRemoteAppDock/` | 远程应用在 Dock 与 ⌘-Tab 中的替身 | 每个远程应用一个带其名称和图标的壳 App，只把激活与退出转回 DeskFuse。 |
 | `AudioBroker/`、`AudioDriver/`、`CAudioRing/` | macOS 虚拟麦克风 HAL 驱动与共享内存代理 | 驱动生命周期与签名校验由 `scripts/v2-audio.py` 与 `scripts/tests/test_v2_audio_app_management.py` 守护。 |
 

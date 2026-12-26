@@ -30,9 +30,8 @@ native/windows/scripts/build-native-core.sh
 这是在 macOS 上交叉编译出的协议与系统能力核心，用于排查协议问题；桌面 UI 只由下一节的 WinUI 3
 发布流程生成。当前没有 Authenticode 签名，也没有 ARM64 包。
 
-Windows 剪贴板历史使用内置 SQLite 数据库，文件位于 %APPDATA%\\DeskFuse\\history\\history.sqlite。
-旧版本的 index.json 会在首次启动时导入一次，此后不再写入 JSON 索引；大内容仍保存在同目录的
-blobs 文件夹中。
+Windows 剪贴板历史索引只读写 `%APPDATA%\DeskFuse\history\history.sqlite`，首次启动时自动创建。
+大内容保存在同目录的 `blobs` 文件夹中。
 
 ### WinUI 3 客户端与安装包
 

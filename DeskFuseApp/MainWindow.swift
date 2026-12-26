@@ -122,32 +122,6 @@ enum NativeSettingsCategory: String, CaseIterable, Identifiable {
 }
 
 @MainActor
-final class AutoMigrationBannerState: ObservableObject {
-    enum Phase: Equatable {
-        case idle
-        case migrating
-        case v1Running
-        case completed(entries: Int, settingsMigrated: Bool)
-        case failed(String)
-    }
-
-    @Published var phase: Phase = .idle
-    var retry: () -> Void = {}
-    var skip: () -> Void = {}
-    var dismiss: () -> Void = {}
-
-    /// 迁移进行中、旧版未退出或失败等待处理时全局覆盖主界面，避免期间误操作。
-    var blocksMainInterface: Bool {
-        switch phase {
-        case .migrating, .v1Running, .failed:
-            true
-        case .idle, .completed:
-            false
-        }
-    }
-}
-
-@MainActor
 final class MainWindowState: ObservableObject {
     struct NavigationLocation: Equatable {
         let page: NativePage
@@ -188,18 +162,15 @@ final class MainWindowState: ObservableObject {
 
     let runtime: AppRuntime
     let history: HistoryModel
-    let autoMigration: AutoMigrationBannerState
     var audioComponents: AudioComponentsModel?
     @Published var showAudioSetup = false
-    var openMigration: () -> Void = {}
     private var workflowModels: (WorkflowsModel, WorkflowsAutomationModel)?
     private var deviceStarted = false
     private var currentLocation: NavigationLocation
     private var isNavigatingHistory = false
 
-    init(runtime: AppRuntime, autoMigration: AutoMigrationBannerState = AutoMigrationBannerState()) {
+    init(runtime: AppRuntime) {
         self.runtime = runtime
-        self.autoMigration = autoMigration
         self.history = HistoryModel(runtime: runtime)
         let saved = UserDefaults.standard.string(forKey: Self.lastPageKey).flatMap(NativePage.fromStoredRawValue)
         let initialPage = saved ?? .clipboard
@@ -281,13 +252,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     var model: HistoryModel { state.history }
     var didClose: (() -> Void)?
 
-    init(runtime: AppRuntime, autoMigration: AutoMigrationBannerState = AutoMigrationBannerState(),
-         legacyCleanup: LegacyCleanupModel = LegacyCleanupModel(),
-         permissionCoordinator: PermissionCoordinator = .shared) {
-        state = MainWindowState(runtime: runtime, autoMigration: autoMigration)
-        let hosting = NSHostingController(rootView: MainShellView(runtime: runtime, state: state, autoMigration: autoMigration,
-                                                                 legacyCleanup: legacyCleanup,
-                                                                 permissionCoordinator: permissionCoordinator))
+    init(runtime: AppRuntime, permissionCoordinator: PermissionCoordinator = .shared) {
+        state = MainWindowState(runtime: runtime)
+        let hosting = NSHostingController(rootView: MainShellView(
+            runtime: runtime, state: state, permissionCoordinator: permissionCoordinator
+        ))
         hosting.sizingOptions = []
         hosting.view.wantsLayer = true
         hosting.view.layer?.backgroundColor = NSColor.clear.cgColor
@@ -349,82 +318,64 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 struct MainShellView: View {
     @ObservedObject var runtime: AppRuntime
     @ObservedObject var state: MainWindowState
-    @ObservedObject var autoMigration: AutoMigrationBannerState
-    @ObservedObject var legacyCleanup: LegacyCleanupModel
     @ObservedObject var permissionCoordinator: PermissionCoordinator
-    @State private var cleanupPresented = false
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        ZStack {
-            VStack(spacing: 0) {
-                if !state.sidebarVisible {
-                    collapsedWindowTopBar
-                        .transition(.opacity)
+        VStack(spacing: 0) {
+            if !state.sidebarVisible {
+                collapsedWindowTopBar
+                    .transition(.opacity)
+            }
+            HStack(spacing: 0) {
+                if state.sidebarVisible {
+                    MainSidebar(runtime: runtime, state: state)
+                        .frame(width: DFMetrics.sidebarWidth)
+                        .transition(.move(edge: .leading).combined(with: .opacity))
                 }
-                HStack(spacing: 0) {
+                VStack(spacing: 0) {
                     if state.sidebarVisible {
-                        MainSidebar(runtime: runtime, state: state)
-                            .frame(width: DFMetrics.sidebarWidth)
-                            .transition(.move(edge: .leading).combined(with: .opacity))
-                    }
-                    VStack(spacing: 0) {
-                        if state.sidebarVisible {
-                            DFTopBar(
-                                icon: state.page.icon,
-                                title: state.page.title,
-                                subtitle: state.page == .settings ? state.settingsCategory.title : nil,
-                                badge: state.page.isBeta ? "Beta" : nil,
-                                showSidebarToggle: false,
-                                canGoBack: state.canGoBack,
-                                canGoForward: state.canGoForward,
-                                onBack: { withMotion(DFMotion.page) { state.goBack() } },
-                                onForward: { withMotion(DFMotion.page) { state.goForward() } },
-                                trailing: AnyView(pageActions)
-                            )
-                            if state.page.usesSplitPanes {
-                                DFGlassDivider()
-                            }
-                        }
-                        if case .completed = autoMigration.phase {
-                            AutoMigrationBannerView(state: autoMigration, openCleanup: { cleanupPresented = true })
+                        DFTopBar(
+                            icon: state.page.icon,
+                            title: state.page.title,
+                            subtitle: state.page == .settings ? state.settingsCategory.title : nil,
+                            badge: state.page.isBeta ? "Beta" : nil,
+                            showSidebarToggle: false,
+                            canGoBack: state.canGoBack,
+                            canGoForward: state.canGoForward,
+                            onBack: { withMotion(DFMotion.page) { state.goBack() } },
+                            onForward: { withMotion(DFMotion.page) { state.goForward() } },
+                            trailing: AnyView(pageActions)
+                        )
+                        if state.page.usesSplitPanes {
                             DFGlassDivider()
                         }
-                        ZStack {
-                            page
-                                .id(state.page)
-                                .transition(reduceMotion ? .opacity : .asymmetric(
-                                    insertion: .opacity.combined(with: .scale(scale: 0.992, anchor: .center)),
-                                    removal: .opacity
-                                ))
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .background(Color.clear)
-                        .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.page, value: state.page)
                     }
-                    .modifier(MainStageSheetChrome(liquidStage: state.page.usesLiquidGlassStage))
-                    .padding(.top, state.sidebarVisible ? DFMetrics.shellInset : 0)
-                    .padding(.trailing, DFMetrics.shellInset)
-                    .padding(.bottom, DFMetrics.shellInset)
-                    .padding(.leading, state.sidebarVisible ? 0 : DFMetrics.shellInset)
+                    ZStack {
+                        page
+                            .id(state.page)
+                            .transition(reduceMotion ? .opacity : .asymmetric(
+                                insertion: .opacity.combined(with: .scale(scale: 0.992, anchor: .center)),
+                                removal: .opacity
+                            ))
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.clear)
+                    .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.page, value: state.page)
                 }
-            }
-            .animation(reduceMotion ? .easeOut(duration: 0.16) : DFMotion.snappy, value: state.sidebarVisible)
-            .disabled(autoMigration.blocksMainInterface)
-            .accessibilityHidden(autoMigration.blocksMainInterface)
-
-            if autoMigration.blocksMainInterface {
-                AutoMigrationOverlayView(state: autoMigration)
-                    .transition(.opacity)
-                    .zIndex(10)
+                .modifier(MainStageSheetChrome(liquidStage: state.page.usesLiquidGlassStage))
+                .padding(.top, state.sidebarVisible ? DFMetrics.shellInset : 0)
+                .padding(.trailing, DFMetrics.shellInset)
+                .padding(.bottom, DFMetrics.shellInset)
+                .padding(.leading, state.sidebarVisible ? 0 : DFMetrics.shellInset)
             }
         }
+        .animation(reduceMotion ? .easeOut(duration: 0.16) : DFMotion.snappy, value: state.sidebarVisible)
         .dfGlassWindowChrome()
         .ignoresSafeArea(.container, edges: .top)
         .frame(minWidth: DFMetrics.windowMinimum.width, minHeight: DFMetrics.windowMinimum.height)
         .modifier(PairingRequestAlert(devices: state.devices ?? runtime.devices))
-        .sheet(isPresented: $cleanupPresented) { LegacyCleanupView(model: legacyCleanup) }
         .sheet(isPresented: $state.updateSheetPresented) {
             UpdateReleaseSheet(
                 runtime: runtime,
@@ -433,14 +384,10 @@ struct MainShellView: View {
             )
         }
         .sheet(item: Binding(
-            get: { autoMigration.blocksMainInterface ? nil : permissionCoordinator.inWindowRequest },
+            get: { permissionCoordinator.inWindowRequest },
             set: { if $0 == nil { permissionCoordinator.dismissActivePrompt(markOnboardingCompleted: false) } }
         )) { request in
             PermissionPromptView(coordinator: permissionCoordinator, request: request)
-        }
-        .onAppear { legacyCleanup.refreshPresence() }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            legacyCleanup.refreshPresence()
         }
     }
 
@@ -615,8 +562,6 @@ struct MainShellView: View {
                 SettingsPageView(runtime: runtime, category: state.settingsCategory,
                                  featureTarget: state.settingsFeatureTarget,
                                  audioComponents: state.audioComponents,
-                                 openMigration: state.openMigration,
-                                 openCleanup: legacyCleanup.hasLegacyFolders ? { cleanupPresented = true } : nil,
                                  openUpdateSheet: { state.updateSheetPresented = true })
             case .input, .files, .microphone, .mouse, .devices, .remoteControl:
                 DevicesGate(runtime: runtime, state: state) { devices in
@@ -1058,180 +1003,6 @@ private struct HealthPopover: View {
         }
         .padding(DFSpace.l)
         .frame(width: 340)
-    }
-}
-
-private struct AutoMigrationOverlayView: View {
-    @ObservedObject var state: AutoMigrationBannerState
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        ZStack {
-            Rectangle()
-                .fill(.ultraThinMaterial)
-                .overlay(Color.black.opacity(scheme == .dark ? 0.36 : 0.14))
-                .ignoresSafeArea()
-
-            VStack(spacing: DFSpace.l) {
-                DeskFuseBrandMark(size: 52)
-
-                switch state.phase {
-                case .migrating:
-                    VStack(spacing: DFSpace.s) {
-                        Text("正在迁移旧版数据")
-                            .font(DFType.pageTitle)
-                        Text("正在从旧版 DeskFuse 自动迁入剪贴板历史与设置，原旧版数据完整保留。迁移完成后将自动进入主界面。")
-                            .font(DFType.detail)
-                            .dfSecondaryText()
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    HStack(spacing: DFSpace.s) {
-                        ProgressView().controlSize(.small)
-                        Text("迁移期间请勿退出或操作窗口…")
-                            .font(DFType.detail)
-                            .dfSecondaryText()
-                    }
-                    .padding(.horizontal, DFSpace.l)
-                    .padding(.vertical, DFSpace.s)
-                    .dfControlSurface()
-
-                case .v1Running:
-                    VStack(spacing: DFSpace.s) {
-                        HStack(spacing: DFSpace.s) {
-                            DFIcon(.alert, size: 18)
-                                .foregroundStyle(DFPalette.warning)
-                            Text("请先退出旧版 DeskFuse")
-                                .font(DFType.pageTitle)
-                        }
-                        Text("检测到旧版 DeskFuse 正在运行。请先退出旧版后再点击「重试迁移」，以避免迁入期间产生冲突；原数据不会被修改。")
-                            .font(DFType.detail)
-                            .dfSecondaryText()
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    HStack(spacing: DFSpace.m) {
-                        Button("暂不迁移", action: state.skip)
-                            .buttonStyle(.dfSecondary)
-                        Button("重试迁移", action: state.retry)
-                            .buttonStyle(.dfPrimary)
-                    }
-
-                case .failed(let message):
-                    VStack(spacing: DFSpace.s) {
-                        HStack(spacing: DFSpace.s) {
-                            DFIcon(.alert, size: 18)
-                                .foregroundStyle(DFPalette.warning)
-                            Text("自动迁移未完成")
-                                .font(DFType.pageTitle)
-                        }
-                        Text(message)
-                            .font(DFType.detail)
-                            .dfSecondaryText()
-                            .multilineTextAlignment(.center)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    HStack(spacing: DFSpace.m) {
-                        Button("先进入主界面", action: state.dismiss)
-                            .buttonStyle(.dfSecondary)
-                        Button("重试迁移", action: state.retry)
-                            .buttonStyle(.dfPrimary)
-                    }
-
-                case .idle, .completed:
-                    EmptyView()
-                }
-            }
-            .padding(DFSpace.xxl)
-            .frame(maxWidth: 460)
-            .background(DFPalette.surface(scheme), in: RoundedRectangle(cornerRadius: DFRadius.panel, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: DFRadius.panel, style: .continuous)
-                    .strokeBorder(DFPalette.line(scheme), lineWidth: DFMetrics.hairline)
-            }
-            .shadow(color: DFShadow.hoverColor, radius: 24, y: 10)
-            .padding(DFSpace.xl)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .contentShape(Rectangle())
-        .allowsHitTesting(true)
-        .accessibilityAddTraits(.isModal)
-    }
-}
-
-private struct AutoMigrationBannerView: View {
-    @ObservedObject var state: AutoMigrationBannerState
-    let openCleanup: () -> Void
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        HStack(spacing: DFSpace.s) {
-            switch state.phase {
-            case .idle:
-                EmptyView()
-            case .migrating:
-                ProgressView().controlSize(.small)
-                Text("正在从旧版 DeskFuse 自动迁入剪贴板历史与设置，原数据保留不变…")
-                    .font(DFType.detail)
-                    .dfSecondaryText()
-                Spacer()
-            case .v1Running:
-                DFIcon(.alert, size: 14)
-                    .foregroundStyle(DFPalette.warning)
-                Text("检测到旧版 DeskFuse 正在运行，退出旧版后可自动迁入历史与设置。")
-                    .font(DFType.detail)
-                Spacer()
-                Button("重试迁移", action: state.retry)
-                    .buttonStyle(.df(.primary, compact: true))
-                Button("暂不迁移", action: state.skip)
-                    .buttonStyle(.df(.secondary, compact: true))
-            case .completed(let entries, let settingsMigrated):
-                DFIcon(.checkCircle, size: 14)
-                    .foregroundStyle(DFPalette.success)
-                Text(completedMessage(entries: entries, settingsMigrated: settingsMigrated))
-                    .font(DFType.detail)
-                Spacer()
-                Button("释放空间", action: openCleanup)
-                    .buttonStyle(.df(.primary, compact: true))
-                Button("知道了", action: state.dismiss)
-                    .buttonStyle(.df(.secondary, compact: true))
-            case .failed(let message):
-                DFIcon(.alert, size: 14)
-                    .foregroundStyle(DFPalette.warning)
-                Text("自动迁移未完成：\(message)")
-                    .font(DFType.detail)
-                    .lineLimit(2)
-                Spacer()
-                Button("重试", action: state.retry)
-                    .buttonStyle(.df(.secondary, compact: true))
-                Button("关闭", action: state.dismiss)
-                    .buttonStyle(.dfPlain)
-            }
-        }
-        .padding(.horizontal, DFSpace.l)
-        .padding(.vertical, DFSpace.s)
-        .background(bannerTint)
-    }
-
-    private var bannerTint: Color {
-        switch state.phase {
-        case .idle:
-            Color.clear
-        case .migrating:
-            DFPalette.accent.opacity(scheme == .dark ? 0.14 : 0.08)
-        case .v1Running, .failed:
-            DFPalette.warning.opacity(scheme == .dark ? 0.14 : 0.08)
-        case .completed:
-            DFPalette.success.opacity(scheme == .dark ? 0.14 : 0.08)
-        }
-    }
-
-    private func completedMessage(entries: Int, settingsMigrated: Bool) -> String {
-        let countText = String(entries)
-        if settingsMigrated {
-            return "已自动迁入旧版数据（\(countText) 条剪贴板历史及设置）。"
-        }
-        return "已自动迁入旧版剪贴板历史（\(countText) 条）。"
     }
 }
 

@@ -3,11 +3,8 @@ import Foundation
 /// Single source of truth for the native app's bundle identity, display name,
 /// private identity key file, and isolated data directories.
 ///
-/// The production bundle uses `com.deskfuse.app` (matching v1 and the audio
-/// broker Team signing requirement), stores v2 data in `DeskFuse-v2` so v1's
-/// `DeskFuse` directory remains untouched for first-launch migration and safe
-/// rollback, and persists the device's P-256 identity in a private `0600` file
-/// (`identity.p256.key`) inside `baseDataDirectory()` without touching Keychain.
+/// The production app keeps its identity key in the private base directory,
+/// independent of the current history and settings directory.
 ///
 /// Unbundled CLI runs and isolated dev builds stay on
 /// `cc.godd.deskfuse.v2.development` and `DeskFuse-v2-Development`.
@@ -31,7 +28,6 @@ public enum NativeAppIdentity {
         isProduction ? "DeskFuse-v2" : "DeskFuse-v2-Development"
     }
 
-    public static let legacyDataDirectoryName = "DeskFuse"
     public static let identityKeyFileName = "identity.p256.key"
 
     public static func baseDataDirectory() -> URL {
@@ -40,10 +36,6 @@ public enum NativeAppIdentity {
 
     public static func identityKeyFileURL(base: URL? = nil) -> URL {
         (base ?? baseDataDirectory()).appendingPathComponent(identityKeyFileName)
-    }
-
-    public static func legacyDataDirectory() -> URL {
-        applicationSupportDirectory().appendingPathComponent(legacyDataDirectoryName, isDirectory: true)
     }
 
     private static func applicationSupportDirectory() -> URL {

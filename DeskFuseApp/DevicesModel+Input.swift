@@ -1439,8 +1439,8 @@ extension DevicesModel {
         let local = "暂时无法接管键鼠，已回到本机。"
         if let stack = error as? NativeInputStackError {
             switch stack {
-            case .legacyRunning:
-                return "旧版 DeskFuse 仍在运行。请先退出旧版，再开启原生版键鼠；本次未捕获或注入输入。"
+            case .alreadyInUse:
+                return "另一个 DeskFuse 实例正在使用键鼠。请先退出该实例，再开启键鼠共享。"
             case .unsafeLock, .io:
                 return local + "本机的键鼠控制锁不可用，请稍后重试。"
             }

@@ -113,10 +113,8 @@ public enum NativeAIEndpointStore {
         let preferProd = inferPrefersProduction(executableURL: executableURL)
         let ordered = preferProd ? [prodBase, devBase] : [devBase, prodBase]
         for base in ordered {
-            appendUnique(endpointFileURL(forBaseDataDirectory: base))
-            if let migrated = (try? NativeRuntimeLocationStore.loadRuntime(base: base))?.directory {
-                appendUnique(endpointFileURL(forBaseDataDirectory: migrated))
-            }
+            guard let active = try? NativeDataDirectory.active(in: base) else { continue }
+            appendUnique(endpointFileURL(forBaseDataDirectory: active))
         }
         return urls
     }

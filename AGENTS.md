@@ -8,7 +8,7 @@ DeskFuse `main` 是跨平台原生桌面协作应用：macOS 14+ 客户端（Swi
 | :--- | :--- |
 | UI 布局、视觉、交互、液态玻璃、Design Tokens | [DESIGN.md](DESIGN.md)（单一界面真相源） |
 | 协议帧、输入状态机、租约、QUIC/TCP 通道 | [docs/v2-native/PROTOCOL_SPEC.md](docs/v2-native/PROTOCOL_SPEC.md)、[docs/v2-native/GLOSSARY.md](docs/v2-native/GLOSSARY.md) |
-| 架构决策（进程/内存/传输/HID++/剪贴板/迁移/Windows 远程桌面） | [docs/v2-native/README.md](docs/v2-native/README.md) 及对应 `ADR-001`~`ADR-008` |
+| 架构决策（进程/内存/传输/HID++/剪贴板/首次启动/Windows 远程桌面） | [docs/v2-native/README.md](docs/v2-native/README.md) 及对应 `ADR-001`~`ADR-008` |
 | 本地构建、开发热循环、模块边界、UI 预览 | [docs/v2-native/MACOS_DEV_GUIDE.md](docs/v2-native/MACOS_DEV_GUIDE.md) |
 | Windows 原生构建、WinUI 3 打包、部署与实机验收 | [native/windows/AGENTS.md](native/windows/AGENTS.md) |
 | 发版、双架构打包、签名公证、Homebrew Cask | [docs/RELEASING.md](docs/RELEASING.md)、[docs/NOTARIZE.md](docs/NOTARIZE.md) |
@@ -16,11 +16,11 @@ DeskFuse `main` 是跨平台原生桌面协作应用：macOS 14+ 客户端（Swi
 
 ## 模块边界地图
 
-- `DeskFuseCore/`：协议、身份、配对、TCP/QUIC 传输、输入、存储、HID++、音频、工作流、远程控制与迁移；不依赖 SwiftUI 或窗口。
+- `DeskFuseCore/`：协议、身份、配对、TCP/QUIC 传输、输入、存储、HID++、音频、工作流、远程控制；不依赖 SwiftUI 或窗口。
 - `DeskFuseAppSupport/`：历史会话、剪贴板/大对象编排、音频会话、Finder 粘贴、更新器、远程画面编解码与 AI 集成服务。
 - `DeskFuseApp/`：SwiftUI/AppKit 菜单栏、主窗口、辅助窗口与 `DesignSystem/`（唯一令牌源 `DFTokens.swift`）。
 - `native/windows/`：Windows 原生客户端，含跨平台可测的 C++23 协议/引擎/历史核心（`src/`、`tests/`）、C ABI 桥（`src/app/native_api.{h,cpp}`）与 WinUI 3 界面（`ui/`）。
-- 独立进程：`DeskFuseCLI/`、`DeskFuseOCRWorker/`、`DeskFuseClipboardWorker/`、`DeskFuseHIDRecoveryHelper/`、`DeskFuseUpdateHelper/`、`DeskFuseRemoteAppDock/`、`DeskFuseMigrationTool/`、`AudioBroker/`、`AudioDriver/`、`CAudioRing/`。
+- 独立进程：`DeskFuseCLI/`、`DeskFuseOCRWorker/`、`DeskFuseClipboardWorker/`、`DeskFuseHIDRecoveryHelper/`、`DeskFuseUpdateHelper/`、`DeskFuseRemoteAppDock/`、`AudioBroker/`、`AudioDriver/`、`CAudioRing/`。
 
 ## 沟通与交付标准
 

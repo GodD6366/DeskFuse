@@ -76,13 +76,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     private var controller: HistoryWindowController?
     private lazy var audioComponents = AudioComponentsModel(mayStart: { [weak self] in
         guard let self else { return false }
-        return !self.maintenanceActive && !self.autoMigration.blocksMainInterface && !self.autoMigrationRunning
-            && self.migrationController?.model.busy != true && self.legacyCleanup.removing == nil
-            && self.runtime?.updates.handoffToHelper != true
+        return self.runtime?.updates.handoffToHelper != true
     }, onChange: { [weak self] in self?.runtime?.devices?.refreshVirtualMicrophone() })
-    private var maintenanceActive = false
-    private var migrationController: MigrationWindowController?
-    private var baseDataDirectory: URL!
     private var historyPanelController: HistoryPanelController?
     private var preferencesObserver: AnyCancellable?
     private let historyPanelHotKey = NativeHistoryPanelHotKey.shared
@@ -91,12 +86,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     private var terminateSignal: DispatchSourceSignal?
     private let terminationScheduler = MainRunLoopTerminationScheduler()
     private var terminationInProgress = false
-    private let autoMigration = AutoMigrationBannerState()
-    private let legacyCleanup = LegacyCleanupModel()
     private let permissionCoordinator = PermissionCoordinator.shared
-    private var autoMigrationTask: Task<Void, Never>?
-    private var autoMigrationRunning = false
-    private var startupMigrationCheckInProgress = false
     private var isHeadlessCheck = false
     private static let hideDockIconDefaultsKey = "deskfuse.hideDockIcon"
 
@@ -113,22 +103,15 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             directory = NativeAppIdentity.baseDataDirectory()
             board = .general
         }
-        baseDataDirectory = directory
-        let selected: URL
-        var locationFailure: String?
-        var requiredHistoryCapacity: NativeRuntimeLocationStore.HistoryCapacity?
         do {
-            let selection = selfChecking ? nil : try NativeRuntimeLocationStore.loadRuntime(base: directory)
-            selected = selection?.directory ?? directory
-            requiredHistoryCapacity = selection?.historyCapacity
+            let active = selfChecking ? directory : try NativeDataDirectory.active(in: directory)
+            runtime = AppRuntime(directory: active, board: board, ephemeral: selfChecking)
+        } catch {
+            runtime = AppRuntime(directory: directory, board: board, ephemeral: selfChecking,
+                                 locationFailure: "当前数据目录无法打开，请检查目录及访问权限。\(error.localizedDescription)")
         }
-        catch {
-            selected = directory
-            locationFailure = "已选迁移数据目录无法打开，未回退到其他数据：\(error.localizedDescription)。请从“从旧版迁移…”菜单明确切回原生旧目录，或检查所选目录权限。"
-        }
-        runtime = AppRuntime(directory: selected, board: board, ephemeral: selfChecking, locationFailure: locationFailure,
-                             requiredHistoryCapacity: requiredHistoryCapacity)
         if !selfChecking {
+            runtime.onReady = { [weak self] in self?.evaluatePermissionOnboardingIfNeeded() }
             runtime.onPairingRequest = { [weak self] in
                 self?.showMainWindow()
             }
@@ -142,29 +125,12 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             terminateSignal = source
             source.resume()
             observeSystemEvents()
-            startupMigrationCheckInProgress = true
-            legacyCleanup.context = { [weak self] in
-                guard let self else { return .init(activeDirectory: nil, migrationInProgress: true) }
-                return .init(activeDirectory: self.runtime.isReady ? self.runtime.directory : nil,
-                             migrationInProgress: self.startupMigrationCheckInProgress || self.autoMigrationRunning
-                                || self.maintenanceActive || self.migrationController?.model.busy == true,
-                             inputActive: self.runtime.legacyInputInUse)
-            }
         }
         WorkflowIntentBridge.shared.attach(runtime)
         configurePermissionCoordinator()
-        configureAutoMigrationBanner()
-        if !selfChecking, locationFailure == nil,
-           NativeAutoMigrationStore.shouldRunOnFirstLaunch(
-               base: directory,
-               current: selected,
-               legacySource: NativeAppIdentity.legacyDataDirectory()
-           ) {
-            autoMigration.phase = .migrating
-        }
         installMenus()
         if !selfChecking {
-            HistoryPanelLayoutPreference.seedDefaultIfNeeded(runtimeDirectory: selected)
+            HistoryPanelLayoutPreference.seedDefaultIfNeeded(runtimeDirectory: runtime.directory)
         }
         runtime.start()
         observeHistoryPanelPreferences()
@@ -195,7 +161,6 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         else if CommandLine.arguments.contains("--input-delivery-check") { Task { await inputDeliveryCheck() } }
         else if CommandLine.arguments.contains("--resource-check") { Task { await resourceCheck() } }
         else if selfChecking { Task { await selfCheck() } }
-        else { scheduleFirstLaunchMigrationCheck() }
     }
 
     private func installMenus() {
@@ -293,19 +258,19 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
         if item.action == #selector(toggleFileShelf) {
-            return !maintenanceActive && !autoMigration.blocksMainInterface && runtime?.preferencesLoaded == true
+            return runtime?.preferencesLoaded == true
                 && runtime?.preferences.fileShelfAvailable == true
         }
         if item.action == #selector(selectAppearance(_:)) {
             let raw = item.representedObject as? String
             let current = runtime?.preferences.appearance.rawValue ?? NativeAppearanceMode.system.rawValue
             item.state = raw == current ? .on : .off
-            return !maintenanceActive && runtime?.preferencesLoaded == true
+            return runtime?.preferencesLoaded == true
         }
         guard item.action == #selector(selectKeepAwake(_:)) else { return true }
         let mode = item.representedObject as? NativeKeepAwake.Mode
         item.state = mode == (runtime?.keepAwake.mode ?? .off) ? .on : .off
-        return !maintenanceActive && runtime?.canChangeKeepAwake == true
+        return runtime?.canChangeKeepAwake == true
     }
 
     func makeKeepAwakeMenu() -> NSMenu {
@@ -319,13 +284,12 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
 
     @objc private func selectKeepAwake(_ sender: NSMenuItem) {
-        guard !maintenanceActive, let mode = sender.representedObject as? NativeKeepAwake.Mode else { return }
+        guard let mode = sender.representedObject as? NativeKeepAwake.Mode else { return }
         runtime?.setKeepAwake(mode)
     }
 
     @objc private func selectAppearance(_ sender: NSMenuItem) {
-        guard !maintenanceActive,
-              let raw = sender.representedObject as? String,
+        guard let raw = sender.representedObject as? String,
               let mode = NativeAppearanceMode(rawValue: raw) else { return }
         runtime?.updatePreferences { $0.appearance = mode }
     }
@@ -349,12 +313,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
 
     /// 主窗口承载全部日常页面；菜单和快捷键只切换页面，不再各自开窗。
     private func presentMain(_ page: NativePage? = nil) {
-        guard !maintenanceActive else { return }
         if controller == nil {
-            let next = MainWindowController(runtime: runtime, autoMigration: autoMigration, legacyCleanup: legacyCleanup,
-                                            permissionCoordinator: permissionCoordinator)
+            let next = MainWindowController(runtime: runtime, permissionCoordinator: permissionCoordinator)
             next.state.audioComponents = audioComponents
-            next.state.openMigration = { [weak self] in self?.showMigration() }
             next.didClose = { [weak self] in self?.controller = nil }
             controller = next
         }
@@ -362,12 +323,11 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
     @objc private func showHistoryPanel() { presentHistoryPanel(atPointer: true, statusButton: nil) }
     @objc private func toggleFileShelf() {
-        guard !maintenanceActive, !autoMigration.blocksMainInterface, let runtime, runtime.preferencesLoaded else { return }
+        guard let runtime, runtime.preferencesLoaded else { return }
         runtime.fileShelf.toggle(runtime: runtime)
     }
     private func presentHistoryPanel(atPointer: Bool = true, statusButton: NSStatusBarButton? = nil) {
-        guard !maintenanceActive, !autoMigration.blocksMainInterface,
-              runtime.preferences.isFeatureEnabled(.clipboard) else { return }
+        guard runtime.preferences.isFeatureEnabled(.clipboard) else { return }
         if historyPanelController == nil {
             let next = HistoryPanelController(
                 runtime: runtime,
@@ -389,7 +349,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         }
     }
     @objc private func captureCurrent() {
-        guard !autoMigration.blocksMainInterface, runtime.preferences.isFeatureEnabled(.clipboard) else { return }
+        guard runtime.preferences.isFeatureEnabled(.clipboard) else { return }
         showHistory(); Task { await controller?.model.capture() }
     }
     @objc private func showSettings() { presentMain(.settings) }
@@ -400,78 +360,6 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
     @objc private func showRemoteControl() { presentMain(.remoteControl) }
     @objc private func showWorkflows() { presentMain(.workflows) }
-    @objc private func showMigration() {
-        guard !maintenanceActive, !autoMigration.blocksMainInterface, legacyCleanup.removing == nil,
-              !audioComponents.busy else { return }
-        if let migrationController { migrationController.present(); return }
-        guard let runtime else { return }
-        Task { @MainActor [weak self] in
-            let identity: String
-            do {
-                if let session = runtime.session { identity = await session.source.fingerprint }
-                else { identity = try await NativeMigrationAppService.localIdentity() }
-            } catch { self?.showHistory(); self?.controller?.model.error = "本机身份未能读取：\(error.localizedDescription)"; return }
-            guard let self, self.runtime === runtime, !self.maintenanceActive, self.legacyCleanup.removing == nil else { return }
-            if self.migrationController == nil {
-                let next = MigrationWindowController(base: self.baseDataDirectory, current: runtime.directory, identity: identity,
-                    begin: { [weak self] in
-                        guard let self else { throw CocoaError(.userCancelled) }
-                        try await self.beginLocalMaintenance()
-                    }, end: { [weak self] in self?.endLocalMaintenance() },
-                    mayStart: { [weak self] in
-                        guard let self else { return false }
-                        return self.legacyCleanup.removing == nil
-                    })
-                next.didClose = { [weak self] in self?.migrationController = nil }
-                self.migrationController = next
-            }
-            self.migrationController?.present()
-        }
-    }
-
-    private func beginLocalMaintenance() async throws {
-        guard !maintenanceActive, !audioComponents.busy, legacyCleanup.removing == nil else { throw CocoaError(.fileLocking) }
-        maintenanceActive = true
-        DFLog.info("app", "进入本地维护（迁移），关闭运行时")
-        do { try await runtime.close() }
-        catch { maintenanceActive = false; DFLog.error("app", "进入本地维护失败", error: error); throw error }
-        RemoteWindowManager.shared.closeAll()
-        RemoteHostParkedStreams.shared.destroyAll()
-        RemoteVirtualDisplayManager.shared.destroyAll()
-        teardownHistoryPanel()
-        permissionCoordinator.teardown()
-        controller?.close(); controller = nil
-    }
-
-    private func endLocalMaintenance() {
-        guard maintenanceActive else { return }
-        let board = runtime.board
-        let selected: URL
-        var locationFailure: String?
-        var requiredHistoryCapacity: NativeRuntimeLocationStore.HistoryCapacity?
-        do {
-            let selection = selfChecking ? nil : try NativeRuntimeLocationStore.loadRuntime(base: baseDataDirectory)
-            selected = selection?.directory ?? runtime.directory
-            requiredHistoryCapacity = selection?.historyCapacity
-        }
-        catch { selected = runtime.directory; locationFailure = "迁移数据选择未能读取：\(error.localizedDescription)" }
-        runtime = AppRuntime(directory: selected, board: board, ephemeral: selfChecking, locationFailure: locationFailure,
-                             requiredHistoryCapacity: requiredHistoryCapacity)
-        if !selfChecking {
-            runtime.onPairingRequest = { [weak self] in
-                self?.showMainWindow()
-            }
-        }
-        DeskFuseSupport.runtime = runtime
-        DFLog.info("app", "结束本地维护，重新打开运行时")
-        configureUpdateSafety()
-        WorkflowIntentBridge.shared.attach(runtime)
-        maintenanceActive = false
-        runtime.start()
-        observeHistoryPanelPreferences()
-        HistoryPanelTargetTracker.shared.start()
-    }
-
     @objc private func openWebsite() {
         if let url = DeskFuseSupport.websiteURL { NSWorkspace.shared.open(url) }
     }
@@ -534,7 +422,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         }
     }
     private func applyHistoryPanelHotKey(_ preferences: NativePreferences) {
-        guard !selfChecking, !maintenanceActive, preferences == runtime.preferences else { return }
+        guard !selfChecking, preferences == runtime.preferences else { return }
         guard preferences.historyPanelHotKeyEnabled, preferences.isFeatureEnabled(.clipboard) else {
             historyPanelHotKey.unregister()
             return
@@ -551,7 +439,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         }
     }
     private func applyShelfHotKey(_ preferences: NativePreferences) {
-        guard !selfChecking, !maintenanceActive, preferences == runtime.preferences else { return }
+        guard !selfChecking, preferences == runtime.preferences else { return }
         let registration = NativeHistoryPanelHotKey.shelf
         guard preferences.fileShelfAvailable, let binding = preferences.shelfHotKey else { registration.unregister(); return }
         try? registration.register(binding) { [weak self] in self?.toggleFileShelf() }
@@ -577,9 +465,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         permissionCoordinator.canRelaunchApp = { [weak self] in
             guard let self else { return false }
             let isAppBundle = Bundle.main.bundleURL.pathExtension.lowercased() == "app"
-            return isAppBundle && !self.maintenanceActive && !self.autoMigrationRunning
-                && !self.audioComponents.busy && self.legacyCleanup.removing == nil
-                && self.migrationController?.model.busy != true
+            return isAppBundle && !self.audioComponents.busy
         }
         permissionCoordinator.onOnboardingCompleted = { [weak self] in
             guard let self, !self.selfChecking, self.runtime.preferencesLoaded,
@@ -592,10 +478,9 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     }
 
     private func evaluatePermissionOnboardingIfNeeded() {
-        guard !selfChecking, !maintenanceActive, runtime.isReady, runtime.preferencesLoaded else { return }
+        guard !selfChecking, runtime.isReady, runtime.preferencesLoaded else { return }
         permissionCoordinator.evaluateOnboardingIfNeeded(
             completed: runtime.preferences.permissionOnboardingCompleted,
-            migrationBlocking: autoMigration.blocksMainInterface,
             hasStartupError: runtime.startupError != nil
         )
     }
@@ -640,154 +525,6 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         }
     }
 
-    private func configureAutoMigrationBanner() {
-        autoMigration.retry = { [weak self] in
-            self?.startAutomaticMigration(force: true)
-        }
-        autoMigration.skip = { [weak self] in
-            guard let self else { return }
-            try? NativeAutoMigrationStore.saveRecord(
-                NativeAutoMigrationRecord(status: .skipped, reason: "user-dismissed"),
-                base: self.baseDataDirectory
-            )
-            self.autoMigration.phase = .idle
-            self.evaluatePermissionOnboardingIfNeeded()
-        }
-        autoMigration.dismiss = { [weak self] in
-            self?.autoMigration.phase = .idle
-        }
-    }
-
-    private func scheduleFirstLaunchMigrationCheck() {
-        guard !selfChecking else { return }
-        autoMigrationTask?.cancel()
-        autoMigrationTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.startupMigrationCheckInProgress = false }
-            let deadline = ContinuousClock.now + .seconds(15)
-            while !self.runtime.isReady && self.runtime.startupError == nil && ContinuousClock.now < deadline {
-                if Task.isCancelled { return }
-                try? await Task.sleep(for: .milliseconds(50))
-            }
-            guard self.runtime.isReady, self.runtime.startupError == nil, !self.maintenanceActive else {
-                if !self.autoMigrationRunning, self.autoMigration.phase == .migrating {
-                    self.autoMigration.phase = .idle
-                }
-                return
-            }
-            let legacySource = NativeAppIdentity.legacyDataDirectory()
-            if NativeAutoMigrationStore.shouldRunOnFirstLaunch(
-                base: self.baseDataDirectory,
-                current: self.runtime.directory,
-                legacySource: legacySource
-            ) {
-                await self.performAutomaticMigration(legacySource: legacySource)
-            } else {
-                if !self.autoMigrationRunning, self.autoMigration.phase == .migrating {
-                    self.autoMigration.phase = .idle
-                }
-                await self.backfillLegacySourceAppsIfNeeded(legacySource: legacySource)
-            }
-            let readyDeadline = ContinuousClock.now + .seconds(10)
-            while (!self.runtime.isReady || !self.runtime.preferencesLoaded)
-                    && self.runtime.startupError == nil
-                    && ContinuousClock.now < readyDeadline {
-                if Task.isCancelled { return }
-                try? await Task.sleep(for: .milliseconds(50))
-            }
-            self.evaluatePermissionOnboardingIfNeeded()
-        }
-    }
-
-    private func backfillLegacySourceAppsIfNeeded(legacySource: URL) async {
-        guard !selfChecking, let session = runtime.session else { return }
-        let runtimeDirectory = runtime.directory
-        let marker = LegacySourceAppBackfill.markerURL(runtimeDirectory: runtimeDirectory)
-        guard !FileManager.default.fileExists(atPath: marker.path) else { return }
-        let mapping = await Task.detached(priority: .utility) {
-            LegacySourceAppBackfill.readMapping(runtimeDirectory: runtimeDirectory, legacySource: legacySource)
-        }.value
-        guard let mapping else { return }
-        do {
-            let updated = try await session.backfillSourceAppIDs(mapping)
-            LegacySourceAppBackfill.markCompleted(runtimeDirectory: runtimeDirectory)
-            if updated > 0 {
-                runtime.historyChanged()
-            }
-        } catch {
-            // Leave marker absent so a future launch can retry once the store is ready.
-        }
-    }
-
-    private func startAutomaticMigration(force: Bool) {
-        guard !selfChecking, !maintenanceActive, !autoMigrationRunning, legacyCleanup.removing == nil else { return }
-        if force { NativeAutoMigrationStore.clearRecord(base: baseDataDirectory) }
-        autoMigrationTask?.cancel()
-        autoMigrationTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            await self.performAutomaticMigration(legacySource: NativeAppIdentity.legacyDataDirectory())
-        }
-    }
-
-    private func performAutomaticMigration(legacySource: URL) async {
-        guard !maintenanceActive, !autoMigrationRunning, legacyCleanup.removing == nil else { return }
-        autoMigrationRunning = true
-        defer { autoMigrationRunning = false }
-        autoMigration.phase = .migrating
-        try? NativeAutoMigrationStore.saveRecord(
-            NativeAutoMigrationRecord(status: .pending, reason: "in-progress"),
-            base: baseDataDirectory
-        )
-        do {
-            let identity: String
-            if let session = runtime.session {
-                identity = await session.source.fingerprint
-            } else {
-                identity = try await NativeMigrationAppService.localIdentity()
-            }
-            let prepared = try await NativeMigrationAppService.prepareAutomaticMigration(
-                base: baseDataDirectory,
-                legacySource: legacySource,
-                identity: identity
-            )
-            let savedPage = controller?.state.page ?? .clipboard
-            let savedSettingsCategory = controller?.state.settingsCategory ?? .general
-            let wasWindowOpen = controller != nil
-            let currentDirectory = runtime.directory
-
-            try await beginLocalMaintenance()
-            var adoptError: Error?
-            do {
-                try await NativeMigrationAppService.adoptPreparedAutomaticMigration(
-                    prepared,
-                    base: baseDataDirectory,
-                    current: currentDirectory,
-                    identity: identity
-                )
-            } catch {
-                adoptError = error
-            }
-            endLocalMaintenance()
-            if wasWindowOpen {
-                presentMain(savedPage)
-                controller?.state.settingsCategory = savedSettingsCategory
-            }
-            if let adoptError {
-                throw adoptError
-            }
-            autoMigration.phase = .completed(
-                entries: prepared.importedEntries,
-                settingsMigrated: prepared.settingsMigrated
-            )
-        } catch NativeAutoMigrationError.v1StillRunning {
-            autoMigration.phase = .v1Running
-        } catch NativeAutoMigrationError.legacySourceMissing {
-            autoMigration.phase = .idle
-        } catch {
-            autoMigration.phase = .failed(error.localizedDescription)
-        }
-    }
-
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
         RemoteWindowManager.shared.makeDockMenu()
     }
@@ -802,9 +539,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     private func configureUpdateSafety() {
         runtime.updates.installationBlocked = { [weak self] in
             guard let self else { return true }
-            return self.maintenanceActive || self.startupMigrationCheckInProgress || self.autoMigrationRunning ||
-                self.autoMigration.phase == .migrating || self.migrationController?.model.busy == true ||
-                self.audioComponents.busy || self.legacyCleanup.removing != nil
+            return self.audioComponents.busy
         }
         runtime.updates.onWillHandoffToHelper = { [weak self] in
             guard let self else { return }
@@ -843,7 +578,6 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if selfChecking { return .terminateNow }
         if terminationInProgress { return .terminateLater }
-        if legacyCleanup.removing != nil { return .terminateCancel }
         if runtime?.updates.handoffToHelper == true {
             terminationInProgress = true
             // The helper waits at most 60 s for this process to exit; an owner stuck in close must not strand the update.
@@ -858,8 +592,8 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             Task { try? await Task.sleep(for: .seconds(10)); finish() }
             return .terminateLater
         }
-        if maintenanceActive || autoMigration.phase == .migrating || audioComponents.busy || migrationController?.model.busy == true {
-            DFLog.info("app", "退出被推迟：维护、迁移或音频组件安装正在进行")
+        if audioComponents.busy {
+            DFLog.info("app", "退出被推迟：音频组件安装正在进行")
             return .terminateCancel
         }
         terminationInProgress = true
@@ -1394,9 +1128,6 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             MicrophonePageView.galleryPreviewSide = nil
             controller.window?.setContentSize(DFMetrics.windowDefault)
 
-            autoMigration.phase = .migrating
-            images += try await galleryShot(controller, page: .clipboard, name: "migration-overlay", evidence: evidence)
-            autoMigration.phase = .idle
 
             DFFeatureDemo.galleryUseStillFrame = true
             let featureGatePages: [(String, NativePage, NativeFeature)] = [
@@ -1454,11 +1185,6 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
                                 evidence: evidence, images: &images) {
             devices.showScreenLayout()
             try await Task.sleep(for: .milliseconds(900))
-        }
-        try await captureWindow(named: "migration", title: "从旧版迁移",
-                                evidence: evidence, images: &images) {
-            controller.state.openMigration()
-            try await Task.sleep(for: .milliseconds(500))
         }
         controller.state.showAudioSetup = true
         images += try await galleryShot(controller, page: .microphone, name: "audio-components", evidence: evidence)

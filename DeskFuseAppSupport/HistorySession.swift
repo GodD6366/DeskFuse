@@ -462,11 +462,6 @@ public actor HistorySession {
         return id
     }
 
-    public func backfillSourceAppIDs(_ mapping: [String: String]) async throws -> Int {
-        try requireOpen()
-        return try await store.backfillSourceAppIDs(mapping)
-    }
-
     /// Generates a PNG thumbnail for an image history entry without acquiring the
     /// payload preparation slot or reading unrelated clipboard formats.
     public nonisolated func thumbnail(for id: UUID, maxPixelSize: Int = 480) async throws -> Data? {

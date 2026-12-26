@@ -42,7 +42,7 @@ struct NativeDiagnosticsTests {
         func set(_ date: Date) { lock.lock(); value = date; lock.unlock() }
     }
 
-    @Test func logsLiveOutsideTheV1DirectoryRemovedByLegacyCleanup() {
+    @Test func logsUseNativeAppDirectory() {
         let home = URL(fileURLWithPath: "/Users/example")
         let logs = NativeAppIdentity.logsDirectory(home: home)
         #expect(logs.path != "/Users/example/Library/Logs/DeskFuse")

@@ -16,7 +16,7 @@
 | 剪贴板 | 小文本内联、大内容按需拉取；不可变快照、限时渲染、本地缓存、离线状态和文件引用物化 | [ADR-005](ADR-005-clipboard-lazy-fetch-and-local-store.md) |
 | 音频 | 双向虚拟麦克风，QUIC 常态拟用 Opus 5ms / 48kHz，端到端目标 <20ms；TCP 独立降级预算 | [协议草案](PROTOCOL_SPEC.md) |
 | 工作流 | Trigger → Conditions → Actions 的轻量规则引擎；远端触发受本地授权约束 | [词汇表](GLOSSARY.md) |
-| 迁移与发行 | v1 源码归档于 `v1-mygo`，保留用户确认的迁移与回退路径 | [ADR-007](ADR-007-migration-and-release-contract.md) |
+| 首次启动与发行 | 1.0 首次启动直接使用原生存储，macOS 按权限状态决定是否展示引导 | [ADR-007](ADR-007-first-launch-and-release.md) |
 | Windows 远程桌面 | 普通桌面使用 GDI + Media Foundation 原生串流，保留 RDP 回退。WGC 与 RemoteApp 仍待验证 | [ADR-008](ADR-008-windows-native-remote-desktop.md) |
 
 ## 当前运行边界

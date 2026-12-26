@@ -270,10 +270,9 @@ final class PermissionCoordinator: ObservableObject {
 
     // MARK: - Onboarding & In-Flow Prompts
 
-    /// Runs once on startup after preferences load and migration finishes.
+    /// Runs once on startup after the runtime and preferences are ready.
     func evaluateOnboardingIfNeeded(
         completed: Bool,
-        migrationBlocking: Bool,
         hasStartupError: Bool
     ) {
         let current = refresh()
@@ -281,7 +280,6 @@ final class PermissionCoordinator: ObservableObject {
             completed: completed,
             snapshot: current,
             isHeadlessCheck: isHeadlessMode,
-            migrationBlocking: migrationBlocking,
             hasStartupError: hasStartupError
         ) {
             onOnboardingCompleted?()
@@ -291,7 +289,6 @@ final class PermissionCoordinator: ObservableObject {
             completed: completed,
             snapshot: current,
             isHeadlessCheck: isHeadlessMode,
-            migrationBlocking: migrationBlocking,
             hasStartupError: hasStartupError
         ) else {
             return

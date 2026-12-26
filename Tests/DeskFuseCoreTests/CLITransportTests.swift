@@ -124,30 +124,31 @@ struct CLITransportTests {
     }
 
     @Test
-    func candidateEndpointFilesIncludeMigratedRuntimeDirectory() throws {
-        let fakeHome = FileManager.default.temporaryDirectory
-            .resolvingSymlinksInPath()
-            .appendingPathComponent("df-ai-migrated-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        let prodBase = fakeHome
-            .appendingPathComponent("Library/Application Support/DeskFuse-v2", isDirectory: true)
-        let targetID = UUID()
-        let migratedDir = NativeRuntimeLocationStore.importedTarget(base: prodBase, id: targetID)
-        try FileManager.default.createDirectory(at: migratedDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: fakeHome) }
-
-        try NativeRuntimeLocationStore.select(
-            migratedDir,
-            base: prodBase,
-            expectedCurrent: prodBase,
-            planFingerprint: String(repeating: "a", count: 64)
-        )
+    func candidateEndpointFilesUseTheSameActiveDirectoryAsTheApp() throws {
+        let home = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("df-ai-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let support = home.appendingPathComponent("Library/Application Support", isDirectory: true)
+        let production = support.appendingPathComponent("DeskFuse-v2", isDirectory: true)
+        let development = support.appendingPathComponent("DeskFuse-v2-Development", isDirectory: true)
+        let selector = production.appendingPathComponent("RuntimeSelection", isDirectory: true)
+        let id = UUID().uuidString.lowercased()
+        let imported = production.appendingPathComponent("Imported/\(id)", isDirectory: true)
+        for directory in [selector, imported] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+        }
+        let data = Data(#"{"schema":1,"active":"\#(id)","activeKind":"reviewed"}"#.utf8)
+        let file = selector.appendingPathComponent("active.json")
+        try data.write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
 
         let candidates = NativeAIEndpointStore.candidateEndpointFiles(
-            environment: [:],
-            executableURL: nil,
-            homeDirectory: fakeHome
+            environment: [:], executableURL: nil, homeDirectory: home
         )
-        let expected = NativeAIEndpointStore.endpointFileURL(forBaseDataDirectory: migratedDir).standardizedFileURL
-        #expect(candidates.contains(expected))
+        let expected = [imported, development].map {
+            NativeAIEndpointStore.endpointFileURL(forBaseDataDirectory: $0).standardizedFileURL
+        }
+        #expect(candidates == expected)
     }
 }

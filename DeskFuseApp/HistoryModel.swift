@@ -51,6 +51,7 @@ final class AppRuntime: ObservableObject {
     private var preferencesWriter: Task<Void, Never>?
     private var preferencesDirty = false
     var onLocalClipboardChange: (@MainActor (ObservedClipboard) -> Void)?
+    var onReady: (@MainActor () -> Void)?
     var onPairingRequest: (@MainActor () -> Void)?
     private var observedClipboardGeneration: Int?
     private var localClipboardRetryTask: Task<Void, Never>?
@@ -84,10 +85,8 @@ final class AppRuntime: ObservableObject {
     let directory: URL
     let downloadsDirectory: URL
     let board: NSPasteboard
-    var canResetPreferences: Bool { locationFailure == nil && requiredHistoryCapacity == nil }
-    var legacyInputInUse: Bool { devices?.inputStackLease != nil }
+    var canResetPreferences: Bool { locationFailure == nil }
     private let locationFailure: String?
-    private let requiredHistoryCapacity: NativeRuntimeLocationStore.HistoryCapacity?
     let ephemeral: Bool
     private let clipboardReader: ClipboardCaptureWorkerClient
     private var opening = false
@@ -129,11 +128,10 @@ final class AppRuntime: ObservableObject {
     }
 
     init(directory: URL, board: NSPasteboard, ephemeral: Bool, locationFailure: String? = nil,
-         requiredHistoryCapacity: NativeRuntimeLocationStore.HistoryCapacity? = nil, downloadsDirectory: URL = .downloadsDirectory) {
+         downloadsDirectory: URL = .downloadsDirectory) {
         self.directory = directory
         self.downloadsDirectory = downloadsDirectory
         self.locationFailure = locationFailure
-        self.requiredHistoryCapacity = requiredHistoryCapacity
         self.board = board
         self.ephemeral = ephemeral
         preferencesStore = NativePreferencesStore(directory: directory.appendingPathComponent("Settings"))
@@ -151,10 +149,7 @@ final class AppRuntime: ObservableObject {
         startupError = nil
         startupTask = Task {
             do {
-                let loaded = try await preferencesStore.load(requiringPersisted: requiredHistoryCapacity != nil)
-                if let requiredHistoryCapacity, !requiredHistoryCapacity.fits(in: loaded) {
-                    throw MigrationError.phaseConflict("无法确认迁入历史的保留容量，未打开该数据目录")
-                }
+                let loaded = try await preferencesStore.load()
                 preferences = loaded
                 automaticHistory = loaded.automaticHistory && loaded.isFeatureEnabled(.clipboard)
                 preferencesLoaded = true
@@ -196,6 +191,8 @@ final class AppRuntime: ObservableObject {
                 retryWorkflows()
                 await workflowTransition?.value
                 isReady = true
+                onReady?()
+                onReady = nil
                 DFLog.info("runtime", "运行时已就绪：ephemeral=\(ephemeral)，功能=\(NativeFeature.allCases.filter { loaded.isFeatureEnabled($0) }.map { String(describing: $0) }.joined(separator: ","))")
                 updates.start(ephemeral: ephemeral)
                 if !ephemeral, loaded.isFeatureEnabled(.files) {

@@ -9,8 +9,6 @@ struct SettingsPageView: View {
     let category: NativeSettingsCategory
     let featureTarget: NativeFeature?
     let audioComponents: AudioComponentsModel?
-    var openMigration: () -> Void = {}
-    var openCleanup: (() -> Void)?
     var openUpdateSheet: () -> Void = {}
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -403,7 +401,7 @@ struct SettingsPageView: View {
 
         let showsAudioComponents = !runtime.preferences.isFeatureEnabled(.microphone) && audioComponents != nil
         SettingsDisclosure("故障排查与维护", icon: .settings,
-                           summary: showsAudioComponents ? "数据目录 · 旧版数据 · 音频组件" : "数据目录 · 旧版数据") {
+                           summary: showsAudioComponents ? "数据目录 · 音频组件" : "数据目录") {
             DFSection {
                 DFSettingRow(title: "数据目录") {
                     Button("在访达中打开") { NSWorkspace.shared.open(runtime.directory) }
@@ -415,17 +413,6 @@ struct SettingsPageView: View {
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.bottom, DFSpace.m)
-                DFDivider()
-                DFSettingRow(title: "旧版数据") {
-                    HStack(spacing: DFSpace.s) {
-                        Button("从旧版迁移…", action: openMigration)
-                            .buttonStyle(.df(.secondary, compact: true))
-                        if let openCleanup {
-                            Button("释放空间…", action: openCleanup)
-                                .buttonStyle(.df(.secondary, compact: true))
-                        }
-                    }
-                }
             }
             if showsAudioComponents, let audioComponents {
                 // The disabled feature page cannot present its normal driver controls.
