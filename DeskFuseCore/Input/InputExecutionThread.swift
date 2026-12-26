@@ -5,6 +5,7 @@ public enum InputExecutionCommand: Sendable {
     case permission(Bool)
     case grant(InputLease, ttl: UInt64)
     case renew(InputLease, ttl: UInt64)
+    case screenLockChanged
     case motion(MotionSample, InputLease)
     case reliable(ReliableInput, sequence: UInt64, InputLease)
     case revoke(InputRevocation)
@@ -90,6 +91,7 @@ public final class InputExecutionThread: @unchecked Sendable {
                         case let .permission(granted): result = receiver.setPermission(granted, now: now)
                         case let .grant(lease, ttl): result = receiver.grant(lease, ttl: ttl, now: now)
                         case let .renew(lease, ttl): result = receiver.renew(lease, ttl: ttl, now: now)
+                        case .screenLockChanged: result = receiver.screenLockChanged(now: now)
                         case let .motion(sample, lease): result = receiver.receiveMotion(sample, binding: lease, now: now)
                         case let .reliable(input, sequence, lease): result = receiver.receiveReliable(input, sequence: sequence, binding: lease, now: now)
                         case let .revoke(reason): result = receiver.revoke(reason)
@@ -99,7 +101,7 @@ public final class InputExecutionThread: @unchecked Sendable {
                     }
                     do {
                         if result.disposition == .accepted {
-                            switch command { case .bind, .grant: sink.fenceMotion(); default: break }
+                            switch command { case .bind, .grant, .screenLockChanged: sink.fenceMotion(); default: break }
                         }
                         try sink.apply(result.injections)
                         if case .revoked = result.disposition { sink.fenceMotion() }

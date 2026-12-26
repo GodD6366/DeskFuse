@@ -746,9 +746,12 @@ extension DevicesModel {
     func shouldAllowIncomingInput(from session: DevicesPeerSession, roleState: InputLocalRoleState? = nil) -> Bool {
         let state = roleState ?? inputRoleState
         if !connectionBlocks.isEmpty {
+            // An incoming lease alone can produce .controlled while an
+            // election is pending. It cannot authorize lock-screen input.
             guard connectionBlocks == [.lockedScreen],
                   runtime?.preferences.isFeatureEnabled(.input) == true,
-                  case .controlled(let controller) = state else { return false }
+                  case .controlled(let controller) = state,
+                  inputEnvironment?.selectedController == controller else { return false }
             return controller == session.peer.deviceID.fingerprint
         }
         switch state {
@@ -1301,6 +1304,15 @@ extension DevicesModel {
     }
 
     func handleLocalDisplayChange(_ displays: [InputDisplayDescriptor]) async {
+        // Lock/unlock can refresh localized names or reorder NSScreen.screens.
+        // Only a changed display identity or frame invalidates input coordinates.
+        if receiveOwner != nil || connectionBlocks == [.lockedScreen],
+           displays.count == inputLocalDisplays.count, displays.allSatisfy({ display in
+            inputLocalDisplays.contains { $0.id == display.id && $0.bounds == display.bounds }
+        }) {
+            inputLocalDisplays = displays
+            return
+        }
         inputLocalDisplays = displays
         if inputLocalDisplayID.isEmpty || !displays.contains(where: { $0.id == inputLocalDisplayID }) {
             inputLocalDisplayID = displays.first?.id ?? ""

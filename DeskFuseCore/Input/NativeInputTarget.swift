@@ -101,6 +101,14 @@ public final class NativeInputTarget {
         onChanged()
     }
 
+    /// Serialize local releases with the live lease's input. Never renew or
+    /// revive a pending, expired or withdrawn grant on a screen transition.
+    public func prepareForScreenLockChange() -> Bool {
+        guard !isStopped, allowed, main.isActive, let lease, announcedLeaseID == lease.id,
+              let executor, executor.activeLeaseSnapshot?.lease == lease, environment().canPost else { return false }
+        return executor.submit(.screenLockChanged)
+    }
+
     public func updateDisplays(_ sinks: [String: InputSinkFactory], topologyGeneration: UInt64) throws {
         guard !isStopped, main.isActive, topologyGeneration > self.topologyGeneration,
               sinks.count <= 16 else { throw InputTargetError.unavailable }
@@ -142,8 +150,8 @@ public final class NativeInputTarget {
         do {
             let packet = try envelope.decode(authorized: lease)
             if case let .reliable(.transition(_, _, _, .mouseIntent(event)), _) = packet.payload {
-                guard main.mouseProfilesAvailable else { throw ControlProtocolError.unsupportedCapability }
-                try onMouseIntent(event)
+                guard main.mouseProfilesNegotiated else { throw ControlProtocolError.unsupportedCapability }
+                if !main.isInputOnly { try onMouseIntent(event) }
             }
             let accepted: Bool
             switch packet.payload {
@@ -225,6 +233,8 @@ public final class NativeInputTarget {
                     lease = fresh
                     appliedSequence = 0; acknowledgedSequence = 0
                     guard executor.activeLeaseSnapshot?.lease == fresh else { revokeLocally(.expired); continue }
+                    // A controller can also enter after the screen was locked.
+                    if main.isInputOnly, !executor.submit(.screenLockChanged) { throw InputTargetError.threadRejected }
                     startMonitor()
                     // Recheck local authorization AFTER main trust IO and before
                     // enqueue, so withdrawal cannot send a stale Grant.

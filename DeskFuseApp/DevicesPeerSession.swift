@@ -832,6 +832,13 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
 
     var isLockScreenConnection: Bool { mainActive && main?.isInputOnly == true }
 
+    func prepareForScreenLockChange() -> Bool {
+        guard let coordinator, coordinator.receiveOwner === self,
+              coordinator.inputStackOwner == .receive(id), coordinator.controlSession == nil,
+              coordinator.shouldAllowIncomingInput(from: self) else { return false }
+        return inputTarget?.prepareForScreenLockChange() == true
+    }
+
     func retainLockScreenInput() {
         guard let main, main.isActive, let inputTarget else { suspend(); return }
         autoRouteUpgradeTask?.cancel(); autoRouteUpgradeTask = nil
@@ -853,7 +860,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
 
     func environmentResumed() {
         // Preserve the live receiver across unlock, without upgrading the input-only binding.
-        if isLockScreenConnection, coordinator?.receiveOwner === self,
+        if isLockScreenConnection, prepareForScreenLockChange(),
            let target = inputTarget, let leaseID = target.lease?.id {
             recoveryMessage = "键鼠仍由主控端控制。移回主控端后将按原设置恢复连接。"
             target.onLeaseReleased = { [weak self, weak target] releasedID in

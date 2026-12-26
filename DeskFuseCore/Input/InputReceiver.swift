@@ -17,7 +17,10 @@ public struct InputReceiver: Sendable {
     public private(set) var controlSequence: UInt64 = 0
     public private(set) var appliedTotals = MotionTotals.zero
     public private(set) var held: Set<InputControl> = []
+    // Subset of the source's held controls already released on this desktop.
+    private var releasedAtScreenLock: Set<InputControl> = []
     private var mouseIntents = MouseIntentState()
+    private var inputOnly = false
     public private(set) var motionGateOpen = false
     public var bufferedEpochCount: Int { future.count }
     var leaseDeadline: UInt64 { expiresAt }
@@ -162,7 +165,12 @@ public struct InputReceiver: Sendable {
         case let .transition(final, nextEpoch, anchor, event):
             injections += apply(final)
             injections.append(.anchor(anchor))
-            injections.append(.semantic(event))
+            switch event {
+            case let .keyRepeat(control) where releasedAtScreenLock.contains(control),
+                 let .release(control) where releasedAtScreenLock.contains(control): break
+            case .mouseIntent where inputOnly: break
+            default: injections.append(.semantic(event))
+            }
             updateHeld(event)
             epoch = nextEpoch
             appliedTotals = .zero
@@ -198,13 +206,36 @@ public struct InputReceiver: Sendable {
         return InputResult(.ignored)
     }
 
+    private var pendingReleases: [InputInjection] {
+        let releases = held.subtracting(releasedAtScreenLock).sorted { $0.sortKey < $1.sortKey }
+            .map { InputInjection.semantic(.release($0)) }
+        guard !inputOnly else { return releases }
+        // Cancel the mapped actions once. Keep validating the source's original
+        // press sequence even while the restricted binding ignores these actions.
+        var intents = mouseIntents
+        return releases + intents.cancelAll().map { .semantic(.mouseIntent($0)) }
+    }
+
+    /// Keep the pointer, sequence and deadline across lock/unlock. Release
+    /// shortcuts and drags locally while still validating the source's ups.
+    mutating func screenLockChanged(now: UInt64) -> InputResult {
+        let timed = tick(now: now)
+        guard lease != nil else { return timed }
+        let releases = pendingReleases
+        releasedAtScreenLock = held
+        inputOnly = true
+        return InputResult(.accepted, injections: releases, requestsSnapshot: timed.requestsSnapshot)
+    }
+
     /// Called by disconnect, permission loss, queue overflow, topology change,
     /// agent death or emergency reclaim. A new grant AND Enter are required after it.
     public mutating func revoke(_ reason: InputRevocation) -> InputResult {
         if reason == .permissionRevoked { permissionGranted = false }
-        let releases = held.sorted { $0.sortKey < $1.sortKey }.map { InputInjection.semantic(.release($0)) }
-            + mouseIntents.cancelAll().map { InputInjection.semantic(.mouseIntent($0)) }
+        let releases = pendingReleases
+        mouseIntents = MouseIntentState()
+        inputOnly = false
         held.removeAll(keepingCapacity: true)
+        releasedAtScreenLock.removeAll(keepingCapacity: true)
         future.removeAll(keepingCapacity: true)
         lease = nil
         motionGateOpen = false
@@ -275,7 +306,9 @@ public struct InputReceiver: Sendable {
     private mutating func updateHeld(_ event: SemanticInput) {
         switch event {
         case let .press(control): held.insert(control)
-        case let .release(control): held.remove(control)
+        case let .release(control):
+            held.remove(control)
+            releasedAtScreenLock.remove(control)
         case .keyRepeat, .discreteScroll, .trackpad: break
         case let .mouseIntent(event): try? mouseIntents.apply(event) // Entire transition was validated before mutation.
         }
