@@ -33,7 +33,7 @@
 | 远程桌面和应用 | 开启后，目标电脑上的画面可能包含窗口、通知和其他私人信息。Mac 录屏权限用于采集画面，辅助功能权限用于执行远程输入。可在被控端停止共享并在系统设置中撤销权限。 |
 | 麦克风 | 开启麦克风共享并授予权限后，对端应用使用共享麦克风时可接收声音。不需要时关闭共享。 |
 | 文件与暂存抽屉 | 主动发送的文件可保存到接收端下载目录。参与共享抽屉的电脑可查看暂存清单并取走文件。关闭抽屉不会撤回已保存的副本。 |
-| 手机扫码快传 | [Mac](DeskFuseAppSupport/NativeLanWebService.swift) 和 [Windows](native/windows/ui/MobileShareSession.cs) 都使用局域网 HTTP。传输没有 HTTPS 加密。只在可信网络中使用，避免转发二维码或链接，用完关闭服务。 |
+| 手机扫码快传 | [Mac](DeskFuseAppSupport/NativeLanWebService.swift) 和 [Windows](native/windows/ui/MobileShareSession.cs) 都使用局域网 HTTP。传输没有 HTTPS 加密。仅在可信私有网络中使用。持有有效二维码或链接的人可以访问共享内容，可能包括剪贴板历史。不要转发链接，用完关闭服务。 |
 | Mac 上的 AI 集成 | 启用[本机 MCP 服务](DeskFuseApp/Pages/AIIntegrationPage.swift)后，已接入的客户端可检索、读取和写入剪贴板、导出图片或发送文件。安装配套技能也会开启服务。第三方客户端可能把结果发送到其服务商。只接入可信客户端，可随时停用服务或重置密钥。通过应用复制密钥或含密钥的配置时，DeskFuse 会限制在本机剪贴板并跳过历史和设备同步。能读取系统剪贴板的本机应用仍可能读取这些内容。 |
 
 ## 数据存在哪里，怎样删除？

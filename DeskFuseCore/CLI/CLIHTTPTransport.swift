@@ -153,6 +153,8 @@ public final class NativeAIMCPHTTPServer: @unchecked Sendable {
     private let lock = NSLock()
     private var listener: NWListener?
     private var activePort: UInt16 = 0
+    private var clients: [ObjectIdentifier: NWConnection] = [:]
+    private static let maxClients = 16
 
     public init(
         preferredPort: UInt16 = NativeAIEndpointStore.defaultPort,
@@ -184,8 +186,11 @@ public final class NativeAIMCPHTTPServer: @unchecked Sendable {
         let current = listener
         listener = nil
         activePort = 0
+        let connections = Array(clients.values)
+        clients.removeAll()
         lock.unlock()
         current?.cancel()
+        for connection in connections { connection.cancel() }
     }
 
     private func startListening(on requestedPort: UInt16) async throws -> RunningInfo {
@@ -237,6 +242,23 @@ public final class NativeAIMCPHTTPServer: @unchecked Sendable {
     }
 
     private func handleConnection(_ connection: NWConnection) {
+        let id = ObjectIdentifier(connection)
+        let accepted = lock.withLock {
+            guard listener != nil, clients.count < Self.maxClients else { return false }
+            clients[id] = connection
+            return true
+        }
+        guard accepted else { connection.cancel(); return }
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .failed, .cancelled:
+                self?.lock.withLock { self?.clients[id] = nil }
+            default: break
+            }
+        }
+        // One HTTP request per connection. Bound slow reads and blocked sends,
+        // allowing the same execution window as the CLI client.
+        queue.asyncAfter(deadline: .now() + 35) { [weak connection] in connection?.cancel() }
         connection.start(queue: queue)
         receiveHTTPRequest(on: connection, buffer: Data())
     }

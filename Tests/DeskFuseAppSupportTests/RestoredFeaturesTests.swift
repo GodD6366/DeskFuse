@@ -2,6 +2,7 @@
 @testable import DeskFuseCore
 import Foundation
 import ImageIO
+import Network
 import Testing
 import UniformTypeIdentifiers
 
@@ -101,6 +102,21 @@ private final class LanWebNoRedirect: NSObject, URLSessionTaskDelegate {
 
 @Suite("Restored clipboard masonry, shortcut recorder, and LAN web sharing")
 struct RestoredFeaturesTests {
+    @Test func phoneSharingOnlyAcceptsLocalIPv4AndNeverAdvertisesLoopback() throws {
+        for ip in ["10.0.0.1", "172.16.1.2", "172.31.255.254", "192.168.2.3"] {
+            let address = try #require(IPv4Address(ip))
+            #expect(LanWebNetworkDiscovery.allows(address))
+            #expect(LanWebNetworkDiscovery.allows(address, advertised: true))
+        }
+        for ip in ["0.0.0.0", "172.15.1.2", "172.32.0.1", "169.254.2.1", "203.0.113.10"] {
+            let address = try #require(IPv4Address(ip))
+            #expect(!LanWebNetworkDiscovery.allows(address))
+            #expect(!LanWebNetworkDiscovery.allows(address, advertised: true))
+        }
+        #expect(LanWebNetworkDiscovery.allows(.loopback))
+        #expect(!LanWebNetworkDiscovery.allows(.loopback, advertised: true))
+    }
+
     @Test func singleImageFileCardsShowThumbnails() {
         func file(_ preview: String) -> HistoryEntry {
             HistoryEntry(id: UUID(), preview: preview, title: "", favorite: false, offlineFavorite: false,
