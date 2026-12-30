@@ -525,6 +525,12 @@ public sealed partial class MainWindow : Window, IAppShell
 
     public void NavigateSettings(SettingsTab tab) => NavigateInternal(NavPage.Settings, true, tab);
 
+    private void NavigateClipboardSettings()
+    {
+        NavigateSettings(SettingsTab.General);
+        ((SettingsPage)_pages[NavPage.Settings]).ShowClipboardSettings();
+    }
+
     private void NavigateInternal(NavPage page, bool recordHistory, SettingsTab? tab = null)
     {
         var destination = tab ?? _settingsTab;
@@ -1823,11 +1829,11 @@ public sealed partial class MainWindow : Window, IAppShell
         var rows = new (string Keys, string Desc)[]
         {
             ("Ctrl + 1 ~ 6", "快速切换 剪贴板 / 键鼠共享 / 远程控制 / 局域网传输 / 设备 / 设置"),
-            (HistoryHotkeyEnabled && _historyHotkeyRegistered ? HistoryHotkeyLabel : "可设置", "全局打开剪贴板历史弹窗（设置 → 通用 → 常用工具）"),
+            (HistoryHotkeyEnabled && _historyHotkeyRegistered ? HistoryHotkeyLabel : "可设置", "全局打开剪贴板历史弹窗（设置 → 通用 → 剪贴板）"),
             ("Alt + ← / →", "后退或前进，也可在设置分类间切换"),
             ("Alt + M", "在远程窗口打开控制菜单"),
             ("Alt + Enter", "在远程窗口切换全屏"),
-            ("Ctrl + F", "在剪贴板页面快速聚焦搜索框"),
+            ("Ctrl + F", "聚焦剪贴板或通用设置的搜索框"),
             ("Space", "快速预览选中的剪贴板文字或原比例图片"),
             ("Ctrl + Alt + F11", "全局切换将本机键鼠共享到 Mac"),
             ("Ctrl + Alt + Esc", "紧急退出键鼠共享，立即交还本机控制权"),
@@ -1918,6 +1924,10 @@ public sealed partial class MainWindow : Window, IAppShell
                     {
                         cp.FocusSearch();
                         e.Handled = true;
+                    }
+                    else if (_currentPage == NavPage.Settings && _settingsTab == SettingsTab.General)
+                    {
+                        e.Handled = ((SettingsPage)_pages[NavPage.Settings]).FocusSearch();
                     }
                     return;
                 case VirtualKey.A:

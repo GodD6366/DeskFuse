@@ -32,6 +32,8 @@ try {
             $window = [System.Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
             $settings = Find-Control $window 'NavSettings'
             $settings.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            $files = Find-Control $window 'SettingsGroupFiles'
+            $files.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
             $shelf = Find-Control $window 'FileShelfEnabled'
             $toggle = $shelf.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
             if ($toggle.Current.ToggleState.ToString() -ne $expected) { throw "Expected toggle: $expected" }

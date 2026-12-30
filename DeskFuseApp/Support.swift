@@ -85,7 +85,7 @@ enum DeskFuseSupport {
         }
     }
 
-    static func exportDiagnostics() {
+    static func exportDiagnostics(fileDragOnly: Bool = false) {
         guard !exportInFlight else { return }
         exportInFlight = true
         let panel = NSSavePanel()
@@ -93,7 +93,7 @@ enum DeskFuseSupport {
         panel.message = "按时间范围导出日志和诊断摘要。选择「仅跨屏文件拖动」可单独导出拖动记录和相关状态。"
         let range = NSPopUpButton(frame: .zero, pullsDown: false)
         range.addItems(withTitles: LogRange.allCases.map(\.rawValue))
-        range.selectItem(withTitle: LogRange.thirty.rawValue)
+        range.selectItem(withTitle: (fileDragOnly ? LogRange.fileDrag : .thirty).rawValue)
         range.setAccessibilityLabel("日志范围")
         let accessory = NSStackView(views: [NSTextField(labelWithString: "日志范围"), range])
         accessory.orientation = .horizontal

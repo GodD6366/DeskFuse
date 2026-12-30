@@ -128,7 +128,7 @@ public sealed partial class MainWindow
         if (CurrentState.HasTransferError)
             menu.Items.Add(MenuAction("传输失败 · 查看任务", () => Navigate(NavPage.Files)));
         if (ShortcutUnavailable)
-            menu.Items.Add(MenuAction("快捷键不可用 · 重新设置", () => NavigateSettings(SettingsTab.General)));
+            menu.Items.Add(MenuAction("快捷键不可用 · 重新设置", NavigateClipboardSettings));
         if (_updateSnapshot.Phase == WindowsUpdatePhase.Failed)
             menu.Items.Add(MenuAction("更新失败 · 查看详情", () => NavigateSettings(SettingsTab.About)));
         menu.Items.Add(MenuAction("检查共享权限", () => NavigateSettings(SettingsTab.Permissions)));

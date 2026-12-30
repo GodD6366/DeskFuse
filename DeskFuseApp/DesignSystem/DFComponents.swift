@@ -1015,8 +1015,15 @@ struct DFSearchField: View {
 
     var body: some View {
         HStack(spacing: DFSpace.s) {
-            DFIcon(.search, size: 13)
-                .dfSecondaryText()
+            Button { focused = true } label: {
+                DFIcon(.search, size: 13)
+                    .dfSecondaryText()
+                    .frame(width: 24, height: 24)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .keyboardShortcut("f", modifiers: .command)
+            .accessibilityLabel(placeholder)
             TextField(placeholder, text: $text)
                 .textFieldStyle(.plain)
                 .font(DFType.body)

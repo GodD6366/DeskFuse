@@ -898,7 +898,7 @@ struct ScreenCanvasView: View {
     }
 
     /// The transfer channel and drag capability are independent of the optional file shelf.
-    private var fileDragHint: String {
+    static func fileDragHint(for model: DevicesModel) -> String {
         var online = model.onlineIncludedScreenSessions
         if let neighbor = model.temporaryHandoffNeighbor { online.append(neighbor) }
         if online.isEmpty {
@@ -944,7 +944,7 @@ struct ScreenCanvasView: View {
             } else {
                 HStack(spacing: DFSpace.xs + 2) {
                     DFIcon(.folder, size: 12).dfSecondaryText()
-                    Text(fileDragHint)
+                    Text(Self.fileDragHint(for: model))
                         .font(DFType.caption)
                         .dfSecondaryText()
                         .fixedSize(horizontal: false, vertical: true)

@@ -311,7 +311,7 @@ public sealed partial class MainWindow
                 OpenSettings = () =>
                 {
                     BringToFront();
-                    NavigateSettings(SettingsTab.General);
+                    NavigateClipboardSettings();
                 },
                 SetTheme = ApplyThemePreference,
                 GetTheme = () => _themePreference,

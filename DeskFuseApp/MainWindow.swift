@@ -131,23 +131,37 @@ final class MainWindowState: ObservableObject {
     private static let lastPageKey = "df.native.lastPage"
     @Published var page: NativePage {
         didSet {
-            if page != .settings { settingsFeatureTarget = nil }
+            if page != .settings {
+                settingsFeatureTarget = nil
+                settingsQuery = ""
+            }
             UserDefaults.standard.set(page.rawValue, forKey: Self.lastPageKey)
             recordNavigationIfNeeded()
         }
     }
     @Published var settingsCategory: NativeSettingsCategory = .general {
         didSet {
-            if settingsCategory != .general { settingsFeatureTarget = nil }
+            if settingsCategory != .general {
+                settingsFeatureTarget = nil
+                settingsQuery = ""
+            }
             if page == .settings {
                 recordNavigationIfNeeded()
             }
+        }
+    }
+    @Published var settingsQuery = ""
+    @Published var settingsTopic: SettingsTopic = .basics {
+        didSet {
+            settingsQuery = ""
+            if settingsTopic != .features { settingsFeatureTarget = nil }
         }
     }
     @Published private(set) var settingsFeatureTarget: NativeFeature?
 
     func openFeatureSettings(_ feature: NativeFeature) {
         settingsCategory = .general
+        settingsTopic = .features
         settingsFeatureTarget = feature
         page = .settings
     }
@@ -585,10 +599,10 @@ struct MainShellView: View {
                 let (model, automation) = state.workflows
                 WorkflowsPageView(runtime: runtime, model: model, automation: automation)
             case .settings:
-                SettingsPageView(runtime: runtime, category: state.settingsCategory,
-                                 featureTarget: state.settingsFeatureTarget,
+                SettingsPageView(runtime: runtime, category: $state.settingsCategory, topic: $state.settingsTopic,
+                                 generalQuery: $state.settingsQuery, featureTarget: state.settingsFeatureTarget,
                                  audioComponents: state.audioComponents,
-                                 openInputPage: { state.page = .input },
+                                 openPage: { state.page = $0 },
                                  openUpdateSheet: { state.updateSheetPresented = true })
             case .input, .files, .microphone, .mouse, .devices, .remoteControl:
                 DevicesGate(runtime: runtime, state: state) { devices in

@@ -242,7 +242,7 @@ private struct PointerTrailSettings: View {
     }
 
     var body: some View {
-        DFSection(padding: DFSpace.m) {
+        DFSection("鼠标轨迹", icon: .mouse, padding: DFSpace.m) {
             DFSettingRow(title: "指针尾迹", detail: detail) {
                 DFSegmented<PointerTrail.Mode>(
                     options: [(.off, "关闭"), (.gesture, "晃动时显示"), (.always, "始终显示")],
@@ -266,16 +266,15 @@ private struct PointerTrailSettings: View {
 struct PointerSettings: View {
     @ObservedObject var model: DevicesModel
     @ObservedObject var controls: PointerControls
-    var searching = false
+    let groups: Set<SettingsGroup>
 
     var body: some View {
-        SettingsDisclosure("跨屏与指针", icon: .mouse, summary: controls.locked ? "已锁定指针" : "指针尾迹、跨屏保护与快捷键",
-                           initiallyExpanded: searching) {
+        if groups.contains(.trail) {
             PointerTrailSettings(trail: controls.trail, inputEnabled: model.runtime?.preferences.isFeatureEnabled(.input) == true)
-            crossingSection
-            shortcutSection
-            inputSection
         }
+        if groups.contains(.crossing) { crossingSection }
+        if groups.contains(.input) { inputSection }
+        if groups.contains(.shortcuts) { shortcutSection }
     }
 
     private var crossingSection: some View {
