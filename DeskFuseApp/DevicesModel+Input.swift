@@ -1062,7 +1062,9 @@ extension DevicesModel {
             guard !stopping, operation == inputGeneration, !Task.isCancelled, !inputEmergencyPaused,
                   canConfigureInputLayout, connectionBlocks.isEmpty, controlSession == nil, receiveOwner == nil,
                   !sessions.contains(where: \.inputReleasePending), session.mainActive, session.inputAvailable else { return false }
-            if let fileDrag, !dragIsCurrent(fileDrag) { return false }
+            if let fileDrag {
+                guard dragIsCurrent(fileDrag), dragStillAtEdge(crossing: crossing, boundary: boundary) else { return false }
+            }
             guard let scene = handoffScene else { return true }
             let permissions = MacInputEnvironment.cached()
             guard freeHandoffEnabled, currentInputSceneKey == scene, isLocalDeskTarget(session),
@@ -1443,7 +1445,12 @@ extension DevicesModel {
                         profile = selected
                     }
                     try source.sendCaptured(event, profile: profile)
-                    if case .release(.button(0)) = event, fileDragSource.isActive { fileDragSource.buttonReleased() }
+                    if case .release(.button(0)) = event, fileDragSource.isActive, !fileDragSource.hasReleased {
+                        fileDragSource.buttonReleased()
+                        // Give the target its native mouse-up before another edge
+                        // crossing can end this lease, even within the same batch.
+                        boundaryEnteredAt = NativePairingClock.milliseconds
+                    }
                 }
             }
         } catch {
@@ -1478,18 +1485,50 @@ extension DevicesModel {
         })
     }
 
-    /// What the buttons/modifiers held at a crossing mean: nothing (ordinary crossing), a Finder file drag to carry
-    /// over, or something that must keep the pointer local.
-    func fileDragDecision(for session: DevicesPeerSession, sample: MacPointerMonitor.PointerSample) -> FileDragGate.Decision {
-        let modifiers = MacInputCapture.hasBlockingHeldControls(
-            modifierFlags: CGEventSource.flagsState(.hidSystemState), forwardsFn: session.inputAppleFnAvailable, buttonIsDown: { _ in false })
-        let buttons = Self.heldMouseButtons()
-        // Never reinterpret an old drag as a normal move, or a queued move as
-        // a drag that only began after the pointer had already reached the edge.
-        guard !buttons.isEmpty else { return modifiers || sample.leftDragPress != nil ? .blocked : .free }
-        guard sample.leftDragPress != nil, session.fileDragAvailable, !fileDragSource.isActive else { return .blocked }
-        let probe = FileDragPasteboard.probe(heldButtons: buttons, modifierHeld: modifiers, baseline: fileDragBaseline)
-        return FileDragGate.decide(probe, peerSupportsFileDrag: true)
+    /// A queued announcement may complete after the user has dragged back
+    /// into Finder. Never cancel that local drag or enter a different seam.
+    private func dragStillAtEdge(crossing: ScreenLayoutCrossing?, boundary: ScreenBoundary?) -> Bool {
+        guard let location = CGEvent(source: nil)?.location else { return false }
+        let point = InputAnchor(x: location.x, y: location.y)
+        if let crossing {
+            guard let layout = routingLayout, layout.localDisplay(containing: point)?.key == crossing.source,
+                  case let .cross(current) = layout.decision(
+                    active: crossing.source, previous: point, current: point, pointerIsClamped: true,
+                    unavailable: unavailableLayoutDisplays(layout), options: .init(localEdgeInset: 8, requiresOutwardMotion: false)
+                  ) else { return false }
+            return current.seam == crossing.seam
+        }
+        guard let boundary else { return false }
+        return boundary.shouldEnter(previous: boundary.local.center, current: point, otherLocalDisplays: [])
+    }
+
+    /// A drag sample can never fall back to an ordinary crossing with a held button.
+    private func beginBoundaryCrossing(to session: DevicesPeerSession, sample: MacPointerMonitor.PointerSample,
+                                       baseline: FileDragBaseline?, entry: InputAnchor, crossing: ScreenLayoutCrossing? = nil,
+                                       boundary: ScreenBoundary? = nil, displayID: String? = nil, permitPointer: () -> Bool) async {
+        let carry: FileDragSourceCoordinator.Carry?
+        if let press = sample.leftDragPress {
+            let layout = routingLayout
+            let scene = currentInputSceneKey
+            let forwardsFn = session.inputAppleFnAvailable
+            guard session.fileDragAvailable, !fileDragSource.isActive,
+                  Self.heldMouseButtons() == [FileDragGate.leftButton],
+                  !MacInputCapture.hasBlockingHeldControls(forwardsFn: forwardsFn, allowingButtons: [FileDragGate.leftButton]),
+                  let drag = await fileDragSource.carryAtEdge(sample.location, press: press, baseline: baseline),
+                  !Task.isCancelled, sharesLocalMouse, !inputEmergencyPaused, connectionBlocks.isEmpty,
+                  !inputControlling, !startingInput, session.fileDragAvailable, !fileDragSource.isActive,
+                  currentInputSceneKey == scene, routingLayout == layout, drag.isCurrent(forwardsFn: forwardsFn),
+                  dragStillAtEdge(crossing: crossing, boundary: boundary) else { return }
+            carry = drag
+        } else {
+            guard !MacInputCapture.hasBlockingHeldControls(forwardsFn: session.inputAppleFnAvailable),
+                  permitPointer() else { return }
+            carry = nil
+        }
+        guard prepareLocalCrossing(to: session) else { return }
+        boundaryCooldown = NativePairingClock.milliseconds + 1_000
+        await beginInputControl(session: session, entry: entry, boundary: boundary, crossing: crossing, displayID: displayID, fileDrag: carry)
+        if crossing != nil, !inputControlling { activeLayoutDisplay = nil }
     }
 
     private func stopBoundaryMonitor() {
@@ -1511,25 +1550,23 @@ extension DevicesModel {
 
     func startBoundaryMonitor() {
         boundaryMonitor?.cancel()
-        // Left-drag samples are needed so a Finder drag reaching the edge is seen; `fileDragDecision` still blocks every other drag.
-        fileDragBaseline.reset()
-        let nextPress = CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) &+ 1
-        fileDragBaseline.observe(anyButtonDown: !Self.heldMouseButtons().isEmpty, changeCount: FileDragPasteboard.board.changeCount)
         let pointer = MacPointerMonitor(includeLeftDrag: true)
         boundaryMonitor = Task { [weak self] in
             defer { pointer.stop() }
-            var baselinePress = nextPress
+            var baselinePress: UInt32?
+            var baseline = FileDragBaseline()
             for await sample in pointer.samples {
                 guard let self else { return }
                 guard self.sharesLocalMouse, !Task.isCancelled else { return }
                 if sample.buttonChanged {
-                    baselinePress = sample.leftDragPress ?? (CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) &+ 1)
-                    self.fileDragBaseline.observe(anyButtonDown: false, changeCount: FileDragPasteboard.board.changeCount)
+                    // Only an observed down can bind the named board to this
+                    // press. Coalesced events must use the native session.
+                    baselinePress = sample.leftDragPress
+                    if baselinePress != nil {
+                        baseline.observe(anyButtonDown: false, changeCount: FileDragPasteboard.board.changeCount)
+                    }
                     continue
                 }
-                // The newest-only feed may skip an entire up/down pair. A window
-                // drag must never inherit files from the previous press.
-                if let press = sample.leftDragPress, press != baselinePress { continue }
                 let permissions = MacInputEnvironment.cached()
                 guard permissions.accessibilityTrusted, permissions.listenAccess else {
                     self.setScreenCrossing(false)
@@ -1551,6 +1588,7 @@ extension DevicesModel {
                     deltaY: sample.deltaY
                 )
                 self.boundaryPoint = current
+                let pressBaseline = baselinePress == sample.leftDragPress ? baseline : nil
                 if let layout = self.routingLayout {
                     guard self.routingLayoutScene == self.currentInputSceneKey,
                           let previous, let localDisplay = layout.localDisplay(containing: current),
@@ -1559,16 +1597,11 @@ extension DevicesModel {
                             pointerIsClamped: true, unavailable: self.unavailableLayoutDisplays(layout)
                           ), crossing.intent == .enterRemote || crossing.intent == .switchRemote,
                           let target = self.sessionForFingerprint(crossing.target.deviceFingerprint) else { continue }
-                    let held = self.fileDragDecision(for: target, sample: sample)
-                    guard held != .blocked, held == .fileDrag || self.pointerControls.permit(
-                        crossing, in: layout, point: current, dx: current.x - previous.x, dy: current.y - previous.y
-                    ) else { continue }
-                    let carry = held == .fileDrag ? FileDragSourceCoordinator.carryFromPasteboard(press: sample.leftDragPress) : nil
-                    if held == .fileDrag, carry == nil { DFLog.info("filedrag", "carry unavailable (pasteboard unreadable or selection cannot travel)"); continue }
-                    guard self.prepareLocalCrossing(to: target) else { continue }
-                    self.boundaryCooldown = NativePairingClock.milliseconds + 1_000
-                    await self.beginInputControl(session: target, entry: crossing.entry, crossing: crossing, fileDrag: carry)
-                    if !self.inputControlling { self.activeLayoutDisplay = nil }
+                    await self.beginBoundaryCrossing(to: target, sample: sample, baseline: pressBaseline,
+                                                     entry: crossing.entry, crossing: crossing) {
+                        self.pointerControls.permit(crossing, in: layout, point: current,
+                                                    dx: current.x - previous.x, dy: current.y - previous.y)
+                    }
                     continue
                 }
                 // Without a composed layout, only the already elected controller has a legacy seam.
@@ -1581,15 +1614,12 @@ extension DevicesModel {
                 let boundary = ScreenBoundary(local: local.bounds, remote: remote.bounds, side: session.remoteScreenSide)
                 let others = self.inputLocalDisplays.filter { $0.id != local.id }.map(\.bounds)
                 guard let previous, boundary.shouldEnter(previous: previous, current: current, otherLocalDisplays: others) else { continue }
-                let held = self.fileDragDecision(for: session, sample: sample)
-                guard held != .blocked, let edge = ScreenLayoutEdge(rawValue: boundary.side.rawValue),
-                      held == .fileDrag || self.pointerControls.permit(edge, bounds: local.bounds, point: current,
-                                                                      dx: current.x - previous.x, dy: current.y - previous.y, local: true) else { continue }
-                let carry = held == .fileDrag ? FileDragSourceCoordinator.carryFromPasteboard(press: sample.leftDragPress) : nil
-                if held == .fileDrag, carry == nil { DFLog.info("filedrag", "carry unavailable (pasteboard unreadable or selection cannot travel)"); continue }
-                guard self.prepareLocalCrossing(to: session) else { continue }
-                self.boundaryCooldown = NativePairingClock.milliseconds + 1_000
-                await self.beginInputControl(session: session, entry: boundary.remoteEntry(from: current), boundary: boundary, displayID: remote.id, fileDrag: carry)
+                guard let edge = ScreenLayoutEdge(rawValue: boundary.side.rawValue) else { continue }
+                await self.beginBoundaryCrossing(to: session, sample: sample, baseline: pressBaseline,
+                                                 entry: boundary.remoteEntry(from: current), boundary: boundary, displayID: remote.id) {
+                    self.pointerControls.permit(edge, bounds: local.bounds, point: current,
+                                                dx: current.x - previous.x, dy: current.y - previous.y, local: true)
+                }
             }
             guard let self, !self.stopping, !Task.isCancelled else { return }
             try? await Task.sleep(for: .milliseconds(250))

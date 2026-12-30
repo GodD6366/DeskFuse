@@ -12,8 +12,18 @@ public enum FileDragPasteboard {
     }
 
     public static func fileURLs(_ pasteboard: NSPasteboard = board) -> [URL] {
-        let objects = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-        return objects.map(\.standardizedFileURL)
+        let objects = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [NSURL] ?? []
+        let items = pasteboard.pasteboardItems ?? []
+        let files = items.filter { $0.types.contains(.fileURL) }
+        if files.count > objects.count {
+            // Never silently transfer only part of a multi-selection.
+            let urls = files.compactMap { item -> URL? in
+                guard let raw = item.string(forType: .fileURL), let url = URL(string: raw), url.isFileURL else { return nil }
+                return url.standardizedFileURL
+            }
+            return urls.count == files.count ? urls : []
+        }
+        return objects.map { ($0 as URL).standardizedFileURL }
     }
 
     public static func probe(heldButtons: Set<UInt32>, modifierHeld: Bool, baseline: FileDragBaseline,

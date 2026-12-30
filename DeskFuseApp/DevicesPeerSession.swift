@@ -1510,9 +1510,18 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             let dragTarget = FileDragTargetCoordinator()
             dragTarget.attach(files)
             dragTarget.onDismiss = { [weak self] leaseID in self?.inputTarget?.cancelUnreleasedDrag(leaseID: leaseID) }
-            dragTarget.isAllowed = { [weak self] in
-                guard let self else { return false }
-                return self.coordinator?.inputEmergencyPaused == false && self.fileDragAvailable && self.inputReceiving && self.receiveFiles
+            dragTarget.isAllowed = { [weak self, weak files, weak dragTarget] in
+                guard let self, self.transfer === files, let coordinator = self.coordinator,
+                      !coordinator.inputEmergencyPaused, coordinator.connectionBlocks.isEmpty,
+                      self.fileDragAvailable, self.receiveFiles else { return false }
+                if self.inputReceiving { return true }
+                // Switching to the local mouse after Finder accepted a drop
+                // revokes the input role, but not this drag's pending file offer.
+                guard dragTarget?.hasAcceptedDrop == true, coordinator.freeHandoffEnabled,
+                      case .activeController = coordinator.inputRoleState,
+                      coordinator.inputEnvironment?.receiverPausedByUser == false,
+                      self.runtime?.preferences.isFeatureEnabled(.input) == true else { return false }
+                return coordinator.isPeerIncludedInScreenLayout(self.id.fingerprint)
             }
             // `dragEnd` means "the other side is done" in both directions: route by which role this drag has here.
             files.onDragEnd = { [weak self] dragID, reason in
@@ -1769,7 +1778,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
 
     var isReceivingFileDrag: Bool { fileDragTarget?.isActive == true }
     var fileDragAvailable: Bool {
-        main?.fileDragAvailable == true && transfer != nil && mainActive &&
+        main?.fileDragAvailable == true && transfer?.isStopped == false && mainActive &&
             inputPeerLinkLocality != .remoteTunnel && coordinator?.inputEnvironment?.sameDeskPeers.contains(id.fingerprint) == true
     }
 

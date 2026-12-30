@@ -309,9 +309,17 @@ public final class TransferConnection {
     public func receive(_ message: TransferControlMessage) throws {
         // Preserve ordering with the immediately following InputLease request,
         // even if the file worker is busy preparing a different snapshot.
-        if case let .dragBegin(summary) = message, !isStopped {
-            onDragBegin(summary)
-            return
+        if !isStopped {
+            switch message {
+            case let .dragBegin(summary):
+                onDragBegin(summary)
+                return
+            case let .dragEnd(dragID, reason):
+                // Don't leave a cancelled drag armed ahead of the next begin.
+                onDragEnd(dragID, reason)
+                return
+            default: break
+            }
         }
         if case let .shelfParticipation(enabled) = message {
             if !enabled { remoteShelf = false; shelfEpoch &+= 1; remoteShelfRevocations &+= 1 }
@@ -861,9 +869,11 @@ public final class TransferConnection {
                 var item = IncomingTransfer(manifest: manifest, isOffered: true)
                 item.dragID = dragID
                 items.append(item)
+                // Cancellation during the receipt must be able to release this
+                // item. The actual pull stays queued behind the receipt.
+                onDragOffer(dragID, id)
             }
             try await control(.receipt(transferID: id, manifestHash: manifest.sha256, status: status))
-            if status == .accepted { onDragOffer(dragID, id) }
         case let .dragEnd(dragID, reason):
             onDragEnd(dragID, reason)
         case let .receipt(id, hash, status):
