@@ -24,10 +24,16 @@ final class PointerTrail: ObservableObject {
         didSet { UserDefaults.standard.set(duration, forKey: "pointerTrailMs") }
     }
 
+    private static let shakeWindow: TimeInterval = 0.66
+    private static let maxStrokeTime: TimeInterval = 0.16
+    private static let minimumStroke: CGFloat = 48
+    private static let requiredStrokes = 3 * 2
+
     private var enabled = false
     private var sampling: Task<Void, Never>?
     private var samples: [TrailPoint] = []
     private var overlays: [NSScreen: NSPanel] = [:]
+    private var lastPoll: TimeInterval = 0
     private var visibleUntil: TimeInterval = 0
 
     func setEnabled(_ allowed: Bool) {
@@ -59,6 +65,7 @@ final class PointerTrail: ObservableObject {
 
     private func sample() -> Bool {
         let now = ProcessInfo.processInfo.systemUptime
+        defer { lastPoll = now }
         let point = NSEvent.mouseLocation
         if NSEvent.pressedMouseButtons != 0 || !MacInputCapture.systemCursorVisible {
             if !samples.isEmpty || !overlays.isEmpty { clear() }
@@ -66,21 +73,27 @@ final class PointerTrail: ObservableObject {
         }
         // A cursor warp or a long scheduling gap must not draw a line through the desktop.
         if let previous = samples.last, previous.position != point {
-            if hypot(point.x - previous.position.x, point.y - previous.position.y) > 460 {
+            if (mode == .gesture && now - lastPoll > 0.13) ||
+                hypot(point.x - previous.position.x, point.y - previous.position.y) > 460 {
                 clear()
             } else if now - previous.time > 0.15 {
+                // Start a fresh gesture at the last observed stationary position.
+                visibleUntil = 0
                 samples.removeAll(keepingCapacity: true)
+                if mode == .gesture {
+                    samples.append(TrailPoint(position: previous.position, time: lastPoll))
+                }
             }
         }
         let lifetime = Double(duration) / 1000
         if samples.last?.position != point {
             samples.append(TrailPoint(position: point, time: now))
-            if mode == .gesture, now >= visibleUntil, recognizesGesture(since: now - 0.66) {
+            if mode == .gesture, now >= visibleUntil, recognizesShake() {
                 visibleUntil = now + 2
             }
         }
         let lastTime = samples.last?.time
-        samples.removeAll { now - $0.time > max(0.66, lifetime) && $0.time != lastTime }
+        samples.removeAll { now - $0.time > max(Self.shakeWindow, lifetime) && $0.time != lastTime }
 
         if mode == .always || now < visibleUntil {
             let live = samples.drop { now - $0.time >= lifetime }
@@ -97,46 +110,60 @@ final class PointerTrail: ObservableObject {
         return samples.count > 1
     }
 
-    /// Require deliberate back-and-forth travel or a nearly complete turn.
-    /// Accumulate short movements before checking direction to ignore jitter.
-    private func recognizesGesture(since cutoff: TimeInterval) -> Bool {
-        let recent = samples.drop { $0.time < cutoff }
-        guard recent.count >= 5, let first = recent.first else { return false }
-        var anchor = first.position
-        var horizontal = anchor.x, vertical = anchor.y
-        var xDirection = 0, yDirection = 0, xTurns = 0, yTurns = 0
-        var lastAngle: CGFloat?
-        var turn: CGFloat = 0
-        var travel: CGFloat = 0
-        for sample in recent.dropFirst() {
-            let p = sample.position
-            if abs(p.x - horizontal) >= 24 {
-                let direction = p.x > horizontal ? 1 : -1
-                if xDirection == -direction { xTurns += 1 }
-                xDirection = direction
-                horizontal = p.x
-            }
-            if abs(p.y - vertical) >= 24 {
-                let direction = p.y > vertical ? 1 : -1
-                if yDirection == -direction { yTurns += 1 }
-                yDirection = direction
-                vertical = p.y
-            }
-            if xTurns >= 3 || yTurns >= 3 { return true }
-            let dx = p.x - anchor.x, dy = p.y - anchor.y
-            let distance = hypot(dx, dy)
-            guard distance >= 8 else { continue }
-            let angle = atan2(dy, dx)
-            if let lastAngle {
-                let delta = atan2(sin(angle - lastAngle), cos(angle - lastAngle))
-                if abs(delta) > .pi * 0.65 { turn = 0; travel = 0 }
-                else { turn += delta }
-            }
-            travel += distance
-            lastAngle = angle
-            anchor = p
+    /// Scan back from the cursor so unrelated movement before a shake is ignored.
+    /// A single axis accepts diagonal shakes without counting turns around a circle.
+    private func recognizesShake() -> Bool {
+        guard samples.count > Self.requiredStrokes, let end = samples.last else { return false }
+        var axis: CGPoint?
+        var previous = end.position
+        var pathLength: CGFloat = 0
+        var axialTravel: CGFloat = 0
+        var start = (offset: CGFloat.zero, time: end.time)
+        var peak = start
+        var commonLow = -CGFloat.infinity, commonHigh = CGFloat.infinity
+        var strokes = 0
+
+        func finishStroke() {
+            axialTravel += abs(peak.offset - start.offset)
+            commonLow = max(commonLow, min(start.offset, peak.offset))
+            commonHigh = min(commonHigh, max(start.offset, peak.offset))
         }
-        return abs(turn) > .pi * 1.55 && travel >= 140
+
+        for sample in samples.dropLast().reversed() {
+            guard end.time - sample.time <= Self.shakeWindow else { break }
+            let point = sample.position
+            pathLength += hypot(point.x - previous.x, point.y - previous.y)
+            previous = point
+            let dx = point.x - end.position.x, dy = point.y - end.position.y
+            let offset: CGFloat
+            if let axis {
+                offset = dx * axis.x + dy * axis.y
+            } else {
+                let distance = hypot(dx, dy)
+                guard distance >= Self.minimumStroke else { continue }
+                axis = CGPoint(x: dx / distance, y: dy / distance)
+                offset = distance
+            }
+
+            let delta = offset - peak.offset
+            if delta * (peak.offset - start.offset) <= 0 {
+                // Ignore jitter until the pointer has traveled back a full stroke.
+                guard abs(delta) >= Self.minimumStroke else { continue }
+                if strokes > 0 {
+                    finishStroke()
+                    start = peak
+                }
+                strokes += 1
+            }
+            peak = (offset, sample.time)
+            guard start.time - peak.time <= Self.maxStrokeTime else { return false }
+            if strokes == Self.requiredStrokes {
+                // Every stroke must cross the same band, with little sideways travel.
+                finishStroke()
+                return axialTravel >= pathLength * 0.85 && commonHigh - commonLow >= Self.minimumStroke / 2
+            }
+        }
+        return false
     }
 
     private func render(_ points: ArraySlice<TrailPoint>, now: TimeInterval, lifetime: TimeInterval, fade: CGFloat) {

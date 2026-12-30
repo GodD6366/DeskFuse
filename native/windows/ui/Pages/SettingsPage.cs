@@ -268,7 +268,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         }));
 
         if (Matches("剪贴板历史 收集 内容 搜索 识别 图片 文字 OCR 容量 大小 保留 天数 清理")) BuildHistory();
-        if (Matches("键鼠共享 跨屏与指针 跨屏保护 设备切换 键鼠输入 指针尾迹 尾迹时长 鼠标轨迹 鼠标晃动轨迹 晃动 画圈 拖尾 毫秒 全屏防误触 游戏 演示 边缘 角落保护 跨屏阻力 频率 速度 快捷键 跳转 锁定 鼠标 交换 Windows Ctrl 键盘")) BuildPointerControls();
+        if (Matches("键鼠共享 跨屏与指针 跨屏保护 设备切换 键鼠输入 指针尾迹 尾迹时长 鼠标轨迹 鼠标晃动轨迹 快速晃动 来回晃动 拖尾 毫秒 全屏防误触 游戏 演示 边缘 角落保护 跨屏阻力 频率 速度 快捷键 跳转 锁定 鼠标 交换 Windows Ctrl 键盘")) BuildPointerControls();
         var roleSummary = _state.FreeHandoff ? HandoffSummary() : _state.InputRoleState switch
         {
             "activeController" => "当前为主控端（边缘跨屏" + (_state.ScreenCrossingEnabled ? "已开启" : "已暂停") + "）",
@@ -372,7 +372,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         trail.SelectionChanged += (_, _) => SaveTrail();
         duration.SelectionChanged += (_, _) => SaveTrail();
         var trailSettings = new StackPanel();
-        trailSettings.Children.Add(MakeSettingRow("指针尾迹", "选择「晃动时显示」后，快速晃动或画圈即可显示约 2 秒。拖动时隐藏。", trail));
+        trailSettings.Children.Add(MakeSettingRow("指针尾迹", "快速连续晃动 3 个来回后显示约 2 秒。拖动时隐藏。", trail));
         trailSettings.Children.Add(durationRow);
         var controls = MakeRows(new UIElement[] {
             trailSettings,

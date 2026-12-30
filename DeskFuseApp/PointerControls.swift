@@ -236,7 +236,7 @@ private struct PointerTrailSettings: View {
         guard inputEnabled else { return "在「功能管理」中开启键鼠共享后生效。" }
         switch trail.mode {
         case .off: return "移动鼠标时不显示轨迹。"
-        case .gesture: return "快速晃动或画圈后显示约 2 秒。拖动时隐藏。"
+        case .gesture: return "快速连续晃动 3 个来回后显示约 2 秒。拖动时隐藏。"
         case .always: return "移动时持续显示，拖动时隐藏。"
         }
     }

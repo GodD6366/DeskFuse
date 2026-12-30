@@ -133,9 +133,10 @@ internal sealed class PointerTrail : IDisposable
                 }
                 else if (now - last.Time > 150)
                 {
-                    // The cursor stood still. Restart the line at its old position
-                    // without joining an expired stroke to the next one.
+                    // Discard the old gesture, keeping only the stationary
+                    // position observed on the last uninterrupted poll.
                     _points.Clear();
+                    _visibleUntil = 0;
                     _points.Add(last with { Time = now - gap });
                 }
             }
@@ -173,42 +174,62 @@ internal sealed class PointerTrail : IDisposable
 
     private bool IsGesture(long now)
     {
-        if (_points.Count < 5) return false;
+        const int requiredStrokes = 6;
+        if (_points.Count <= requiredStrokes) return false;
         var end = _points[^1];
-        int minX = end.X, maxX = end.X, minY = end.Y, maxY = end.Y;
-        float area2 = 0, travel = 0;
-        int anchorX = end.X, anchorY = end.Y, dirX = 0, dirY = 0, turnsX = 0, turnsY = 0;
-        // Try every suffix ending at the cursor. The approach to the gesture
-        // must not distort its bounding box or its enclosed area.
+        double minimum = 48 * _scale;
+        double axisX = 0, axisY = 0, start = 0, extreme = 0, travel = 0, projected = 0;
+        double low = double.NegativeInfinity, high = double.PositiveInfinity;
+        long startTime = end.Time, extremeTime = end.Time;
+        int direction = 0, strokes = 0;
+
+        void FinishStroke()
+        {
+            projected += Math.Abs(extreme - start);
+            low = Math.Max(low, Math.Min(start, extreme));
+            high = Math.Min(high, Math.Max(start, extreme));
+        }
+
+        // Work backwards so the approach to a shake doesn't set its axis.
         for (int i = _points.Count - 2; i >= 0 && now - _points[i].Time <= GestureMs; --i)
         {
             var p = _points[i];
-            var q = _points[i + 1];
-            minX = Math.Min(minX, p.X); maxX = Math.Max(maxX, p.X);
-            minY = Math.Min(minY, p.Y); maxY = Math.Max(maxY, p.Y);
-            travel += MathF.Sqrt(DistanceSquared(p, q));
-            area2 += (p.X - end.X) * (float)(q.Y - end.Y) - (q.X - end.X) * (float)(p.Y - end.Y);
-            CountTurn(p.X, ref anchorX, ref dirX, ref turnsX);
-            CountTurn(p.Y, ref anchorY, ref dirY, ref turnsY);
-            if (Math.Max(turnsX, turnsY) >= 3) return true;
-            if (travel < 140 * _scale || _points.Count - i < 5) continue;
-            float width = maxX - minX, height = maxY - minY;
-            float span = Math.Max(width, height);
-            if (Math.Min(width, height) >= 32 * _scale && DistanceSquared(p, end) < 0.36f * span * span &&
-                Math.Abs(area2) >= width * height) return true;
+            travel += Math.Sqrt(DistanceSquared(p, _points[i + 1]));
+            double dx = p.X - end.X, dy = p.Y - end.Y;
+            if (direction == 0)
+            {
+                double distance = Math.Sqrt(dx * dx + dy * dy);
+                if (distance < minimum) continue;
+                axisX = dx / distance;
+                axisY = dy / distance;
+                extreme = distance;
+                direction = 1;
+                strokes = 1;
+            }
+            else
+            {
+                double position = dx * axisX + dy * axisY;
+                double delta = (position - extreme) * direction;
+                if (delta <= -minimum)
+                {
+                    FinishStroke();
+                    start = extreme;
+                    startTime = extremeTime;
+                    direction = -direction;
+                    strokes++;
+                }
+                else if (delta <= 0) continue;
+                extreme = position;
+            }
+            extremeTime = p.Time;
+            if (startTime - extremeTime > 160) return false;
+            if (strokes == requiredStrokes)
+            {
+                FinishStroke();
+                return projected >= 0.85 * travel && high - low >= minimum / 2;
+            }
         }
         return false;
-    }
-
-    private void CountTurn(int value, ref int extreme, ref int direction, ref int turns)
-    {
-        int delta = value - extreme;
-        int sign = Math.Sign(delta);
-        if (sign == direction) { extreme = value; return; }
-        if (Math.Abs(delta) < 24 * _scale) return;
-        if (direction != 0) turns++;
-        direction = sign;
-        extreme = value;
     }
 
     public void Dispose()
