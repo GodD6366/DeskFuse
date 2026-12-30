@@ -209,7 +209,8 @@ final class FileDragTargetCoordinator: NSObject {
         guard let panel, view.window === panel else { return }
         DFLog.info("filedrag", "target session ended operation=\(operation.rawValue)")
         sessionActive = false
-        run(.sessionEnded(accepted: operation.contains(.copy), now: NativePairingClock.milliseconds))
+        let accepted = !operation.intersection(FileDragHostView.copyOperations).isEmpty
+        run(.sessionEnded(accepted: accepted, now: NativePairingClock.milliseconds))
     }
 
     fileprivate func promiseRequested(index: Int, url: URL, completion: @escaping @Sendable (Error?) -> Void) {
@@ -439,7 +440,8 @@ private final class FileDragHostView: NSView, NSDraggingSource {
     override func mouseDown(with event: NSEvent) { coordinator?.startDrag(in: self, event: event) }
 
     // NSDraggingSource
-    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation { .copy }
+    static let copyOperations: NSDragOperation = [.copy, .generic]
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation { Self.copyOperations }
     func ignoreModifierKeys(for session: NSDraggingSession) -> Bool { true }
     func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) {
         coordinator?.sessionBegan(in: self, at: screenPoint)

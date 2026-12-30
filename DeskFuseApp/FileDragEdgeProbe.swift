@@ -63,7 +63,9 @@ struct FileDragEdge {
 final class FileDragEdgeProbe: NSView {
     private let press: UInt32
     private let edge: FileDragEdge
-    private var sessionBoard: (board: NSPasteboard, generation: Int)?
+    private(set) var receivedNativeEvent = false
+    private var selectedSequence: Int?
+    private var sessionBoard: (sequence: Int, board: NSPasteboard, generation: Int)?
 
     init(edge: FileDragEdge, press: UInt32) {
         self.edge = edge
@@ -78,13 +80,17 @@ final class FileDragEdgeProbe: NSView {
     override var mouseDownCanMoveWindow: Bool { false }
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
-        guard currentPress, sender.draggingSourceOperationMask.contains(.copy) else {
+        receivedNativeEvent = true
+        let mask = sender.draggingSourceOperationMask
+        // Generic lets the destination define its operation. We only make a
+        // copy, never accept a move/link-only source or commit a local drop.
+        guard currentPress, !mask.intersection([.copy, .generic]).isEmpty else {
             sessionBoard = nil
             return []
         }
         let board = sender.draggingPasteboard
-        sessionBoard = (board, board.changeCount)
-        return .copy
+        sessionBoard = (sender.draggingSequenceNumber, board, board.changeCount)
+        return mask.contains(.copy) ? .copy : .generic
     }
 
     override func draggingUpdated(_ sender: any NSDraggingInfo) -> NSDragOperation {
@@ -97,6 +103,12 @@ final class FileDragEdgeProbe: NSView {
     private var currentPress: Bool {
         CGEventSource.buttonState(.hidSystemState, button: .left) &&
             CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) == press
+    }
+
+    var sessionIsCurrent: Bool {
+        if !receivedNativeEvent { return true }
+        guard let sessionBoard, sessionBoard.board.changeCount == sessionBoard.generation else { return false }
+        return selectedSequence == nil || sessionBoard.sequence == selectedSequence
     }
 
     func show() -> NSPanel {
@@ -135,20 +147,47 @@ final class FileDragEdgeProbe: NSView {
         return false
     }
 
-    func read(reportFailure: Bool) async throws -> FileDragSourceCoordinator.Carry? {
-        let deadline = NativePairingClock.milliseconds + 350
+    func read(baseline: FileDragBaseline?, reportFailure: Bool,
+              verify: @MainActor (FileDragSourceCoordinator.Carry) async throws -> Bool) async throws -> FileDragSourceCoordinator.Carry? {
+        let start = NativePairingClock.milliseconds
         var unreadableFiles = false
+        var boardError: (any Error)?
         while !Task.isCancelled, currentPress, edge.containsPointer(inset: 8) {
-            if let (board, generation) = sessionBoard, generation == board.changeCount {
+            if let (sequence, board, generation) = sessionBoard, generation == board.changeCount {
                 if let carry = try FileDragSourceCoordinator.carryFromPasteboard(press: press, board: board) {
+                    guard try await verify(carry), sessionBoard?.sequence == sequence,
+                          sessionBoard?.generation == generation else { return nil }
+                    selectedSequence = sequence
                     DFLog.info("filedrag", "source native drag detected")
                     return carry
                 }
                 unreadableFiles = FileDragPasteboard.hasFileURLs(board)
+            } else if !receivedNativeEvent, boardError == nil, let baseline,
+                      NativePairingClock.milliseconds >= start + 15,
+                      FileDragPasteboard.board.changeCount != baseline.changeCount {
+                // Finder may publish after the first edge sample. Never let a
+                // named board override an explicit rejection or a native exit.
+                let probe = FileDragPasteboard.probe(heldButtons: [FileDragGate.leftButton], modifierHeld: false, baseline: baseline)
+                if FileDragGate.decide(probe, peerSupportsFileDrag: true) == .fileDrag {
+                    do {
+                        if let carry = try FileDragSourceCoordinator.carryFromPasteboard(press: press),
+                           try await verify(carry), !receivedNativeEvent {
+                            DFLog.info("filedrag", "source fresh drag pasteboard detected")
+                            return carry
+                        }
+                    } catch {
+                        // A native session may carry an additional file grant.
+                        boardError = error
+                    }
+                    // File access can take longer than the probe deadline.
+                    // Always process a native arrival during that await once.
+                    if sessionBoard != nil { continue }
+                }
             }
-            guard NativePairingClock.milliseconds < deadline else {
+            guard NativePairingClock.milliseconds < start + 350 else {
+                if !receivedNativeEvent, let boardError { throw boardError }
                 if reportFailure {
-                    DFLog.info("filedrag", "source probe timeout entered=\(sessionBoard != nil) fileURLs=\(unreadableFiles)")
+                    DFLog.info("filedrag", "source probe timeout entered=\(receivedNativeEvent) allowed=\(sessionBoard != nil) fileURLs=\(unreadableFiles)")
                 }
                 if reportFailure, unreadableFiles {
                     FileDragToast.show("无法读取所选文件。一次最多拖动 \(FileDragSummary.maximumItems) 项，不支持符号链接。")

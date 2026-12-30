@@ -34,11 +34,14 @@ public final class MacPointerMonitor: Sendable {
         let continuation: AsyncStream<CGPoint>.Continuation
         let sampleContinuation: AsyncStream<PointerSample>.Continuation
         var tap: CFMachPort?
+        let onLeftPress: (@MainActor @Sendable (UInt32) -> Void)?
         var leftPress = CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown)
         init(
             _ continuation: AsyncStream<CGPoint>.Continuation,
-            _ sampleContinuation: AsyncStream<PointerSample>.Continuation
+            _ sampleContinuation: AsyncStream<PointerSample>.Continuation,
+            onLeftPress: (@MainActor @Sendable (UInt32) -> Void)?
         ) {
+            self.onLeftPress = onLeftPress
             self.continuation = continuation
             self.sampleContinuation = sampleContinuation
         }
@@ -47,7 +50,9 @@ public final class MacPointerMonitor: Sendable {
     /// `includeLeftDrag`: also report motion while the left button is down. A Finder file drag moves the pointer as
     /// `leftMouseDragged` events, so edge crossing for a carried drag can only be seen with this on. Callers still
     /// gate the crossing itself (`FileDragGate`), so ordinary window drags and selections never cross.
-    public init(includeLeftDrag: Bool = false) {
+    /// Deliver the press independently of the coalesced motion stream. A fast
+    /// drag can replace the down sample before the main actor consumes it.
+    public init(includeLeftDrag: Bool = false, onLeftPress: (@MainActor @Sendable (UInt32) -> Void)? = nil) {
         let (stream, continuation) = AsyncStream.makeStream(of: CGPoint.self, bufferingPolicy: .bufferingNewest(1))
         let (sampleStream, sampleContinuation) = AsyncStream.makeStream(of: PointerSample.self, bufferingPolicy: .bufferingNewest(1))
         locations = stream
@@ -58,7 +63,7 @@ public final class MacPointerMonitor: Sendable {
                 continuation.finish()
                 sampleContinuation.finish()
             }
-            let context = Context(continuation, sampleContinuation)
+            let context = Context(continuation, sampleContinuation, onLeftPress: onLeftPress)
             guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
                                               eventsOfInterest: CGEventMask(1) << CGEventType.mouseMoved.rawValue
                                                 | (includeLeftDrag ? (CGEventMask(1) << CGEventType.leftMouseDragged.rawValue)
@@ -77,7 +82,11 @@ public final class MacPointerMonitor: Sendable {
                     let dx = event.getDoubleValueField(.mouseEventDeltaX)
                     let dy = event.getDoubleValueField(.mouseEventDeltaY)
                     if type == .leftMouseDown {
-                        context.leftPress = CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown)
+                        let press = CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown)
+                        context.leftPress = press
+                        if let onLeftPress = context.onLeftPress {
+                            DispatchQueue.main.async { onLeftPress(press) }
+                        }
                     }
                     context.continuation.yield(location)
                     context.sampleContinuation.yield(PointerSample(location: location, deltaX: dx, deltaY: dy,

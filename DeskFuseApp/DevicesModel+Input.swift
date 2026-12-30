@@ -1147,6 +1147,7 @@ extension DevicesModel {
             }
             source.motionRateLimit = pointerControls.rateLimit
             try source.begin(anchor: entry ?? display.bounds.center, held: fileDrag == nil ? [] : [.button(UInt8(FileDragGate.leftButton))])
+            if fileDrag != nil { fileDragSource.lastStage = .inputStarted }
             activeBoundary = boundary; boundaryEnteredAt = NativePairingClock.milliseconds
             activeLayoutDisplay = crossing?.targetKey ?? (boundary == nil ? try? ScreenLayoutDisplayKey(device: session.id, displayID: display.id) : nil)
             if let key = crossing?.source, let routed = routingLayout?.display(key) {
@@ -1537,31 +1538,35 @@ extension DevicesModel {
     private func beginBoundaryCrossing(to session: DevicesPeerSession, dragPress: UInt32?,
                                        baseline: FileDragBaseline?, entry: InputAnchor, crossing: ScreenLayoutCrossing? = nil,
                                        boundary: ScreenBoundary? = nil, displayID: String? = nil, permitPointer: () -> Bool) async {
-        let carry: FileDragSourceCoordinator.Carry?
+        var carry: FileDragSourceCoordinator.Carry?
+        defer { carry?.dismissProbe() }
         let landing: InputAnchor
         if let press = dragPress {
             let layout = routingLayout
             let scene = currentInputSceneKey
             let forwardsFn = session.inputAppleFnAvailable
-            guard Self.heldMouseButtons() == [FileDragGate.leftButton], !fileDragSource.isActive,
-                  let edge = FileDragEdge(layout: layout, crossing: crossing, boundary: boundary),
-                  !MacInputCapture.hasBlockingHeldControls(forwardsFn: forwardsFn, allowingButtons: [FileDragGate.leftButton]) else { return }
+            guard !fileDragSource.isActive,
+                  let edge = FileDragEdge(layout: layout, crossing: crossing, boundary: boundary) else { return }
+            guard Self.heldMouseButtons() == [FileDragGate.leftButton],
+                  !MacInputCapture.hasBlockingHeldControls(forwardsFn: forwardsFn, allowingButtons: [FileDragGate.leftButton]) else {
+                if edge.containsPointer(inset: 2) { fileDragSource.lastStage = .controlsHeld }
+                return
+            }
             guard session.fileDragAvailable else {
                 fileDragSource.reportUnavailable(at: edge, press: press)
                 return
             }
             // A move with the button down can be a Finder drag too. Without
             // the matching press, only a real AppKit drag may authorize it.
-            let drag: FileDragSourceCoordinator.Carry
             do {
-                guard let selection = try await fileDragSource.carryAtEdge(
+                carry = try await fileDragSource.carryAtEdge(
                     edge, press: press, baseline: baseline, forwardsFn: forwardsFn
-                ) else { return }
-                drag = selection
+                )
             } catch {
                 if !Task.isCancelled { reportDragReadFailure(error) }
                 return
             }
+            guard let drag = carry else { return }
             guard !Task.isCancelled, sharesLocalMouse, !inputEmergencyPaused, connectionBlocks.isEmpty,
                   !inputControlling, !startingInput, session.fileDragAvailable, !fileDragSource.isActive,
                   currentInputSceneKey == scene, routingLayout == layout else {
@@ -1576,12 +1581,10 @@ extension DevicesModel {
                 DFLog.info("filedrag", "source handoff stopped after read: left seam")
                 return
             }
-            carry = drag
             landing = currentEntry
         } else {
             guard !MacInputCapture.hasBlockingHeldControls(forwardsFn: session.inputAppleFnAvailable),
                   permitPointer() else { return }
-            carry = nil
             landing = entry
         }
         guard prepareLocalCrossing(to: session) else {
@@ -1612,23 +1615,16 @@ extension DevicesModel {
 
     func startBoundaryMonitor() {
         boundaryMonitor?.cancel()
-        let pointer = MacPointerMonitor(includeLeftDrag: true)
+        let pointer = MacPointerMonitor(includeLeftDrag: true) { [weak self] press in
+            guard let self, self.sharesLocalMouse, !self.inputControlling, !self.inputEmergencyPaused else { return }
+            self.fileDragSource.observePress(press)
+        }
         boundaryMonitor = Task { [weak self] in
             defer { pointer.stop() }
-            var baselinePress: UInt32?
-            var baseline = FileDragBaseline()
             for await sample in pointer.samples {
                 guard let self else { return }
                 guard self.sharesLocalMouse, !Task.isCancelled else { return }
-                if sample.buttonChanged {
-                    // Only an observed down can bind the named board to this
-                    // press. Coalesced events must use the native session.
-                    baselinePress = sample.leftDragPress
-                    if baselinePress != nil {
-                        baseline.observe(anyButtonDown: false, changeCount: FileDragPasteboard.board.changeCount)
-                    }
-                    continue
-                }
+                if sample.buttonChanged { continue }
                 let permissions = MacInputEnvironment.cached()
                 guard permissions.accessibilityTrusted, permissions.listenAccess else {
                     self.setScreenCrossing(false)
@@ -1656,7 +1652,7 @@ extension DevicesModel {
                     preserveClampedAxes: dragging
                 )
                 self.boundaryPoint = current
-                let pressBaseline = baselinePress == dragPress && sample.leftDragPress == dragPress ? baseline : nil
+                let pressBaseline = sample.leftDragPress == dragPress ? self.fileDragSource.baseline(for: dragPress) : nil
                 if let layout = self.routingLayout {
                     guard self.routingLayoutScene == self.currentInputSceneKey,
                           let previous, let localDisplay = layout.localDisplay(containing: current) else { continue }

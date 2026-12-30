@@ -32,9 +32,18 @@ final class FileDragSourceCoordinator {
             self.generation = generation
             self.temporary = temporary
         }
+        // Keep AppKit's destination live through the peer preflight. Ordering
+        // it out as soon as URLs were read ends the native interaction early.
+        @MainActor var sourcePanel: NSPanel?
+        @MainActor func dismissProbe() {
+            sourcePanel?.orderOut(nil)
+            sourcePanel = nil
+        }
+
         /// A later press can be a window drag with the previous file still on the drag pasteboard.
-        func isCurrent(forwardsFn: Bool) -> Bool {
-            board.changeCount == generation &&
+        @MainActor func isCurrent(forwardsFn: Bool) -> Bool {
+            (sourcePanel?.contentView as? FileDragEdgeProbe)?.sessionIsCurrent != false &&
+                board.changeCount == generation &&
                 CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) == press &&
                 CGEventSource.buttonState(.hidSystemState, button: .left) &&
                 !MacInputCapture.hasBlockingHeldControls(forwardsFn: forwardsFn, allowingButtons: [FileDragGate.leftButton])
@@ -53,18 +62,39 @@ final class FileDragSourceCoordinator {
     var isActive: Bool { machine.isActive }
     var hasReleased: Bool { machine.hasReleased }
 
+    /// Last edge attempt only. Do not include file names, paths, or pasteboard data.
+    enum Stage: String {
+        case idle, controlsHeld, peerUnavailable, probing, noDragDetected, nativeDragNotAccepted
+        case readFailed, identified, announcing, waitingForInput, peerDeclined, inputStarted
+    }
+    var lastStage: Stage = .idle
+    private var observedPress: (id: UInt32, baseline: FileDragBaseline)?
     private var lastProbe: UInt32?
     private var lastUnavailablePress: UInt32?
     private var failedPress: UInt32?
 
+    func observePress(_ press: UInt32) {
+        guard CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) == press,
+              CGEventSource.buttonState(.hidSystemState, button: .left) else { return }
+        var baseline = FileDragBaseline()
+        baseline.observe(anyButtonDown: false, changeCount: FileDragPasteboard.board.changeCount)
+        observedPress = (press, baseline)
+    }
+
+    func baseline(for press: UInt32?) -> FileDragBaseline? {
+        guard let press, let observedPress, observedPress.id == press else { return nil }
+        return observedPress.baseline
+    }
+
     func reportUnavailable(at edge: FileDragEdge, press: UInt32) {
         guard lastUnavailablePress != press, edge.containsPointer(inset: 2) else { return }
         lastUnavailablePress = press
+        lastStage = .peerUnavailable
         DFLog.info("filedrag", "source edge reached but peer file drag unavailable")
     }
 
-    private func readable(_ selection: Carry?, forwardsFn: Bool) async throws -> Carry? {
-        guard let selection, selection.isCurrent(forwardsFn: forwardsFn), !Task.isCancelled else { return nil }
+    private func readable(_ selection: Carry, forwardsFn: Bool) async throws -> Bool {
+        guard selection.isCurrent(forwardsFn: forwardsFn), !Task.isCancelled else { return false }
         let check = Task.detached(priority: .userInitiated) { [urls = selection.urls] in
             try TransferSourceStore.checkDragAccess(urls)
         }
@@ -73,7 +103,7 @@ final class FileDragSourceCoordinator {
         } onCancel: {
             check.cancel()
         }
-        return selection
+        return !Task.isCancelled && selection.isCurrent(forwardsFn: forwardsFn)
     }
 
     /// A coalesced button transition or an already populated named pasteboard
@@ -83,32 +113,33 @@ final class FileDragSourceCoordinator {
               edge.containsPointer(inset: FileDragEdge.approachInset) else { return nil }
         let view = FileDragEdgeProbe(edge: edge, press: press)
         let panel = view.show()
-        defer { panel.orderOut(nil) }
+        var handedOff = false
+        defer {
+            // Further pushes of this press must not revive stale named content
+            // after AppKit has explicitly rejected or ended the drag.
+            if view.receivedNativeEvent, observedPress?.id == press { observedPress = nil }
+            if !handedOff { panel.orderOut(nil) }
+        }
         guard await view.waitForEdge() else { return nil }
         let firstProbe = lastProbe != press
         lastProbe = press
+        lastStage = .probing
         if firstProbe { DFLog.info("filedrag", "source edge reached baseline=\(baseline != nil)") }
-        var boardError: (any Error)?
-        if let baseline {
-            let probe = FileDragPasteboard.probe(heldButtons: [FileDragGate.leftButton], modifierHeld: false, baseline: baseline)
-            if FileDragGate.decide(probe, peerSupportsFileDrag: true) == .fileDrag {
-                do {
-                    let named = try Self.carryFromPasteboard(press: press)
-                    if let carry = try await readable(named, forwardsFn: forwardsFn) { return carry }
-                } catch {
-                    // The active AppKit session may grant access that the named board lacks.
-                    boardError = error
-                }
-            }
-        }
         do {
-            try Task.checkCancellation()
-            let native = try await view.read(reportFailure: firstProbe)
-            if native == nil, let boardError { throw boardError }
-            return try await readable(native, forwardsFn: forwardsFn)
+            let selection = try await view.read(baseline: baseline, reportFailure: firstProbe) { carry in
+                try await self.readable(carry, forwardsFn: forwardsFn)
+            }
+            guard let selection else {
+                lastStage = view.receivedNativeEvent ? .nativeDragNotAccepted : .noDragDetected
+                return nil
+            }
+            lastStage = .identified
+            selection.sourcePanel = panel
+            handedOff = true
+            return selection
         } catch {
             // A denied press can produce hundreds of further clamped moves.
-            if !Task.isCancelled { failedPress = press }
+            if !Task.isCancelled { failedPress = press; lastStage = .readFailed }
             throw error
         }
     }
@@ -154,6 +185,7 @@ final class FileDragSourceCoordinator {
         session.onFileDragEnd = { [weak self] dragID, reason in
             guard let self, self.machine.phase.dragID == dragID else { return }
             if reason == .cancelled, self.heldCapture == nil, !self.machine.hasReleased {
+                self.lastStage = .peerDeclined
                 FileDragToast.show("对方暂时无法接收拖放，请检查键鼠共享和文件接收状态。")
             }
             self.run(.peerEnded(dragID: dragID, reason))
@@ -163,6 +195,7 @@ final class FileDragSourceCoordinator {
             FileDragToast.show("对方未接收这批文件，请检查对方的文件接收状态。")
             self.run(.snapshotFailed(dragID: dragID))
         }
+        lastStage = .announcing
         run(.crossed(carry.summary, now: NativePairingClock.milliseconds))
         do { try await session.announceFileDrag(carry.summary) }
         catch {
@@ -174,6 +207,7 @@ final class FileDragSourceCoordinator {
             return false
         }
         guard machine.phase.dragID == carry.summary.dragID else { return false }
+        lastStage = .waitingForInput
         startTicker()
         return true
     }

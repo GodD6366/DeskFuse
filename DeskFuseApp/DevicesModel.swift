@@ -2001,6 +2001,7 @@ final class DevicesModel: ObservableObject {
             "control_peer_active=\(controlSession != nil)",
             "input_lease_phase=\(inputPhase.rawValue)",
             "file_drag_access_issue=\(fileDragAccessIssue?.rawValue ?? "none")",
+            "file_drag_last_stage=\(fileDragSource.lastStage.rawValue)",
             "receive_peer_active=\(receiveOwner != nil)",
             "clipboard_receive=\(receiveClipboard)",
             "local_wallpapers=\(ScreenWallpaper.shared.previews.count)",

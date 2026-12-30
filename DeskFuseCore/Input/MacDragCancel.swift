@@ -9,8 +9,11 @@ public enum MacDragCancel {
     /// Posts a synthetic Esc press/release. Our own capture tap passes synthetic events through.
     @discardableResult
     public static func postEscape() -> Bool {
-        guard let source = CGEventSource(stateID: .hidSystemState),
-              let down = CGEvent(keyboardEventSource: source, virtualKey: escapeVirtualKey, keyDown: true),
+        guard let source = CGEventSource(stateID: .hidSystemState) else { return false }
+        // The physical mouse must keep delivering movement and button-up while
+        // Finder cancels the local drag. Match the regular input event source.
+        source.localEventsSuppressionInterval = 0
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: escapeVirtualKey, keyDown: true),
               let up = CGEvent(keyboardEventSource: source, virtualKey: escapeVirtualKey, keyDown: false) else { return false }
         for event in [down, up] {
             event.setIntegerValueField(.eventSourceUserData, value: MacSyntheticInput.marker)

@@ -298,10 +298,13 @@ public final class NativeControlPeer {
 
     public func sendTransfer(_ message: TransferControlMessage) throws {
         guard !isStopped, let session else { throw ControlProtocolError.notReady }
-        // The lease request must never overtake the drag announcement under backpressure.
+        // Keep cancellation, retry and the following input lease in FIFO order
+        // even when the regular transfer queue is backpressured.
         let packet = try session.transfer(message)
-        if case .dragBegin = message { try enqueuePriority(packet) }
-        else { try enqueue(packet) }
+        switch message {
+        case .dragBegin, .dragEnd: try enqueuePriority(packet)
+        default: try enqueue(packet)
+        }
         do { try pump() } catch { close(reason: String(describing: error)); throw error }
     }
     public func sendMouseProfile(_ message: MouseProfileWireMessage) throws {

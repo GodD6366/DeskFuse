@@ -201,6 +201,10 @@ public final class TransferConnection {
     }
     private var dataStreams: [UInt32: DataStream] = [:]
     private var dataStreamByRequest: [UUID: UInt32] = [:]
+    // The drag announcement gates input capture. Keep it and its cancellation
+    // ordered with each other, independent of the disk/snapshot worker.
+    private var dragSignals: [Pending] = []
+    private var dragSignalWorker: Task<Void, Never>?
     private var reliableQueue: [Pending] = []
     private var reliableBytes = 0
     private var bulkQueue: [Pending] = []
@@ -348,6 +352,9 @@ public final class TransferConnection {
         guard !isStopped else { return }; isStopped = true; receiveAllowed = false; epoch += 1
         publishClaims(); onShelfEvent(.closed)
         timer?.cancel(); timer = nil; worker?.cancel()
+        dragSignalWorker?.cancel()
+        for pending in dragSignals { pending.completion?.resume(throwing: TransferError.closed) }
+        dragSignals.removeAll()
         for pending in reliableQueue { pending.completion?.resume(throwing: TransferError.closed) }
         for pending in bulkQueue { pending.completion?.resume(throwing: TransferError.closed) }
         reliableQueue.removeAll(); bulkQueue.removeAll(); reliableBytes = 0; bulkBytes = 0
@@ -355,7 +362,7 @@ public final class TransferConnection {
         if let closeToken { main.removeCloseObserver(closeToken); self.closeToken = nil }
     }
     public func close() async {
-        stop(); await worker?.value; worker = nil
+        stop(); await dragSignalWorker?.value; await worker?.value; worker = nil
         let active = Array(readers.values); readers.removeAll(); receiving = nil
         for reader in active { await reader.source.endRead(reader.token) }
         for id in outgoingDrag.keys { try? await library.dragSource.remove(id) }
@@ -384,6 +391,26 @@ public final class TransferConnection {
     }
     private func enqueue(_ work: Work, cost: Int, completion: CheckedContinuation<Void, any Error>? = nil) throws {
         guard !isStopped else { throw TransferError.closed }
+        switch work {
+        case .dragBegin, .dragEnd:
+            guard dragSignals.count < Self.reliableQueueLimit else { throw TransferError.tooLarge }
+            dragSignals.append(Pending(work: work, cost: cost, completion: completion))
+            if dragSignalWorker == nil {
+                dragSignalWorker = Task {
+                    defer { self.dragSignalWorker = nil }
+                    while !self.isStopped, !self.dragSignals.isEmpty {
+                        let signal = self.dragSignals.removeFirst()
+                        do {
+                            try await self.perform(signal.work)
+                            try self.live()
+                            signal.completion?.resume()
+                        } catch { signal.completion?.resume(throwing: error) }
+                    }
+                }
+            }
+            return
+        default: break
+        }
         if Self.isDataWork(work) {
             guard bulkQueue.count < Self.bulkQueueLimit, cost <= Self.bulkByteLimit - bulkBytes else { throw TransferError.tooLarge }
             bulkQueue.append(Pending(work: work, cost: cost, completion: completion)); bulkBytes += cost
