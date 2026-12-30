@@ -387,8 +387,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     private var transfer: TransferConnection?
     /// Target side of cross-screen file drags from this peer (created with the transfer connection).
     private var fileDragTarget: FileDragTargetCoordinator?
-    /// Source side: the drag whose snapshot this peer may pull (set while a carried drag is alive).
-    private(set) var fileDragSourceID: UUID?
+    /// Keep released batches alive on this connection while a new pointer drag starts.
+    private var fileDragSources: [UUID: FileDragSourceCoordinator] = [:]
     private var transferCleanup: Task<Void, Never>?
     private var clipboard: ClipboardConnection?
     private var clipboardBulk: ClipboardBulkTransport?
@@ -1515,28 +1515,38 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 if !granted { coordinator.fileDragAccessIssue = .write }
                 else if coordinator.fileDragAccessIssue == .write { coordinator.fileDragAccessIssue = nil }
             }
-            dragTarget.isAllowed = { [weak self, weak files, weak dragTarget] in
+            dragTarget.isAllowed = { [weak self, weak files] acceptedDrop in
                 guard let self, self.transfer === files, let coordinator = self.coordinator,
                       !coordinator.inputEmergencyPaused, coordinator.connectionBlocks.isEmpty,
                       self.fileDragAvailable, self.receiveFiles else { return false }
                 if self.inputReceiving { return true }
                 // Switching to the local mouse after Finder accepted a drop
                 // revokes the input role, but not this drag's pending file offer.
-                guard dragTarget?.hasAcceptedDrop == true, coordinator.freeHandoffEnabled,
+                guard acceptedDrop, coordinator.freeHandoffEnabled,
                       case .activeController = coordinator.inputRoleState,
                       coordinator.inputEnvironment?.receiverPausedByUser == false,
                       self.runtime?.preferences.isFeatureEnabled(.input) == true else { return false }
                 return coordinator.isPeerIncludedInScreenLayout(self.id.fingerprint)
             }
             // `dragEnd` means "the other side is done" in both directions: route by which role this drag has here.
-            files.onDragEnd = { [weak self] dragID, reason in
-                guard let self else { return }
-                if self.fileDragSourceID == dragID { self.onFileDragEnd?(dragID, reason) }
+            files.onDragEnd = { [weak self, weak files] dragID, reason in
+                guard let self, self.transfer === files else { return }
+                if let source = self.fileDragSources[dragID] { source.remoteEnded(dragID: dragID, reason: reason) }
                 else { self.fileDragTarget?.remoteEnded(dragID: dragID, reason: reason) }
             }
             fileDragTarget = dragTarget
-            files.dragSourceAdmitted = { [weak self] dragID in self?.fileDragSourceID == dragID }
-            files.onDragRejected = { [weak self] dragID in self?.onFileDragRejected?(dragID) }
+            files.dragSourceAdmitted = { [weak self, weak files] dragID in
+                guard let self, self.transfer === files, self.fileDragAvailable else { return false }
+                return self.fileDragSources[dragID] != nil
+            }
+            files.onDragRejected = { [weak self, weak files] dragID in
+                guard let self, self.transfer === files else { return }
+                self.fileDragSources[dragID]?.snapshotRejected(dragID: dragID)
+            }
+            files.onDragReceived = { [weak self, weak files] dragID in
+                guard let self, self.transfer === files else { return }
+                self.fileDragSources[dragID]?.snapshotReceived(dragID: dragID)
+            }
             files.onVerifiedClipboardFiles = { [weak self, weak runtime, id] manifest in
                 guard self?.canReceiveClipboardFiles == true, let runtime, let session = runtime.session, let transfers = runtime.transfers else { return }
                 do {
@@ -1760,7 +1770,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
            clipboardItems.contains(where: { $0.offerID == activeOfferID }) {
             runtime?.remoteClipboardPaste.clearIfOwned(offerID: activeOfferID)
         }
-        fileDragTarget?.disconnected(); fileDragTarget = nil; fileDragSourceID = nil
+        fileDragTarget?.disconnected(); fileDragTarget = nil
+        for source in Array(fileDragSources.values) { source.retireSource() }
         if let files = transfer {
             files.stop(); transfer = nil; receiveFiles = false; transferItems = []; outgoingFiles = []
             outgoingFileStatus = [:]
@@ -1787,30 +1798,37 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             inputPeerLinkLocality != .remoteTunnel && coordinator?.inputEnvironment?.sameDeskPeers.contains(id.fingerprint) == true
     }
 
-    /// Tells the peer a drag is arriving. Must complete before the input lease is requested so the peer is armed
-    /// before the pressed button reaches it.
-    func announceFileDrag(_ summary: FileDragSummary) async throws {
+    var hasHeldFileDrag: Bool { fileDragSources.values.contains { !$0.hasReleased } }
+    var canStartFileDrag: Bool { fileDragSources.count < 4 && !hasHeldFileDrag }
+    func cancelOutgoingDragsForPause() {
+        for source in Array(fileDragSources.values) { source.aborted() }
+    }
+
+    /// Register before the first await: the peer may refuse before beginDrag returns.
+    func announceFileDrag(_ summary: FileDragSummary, source: FileDragSourceCoordinator) async throws {
         guard fileDragAvailable, let transfer else { throw ControlProtocolError.unsupportedCapability }
-        fileDragSourceID = summary.dragID
-        do { try await transfer.beginDrag(summary) }
-        catch { fileDragSourceID = nil; throw error }
+        guard canStartFileDrag, fileDragSources[summary.dragID] == nil else { throw TransferError.tooLarge }
+        fileDragSources[summary.dragID] = source
+        try await transfer.beginDrag(summary)
     }
     func offerFileDragSnapshot(dragID: UUID, urls: [URL]) async throws {
-        guard let transfer, fileDragSourceID == dragID else { throw TransferError.closed }
+        guard let transfer, fileDragSources[dragID] != nil else { throw TransferError.closed }
         try await transfer.offerDrag(dragID: dragID, urls: urls)
     }
-    func endFileDrag(dragID: UUID, reason: FileDragEndReason?, release: Bool) async {
-        guard let transfer else { fileDragSourceID = nil; return }
-        if let reason { try? await transfer.endDrag(dragID: dragID, reason: reason) }
-        if release {
-            if fileDragSourceID == dragID { fileDragSourceID = nil }
-            try? await transfer.releaseDrag(dragID: dragID)
-        }
+    func sendFileDragEnd(dragID: UUID, source: FileDragSourceCoordinator, reason: FileDragEndReason) {
+        guard fileDragSources[dragID] === source, let transfer else { return }
+        Task { try? await transfer.endDrag(dragID: dragID, reason: reason) }
     }
-    var isServingFileDrag: Bool { transfer?.isServingDrag == true }
-    /// Source side: the peer reported how the drop went (dropped/failed/cancelled).
-    var onFileDragEnd: (@MainActor (UUID, FileDragEndReason) -> Void)?
-    var onFileDragRejected: (@MainActor (UUID) -> Void)?
+    /// Retire the permission synchronously and bind queued cleanup to the original connection.
+    func releaseFileDrag(dragID: UUID, source: FileDragSourceCoordinator) {
+        guard fileDragSources[dragID] === source else { return }
+        fileDragSources.removeValue(forKey: dragID)
+        if let transfer { Task { try? await transfer.releaseDrag(dragID: dragID) } }
+    }
+    func isServingFileDrag(_ dragID: UUID, allowQueued: Bool) -> Bool {
+        guard let transfer else { return false }
+        return allowQueued ? transfer.isServingDrag : transfer.isServingDrag(dragID)
+    }
 
     func setFileReceiving(_ allowed: Bool) {
         do { try transfer?.setReceiveAllowed(allowed); receiveFiles = transfer?.receiveAllowed ?? false }

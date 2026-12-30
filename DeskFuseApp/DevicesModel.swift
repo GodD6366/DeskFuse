@@ -145,8 +145,8 @@ final class DevicesModel: ObservableObject {
     var boundaryMonitor: Task<Void, Never>?
     var inputEnvironmentMonitor: AnyCancellable?
     var boundaryPoint: InputAnchor?
-    /// Source-side session for a cross-screen file drag.
-    let fileDragSource = FileDragSourceCoordinator()
+    /// Foreground gesture only. Each peer retains its own released snapshots.
+    var fileDragSource = FileDragSourceCoordinator()
     enum FileDragAccessIssue: String { case read, write }
     @Published var fileDragAccessIssue: FileDragAccessIssue?
     var activeBoundary: ScreenBoundary?

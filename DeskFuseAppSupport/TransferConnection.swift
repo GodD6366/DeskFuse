@@ -11,7 +11,7 @@ public struct IncomingTransfer: Sendable, Identifiable {
     var shelfItem: UUID?
     var shelfProtection: UUID?
     public var isClipboard = false
-    /// Offered by a cross-screen file drag: never auto-downloaded, pulled only when the drop is decided.
+    /// Offered by a cross-screen file drag. Only an admitted drag may start the pull.
     public fileprivate(set) var dragID: UUID?
     public var isDrag: Bool { dragID != nil }
     /// Where the finished files go instead of Downloads (drag staging/drop location).
@@ -84,12 +84,15 @@ public final class TransferConnection {
     public var onDragEnd: @MainActor (_ dragID: UUID, FileDragEndReason) -> Void = { _, _ in }
     /// Source: the peer refused (or could not take) the snapshot offer for this drag.
     public var onDragRejected: @MainActor (_ dragID: UUID) -> Void = { _ in }
+    /// Source: the peer has the entire snapshot. Its native drop may still be pending.
+    public var onDragReceived: @MainActor (_ dragID: UUID) -> Void = { _ in }
     /// Target: may the offer for this drag be accepted (a drag begin was admitted and is still live)?
     public var dragAdmitted: @MainActor (_ dragID: UUID, TransferManifest) -> Bool = { _, _ in false }
     /// Source: may this drag's snapshot still be served (the drag session is alive)?
     public var dragSourceAdmitted: @MainActor (_ dragID: UUID) -> Bool = { _ in false }
     /// Source: the peer has an active reader on one of our drag snapshots (a large drop keeps pulling after the button went up).
     public var isServingDrag: Bool { readers.values.contains { outgoingDrag[$0.transfer] != nil } }
+    public func isServingDrag(_ dragID: UUID) -> Bool { readers.values.contains { outgoingDrag[$0.transfer] == dragID } }
     public var clipboardSendingAllowed: (@MainActor () -> Bool)?
     public var clipboardGeneration: @MainActor () -> Int? = { nil }
     public var onClipboardOffer: @MainActor (IncomingTransfer, Int) -> Void = { _, _ in }
@@ -286,7 +289,15 @@ public final class TransferConnection {
     // MARK: Cross-screen file drag
     /// Source: tell the target a drag is arriving (names/sizes only, so its drag can start before the snapshot is ready).
     public func beginDrag(_ summary: FileDragSummary) async throws { try await submit(.dragBegin(summary)) }
-    /// Source: snapshot the dragged files and offer them to the target. They are only pulled when the drop is decided.
+    /// A queued drop may wait behind another drag on the same receive stream.
+    public func predecessorBytes(forQueuedDrag id: UUID) -> UInt64? {
+        guard let receiving, receiving.transfer != id,
+              items.contains(where: { $0.id == id && $0.isDrag && $0.awaitingAutomaticDownload }),
+              let active = items.first(where: { $0.id == receiving.transfer && $0.isDrag }) else { return nil }
+        return active.progress?.receivedBytes
+    }
+
+    /// Source: offer the snapshot for a native drag or an already accepted drop.
     public func offerDrag(dragID: UUID, urls: [URL]) async throws { try await submit(.dragOffer(dragID, urls)) }
     public func endDrag(dragID: UUID, reason: FileDragEndReason) async throws { try await submit(.dragEnd(dragID, reason)) }
     /// Source: drop the snapshot and any reader of a finished/aborted drag.
@@ -927,7 +938,10 @@ public final class TransferConnection {
                 }
                 await releaseReaders(id)
             }
-            if outgoingDrag[id] != nil { return }
+            if let dragID = outgoingDrag[id] {
+                if status == .complete { onDragReceived(dragID) }
+                return
+            }
             updateOutgoingStatus(.receipt(status), for: id)
         case let .withdraw(id, hash):
             guard let index = items.firstIndex(where: { $0.id == id }) else { return }

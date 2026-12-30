@@ -70,22 +70,29 @@ public enum FileDragPasteboard {
     }
 }
 
-/// Keep partial files private until the receiving application requests a promise.
+/// Private staging for verified URLs and file promise writes.
 public enum FileDragStaging {
     public static func makeStagingDirectory(root: URL = FileManager.default.temporaryDirectory) throws -> URL {
         let directory = root.appendingPathComponent("DeskFuse-Drag", isDirectory: true).appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         return directory
     }
 
-    /// Moves one finished top-level item from staging to the promised location.
-    public static func deliver(name: String, from staging: URL, to destination: URL) throws {
+    /// A chat client can start reading asynchronously after returning from Drop.
+    /// Match the local shelf's two-minute upload grace period.
+    public static func retainForDrop(_ staging: URL) {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 120) { remove(staging) }
+    }
+
+    /// Keep a staged item in place if an app also requested its URL.
+    public static func deliver(name: String, from staging: URL, to destination: URL, preserveSource: Bool = false) throws {
         let source = staging.appendingPathComponent(name)
         guard FileManager.default.fileExists(atPath: source.path) else { throw CocoaError(.fileNoSuchFile) }
         let manager = FileManager.default
         guard !manager.fileExists(atPath: destination.path) else { throw CocoaError(.fileWriteFileExists) }
         try manager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try manager.moveItem(at: source, to: destination)
+        if preserveSource { try manager.copyItem(at: source, to: destination) }
+        else { try manager.moveItem(at: source, to: destination) }
     }
 
     public static func remove(_ staging: URL) { try? FileManager.default.removeItem(at: staging) }

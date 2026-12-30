@@ -2,12 +2,89 @@ import AppKit
 import DeskFuseAppSupport
 import DeskFuseCore
 import Foundation
+import os
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 只让目标屏上的接收窗口用实际收到的左键事件发起系统文件拖拽。
+/// A peer may have one live pointer drag and several already accepted
+/// deliveries. Finder may request a promised write after the pointer left.
 @MainActor
-final class FileDragTargetCoordinator: NSObject {
+final class FileDragTargetCoordinator {
+    private weak var files: TransferConnection?
+    private var batches: [UUID: FileDragTargetBatch] = [:]
+    fileprivate var foreground: FileDragTargetBatch? { batches.values.first { $0.ownsPointer } }
+    var isActive: Bool { foreground != nil }
+    var isAllowed: (_ accepted: Bool) -> Bool = { _ in false }
+    var onDismiss: (UUID) -> Void = { _ in }
+    var onDestinationAccess: (Bool) -> Void = { _ in }
+
+    func attach(_ connection: TransferConnection) {
+        files = connection
+        connection.onDragBegin = { [weak self] summary in self?.begin(summary) }
+        connection.dragAdmitted = { [weak self] id, manifest in
+            self?.batches[id]?.admits(manifest) == true
+        }
+        connection.onDragOffer = { [weak self] id, transfer in
+            self?.batches[id]?.offerArrived(dragID: id, transferID: transfer)
+        }
+    }
+
+    private func begin(_ summary: FileDragSummary) {
+        guard let files else { return }
+        let id = summary.dragID
+        guard batches[id] == nil else { return }
+        // A verified URL drop can still get a late Finder promise request.
+        // It no longer occupies a transfer slot while its delegate stays alive.
+        guard foreground == nil, batches.count < 16,
+              batches.values.lazy.filter({ !$0.awaitingLatePromise }).count < 4, isAllowed(false) else {
+            DFLog.info("filedrag", "target rejected busy or unauthorized drag")
+            Task { try? await files.endDrag(dragID: id, reason: .cancelled) }
+            return
+        }
+        let batch = FileDragTargetBatch(files: files, owner: self)
+        batches[id] = batch
+        batch.begin(summary)
+    }
+
+    fileprivate func finished(_ batch: FileDragTargetBatch, id: UUID) {
+        if batches[id] === batch { batches[id] = nil }
+    }
+
+    func prepare(for lease: InputLease) async -> Bool {
+        guard let batch = foreground else { return true }
+        return await batch.prepare(for: lease)
+    }
+
+    func admitEntry(lease: InputLease, dragAnchor: InputAnchor?) -> Bool {
+        foreground?.admitEntry(lease: lease, dragAnchor: dragAnchor) ?? (dragAnchor == nil)
+    }
+
+    func leaseEnded() { foreground?.leaseEnded() }
+
+    func remoteEnded(dragID: UUID, reason: FileDragEndReason) {
+        batches[dragID]?.remoteEnded(dragID: dragID, reason: reason)
+    }
+
+    func cancelForEmergencyPause() {
+        for batch in Array(batches.values) { batch.disconnected() }
+    }
+
+    func disconnected() {
+        cancelForEmergencyPause()
+        files = nil
+    }
+}
+
+/// All AppKit delegates, promises, tasks and temporary files belong to one drag ID.
+@MainActor
+private final class FileDragTargetBatch: NSObject {
+    private weak var owner: FileDragTargetCoordinator?
+    init(files: TransferConnection, owner: FileDragTargetCoordinator) {
+        self.files = files
+        self.owner = owner
+        super.init()
+    }
+
     private var machine = FileDragTargetMachine()
     private weak var files: TransferConnection?
     private var panel: FileDragPanel?
@@ -17,32 +94,29 @@ final class FileDragTargetCoordinator: NSObject {
     private var staging: URL?
     private var transferID: UUID?
     private var sessionActive = false
+    var ownsPointer: Bool { sessionActive || (machine.isActive && !hasAcceptedDrop) }
+    private var writing: Task<Void, any Error>?
+    private var writingIndex: Int?
+    var awaitingLatePromise: Bool { acceptedSession && pullDone && graceTask != nil && writing == nil }
     private var pullDone = false
     private var lastReceived: UInt64 = 0
+    private var lastQueueBytes: UInt64 = 0
+    private var queueGraceUntil: UInt64?
     private struct Promise { let url: URL; let completion: @Sendable (Error?) -> Void }
     // AppKit can request a write after the native dragging session has ended.
-    private var providers: [NSFilePromiseProvider] = []
+    private var providers: [FileDragProvider] = []
+    private var acceptedSession = false
     private var promises: [Int: Promise] = [:]
     private var delivered: Set<Int> = []
-    /// Local consent: the user enabled receiving keyboard/mouse from this peer.
-    var isAllowed: () -> Bool = { false }
-    var onDismiss: (UUID) -> Void = { _ in }
-    var onDestinationAccess: (Bool) -> Void = { _ in }
+    private func isAllowed() -> Bool { owner?.isAllowed(hasAcceptedDrop) == true }
 
-    // MARK: Wiring from the transfer connection
-
-    func attach(_ connection: TransferConnection) {
-        files = connection
-        connection.onDragBegin = { [weak self] summary in self?.begin(summary) }
-        connection.dragAdmitted = { [weak self] dragID, manifest in
-            guard let self, self.isAllowed(), self.transferID == nil || self.transferID == manifest.transferID,
-                  let summary = self.machine.phase.summary, summary.dragID == dragID else { return false }
-            let roots = manifest.entries.filter { !$0.path.contains("/") }
-            return roots.count == summary.items.count && summary.items.allSatisfy { item in
-                roots.contains { $0.path == item.name && ($0.kind == .directory) == item.isDirectory }
-            }
+    func admits(_ manifest: TransferManifest) -> Bool {
+        guard isAllowed(), transferID == nil || transferID == manifest.transferID,
+              let summary = machine.phase.summary else { return false }
+        let roots = manifest.entries.filter { !$0.path.contains("/") }
+        return roots.count == summary.items.count && summary.items.allSatisfy { item in
+            roots.contains { $0.path == item.name && ($0.kind == .directory) == item.isDirectory }
         }
-        connection.onDragOffer = { [weak self] dragID, transfer in self?.offerArrived(dragID: dragID, transferID: transfer) }
     }
 
     /// The main connection went away: nothing may stay held or half delivered.
@@ -50,10 +124,6 @@ final class FileDragTargetCoordinator: NSObject {
         run(.disconnected)
         files = nil
     }
-
-    func cancelForEmergencyPause() { run(.disconnected) }
-
-    var isActive: Bool { machine.isActive }
 
     var hasAcceptedDrop: Bool {
         switch machine.phase {
@@ -68,20 +138,16 @@ final class FileDragTargetCoordinator: NSObject {
         run(.sourceEnded(dragID: dragID))
     }
 
-    private func begin(_ summary: FileDragSummary) {
-        DFLog.info("filedrag", "target dragBegin items=\(summary.items.count) allowed=\(isAllowed()) connected=\(files != nil)")
-        guard files != nil, !machine.isActive, isAllowed() else {
-            if let files { Task { try? await files.endDrag(dragID: summary.dragID, reason: .cancelled) } }
-            return
-        }
-        sessionActive = false; pullDone = false; lastReceived = 0; promises = [:]; delivered = []; transferID = nil
+    func begin(_ summary: FileDragSummary) {
+        DFLog.info("filedrag", "target dragBegin items=\(summary.items.count)")
         run(.begin(summary, now: NativePairingClock.milliseconds))
     }
 
-    private func offerArrived(dragID: UUID, transferID: UUID) {
+    func offerArrived(dragID: UUID, transferID: UUID) {
         guard machine.phase.summary?.dragID == dragID else { return }
         self.transferID = transferID
         run(.offer(dragID: dragID, transferID: transferID, now: NativePairingClock.milliseconds))
+        prefetchIfReady()
     }
 
     /// Only a pending drag needs a host. Enter supplies the exact press point later.
@@ -181,7 +247,7 @@ final class FileDragTargetCoordinator: NSObject {
                 }
                 self.promiseRequested(index: index, url: url) { completion.call($0) }
             }
-            let provider = NSFilePromiseProvider(fileType: type.identifier, delegate: delegate)
+            let provider = FileDragProvider(fileType: type.identifier, delegate: delegate)
             provider.userInfo = delegate
             providers.append(provider)
             let dragItem = NSDraggingItem(pasteboardWriter: provider)
@@ -203,34 +269,51 @@ final class FileDragTargetCoordinator: NSObject {
         sessionActive = true
         DFLog.info("filedrag", "target native drag session began")
         run(.sessionBegan(now: NativePairingClock.milliseconds))
+        prefetchIfReady()
+    }
+
+    // A transfer offer alone is not permission to download. The real AppKit
+    // session must also have started on the authenticated, held-button lease.
+    private func prefetchIfReady() {
+        guard case .dragging = machine.phase, let transferID, isAllowed() else { return }
+        startPull(transferID: transferID)
     }
 
     fileprivate func sessionEnded(in view: FileDragHostView, operation: NSDragOperation) {
         guard let panel, view.window === panel else { return }
-        DFLog.info("filedrag", "target session ended operation=\(operation.rawValue)")
+        let earlyRead = providers.contains { $0.requestedBeforeReady }
+        DFLog.info("filedrag", "target session ended operation=\(operation.rawValue) ready=\(pullDone) earlyURL=\(earlyRead)")
         sessionActive = false
-        let accepted = !operation.intersection(FileDragHostView.copyOperations).isEmpty
-        run(.sessionEnded(accepted: accepted, now: NativePairingClock.milliseconds))
+        acceptedSession = !operation.intersection(FileDragHostView.copyOperations).isEmpty
+        panel.orderOut(nil)
+        run(.sessionEnded(accepted: acceptedSession, now: NativePairingClock.milliseconds))
+        settleDelivery()
     }
 
     fileprivate func promiseRequested(index: Int, url: URL, completion: @escaping @Sendable (Error?) -> Void) {
         guard let summary = machine.phase.summary, summary.items.indices.contains(index) else {
             completion(FileDragError.notActive); return
         }
-        guard promises[index] == nil, !delivered.contains(index) else {
+        guard promises[index] == nil, writingIndex != index, !delivered.contains(index) else {
             completion(FileDragError.notActive); return
         }
         promises[index] = Promise(url: url, completion: completion)
         DFLog.info("filedrag", "target file promise requested")
         run(.promiseRequested(now: NativePairingClock.milliseconds))
-        deliverReadyPromises()
+        settleDelivery()
     }
 
     // MARK: Effects
 
     private func run(_ event: FileDragTargetMachine.Event) {
+        let id = machine.phase.summary?.dragID
         for effect in machine.handle(event) { execute(effect) }
-        if machine.isActive { startTicker() } else { ticker?.cancel(); ticker = nil }
+        if machine.isActive {
+            startTicker()
+        } else if let id {
+            ticker?.cancel(); ticker = nil
+            owner?.finished(self, id: id)
+        }
     }
 
     private func execute(_ effect: FileDragTargetMachine.Effect) {
@@ -238,16 +321,19 @@ final class FileDragTargetCoordinator: NSObject {
         case .dismissDragWindow:
             if let panel {
                 self.panel = nil
-                onDismiss(panel.leaseID)
+                owner?.onDismiss(panel.leaseID)
                 panel.orderOut(nil)
             }
         case .cancelSession:
-            if sessionActive { MacDragCancel.postEscape() }
+            if sessionActive, owner?.foreground === self { MacDragCancel.postEscape() }
         case let .startPull(transfer):
             startPull(transferID: transfer)
+            settleDelivery()
         case .cancelPull:
             cancelPull()
-            cleanupFiles()
+            // A disconnect can arrive during the late-promise grace period
+            // after a chat client already accepted and read the file URLs.
+            cleanupFiles(keepURLs: acceptedSession && pullDone)
         case let .notifyFailure(message):
             FileDragToast.show(message)
         case let .sendEnd(dragID, reason):
@@ -260,13 +346,27 @@ final class FileDragTargetCoordinator: NSObject {
         ticker = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(250))
-                guard let self else { return }
+                guard !Task.isCancelled, let self else { return }
+                let now = NativePairingClock.milliseconds
                 let received = self.currentReceivedBytes()
-                let progressed = received != self.lastReceived
+                // A cross-volume promise write can take longer than the
+                // network inactivity timeout. Its own completion settles it.
+                let progressed = self.writing != nil || received != self.lastReceived || self.queuedTransferAdvanced(now: now)
                 self.lastReceived = received
-                self.run(.tick(now: NativePairingClock.milliseconds, pullProgressed: progressed))
+                self.run(.tick(now: now, pullProgressed: progressed))
             }
         }
+    }
+
+    // Allow up to one additional timeout window only while a preceding
+    // drag is actually advancing. A stalled queue cannot renew itself.
+    private func queuedTransferAdvanced(now: UInt64) -> Bool {
+        guard hasAcceptedDrop, let transferID,
+              let bytes = files?.predecessorBytes(forQueuedDrag: transferID) else { return false }
+        if queueGraceUntil == nil { queueGraceUntil = now + FileDragTargetMachine.pullTimeoutMilliseconds }
+        guard let queueGraceUntil, now < queueGraceUntil else { return false }
+        defer { lastQueueBytes = bytes }
+        return bytes > lastQueueBytes
     }
 
     private func currentReceivedBytes() -> UInt64 {
@@ -275,6 +375,7 @@ final class FileDragTargetCoordinator: NSObject {
     }
 
     private func startPull(transferID: UUID) {
+        guard downloadTask == nil else { return }
         guard let files else { run(.pullFailed("对端已断开。")); return }
         do {
             let destination = try FileDragStaging.makeStagingDirectory()
@@ -283,7 +384,6 @@ final class FileDragTargetCoordinator: NSObject {
         } catch {
             run(.pullFailed("无法准备接收位置。")); return
         }
-        downloadTask?.cancel()
         downloadTask = Task { [weak self] in
             do {
                 try await files.download(transferID)
@@ -291,8 +391,9 @@ final class FileDragTargetCoordinator: NSObject {
                     try Task.checkCancellation()
                     guard let item = files.items.first(where: { $0.id == transferID }) else { throw FileDragError.withdrawn }
                     if let failure = item.failure { throw FileDragError.transfer(failure) }
-                    if item.progress?.savedToDownloads == true { break }
-                    try await Task.sleep(for: .milliseconds(100))
+                    if item.progress?.phase == .verified, item.progress?.savedToDownloads == true { break }
+                    guard !files.isStopped else { throw FileDragError.withdrawn }
+                    try await Task.sleep(for: .milliseconds(20))
                 }
                 guard let self, self.transferID == transferID else { return }
                 self.pullFinished()
@@ -306,49 +407,98 @@ final class FileDragTargetCoordinator: NSObject {
     }
 
     private func pullFinished() {
+        guard let staging, let summary = machine.phase.summary,
+              providers.count == summary.items.count, isAllowed() else {
+            run(.pullFailed("文件接收已停止。"))
+            return
+        }
+        // Publish only our verified local copies. A remote path or half-written
+        // file must never reach an app reading public.file-url.
+        let urls = summary.items.map { staging.appendingPathComponent($0.name, isDirectory: $0.isDirectory) }
+        guard urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else {
+            run(.pullFailed("未找到已接收的文件。"))
+            return
+        }
+        for (provider, url) in zip(providers, urls) { provider.publish(url) }
         pullDone = true
+        settleDelivery()
+    }
+
+    private func settleDelivery() {
+        // Preloading and hover queries do not commit a drop. A target can ask
+        // for URLs, promises, or both, including after the drag session ends.
+        guard pullDone, case .pulling = machine.phase else { return }
+        if let summary = machine.phase.summary, delivered.count == summary.items.count {
+            if !sessionActive { run(.pullFinished) }
+            return
+        }
         deliverReadyPromises()
-        guard pullDone else { return }
-        graceTask?.cancel()
+        guard pullDone, writing == nil, graceTask == nil, !sessionActive else { return }
         graceTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(10))
-            guard !Task.isCancelled else { return }
-            self?.run(.pullFailed("目标应用未接收所有文件，请拖到支持文件承诺的位置。"))
+            guard !Task.isCancelled, let self, case .pulling = self.machine.phase else { return }
+            if self.acceptedSession, self.providers.indices.allSatisfy({
+                self.delivered.contains($0) || self.providers[$0].providedURL
+            }) {
+                self.run(.pullFinished)
+            } else {
+                let tooEarly = self.providers.indices.contains {
+                    !self.delivered.contains($0) && self.providers[$0].requestedBeforeReady && !self.providers[$0].providedURL
+                }
+                self.run(.pullFailed(tooEarly
+                    ? "应用读取附件时文件还没传完。请重试，跨屏后稍等再拖入输入框。"
+                    : "目标应用未接收所有文件，请拖到支持文件附件的位置。"))
+            }
         }
     }
 
     private func deliverReadyPromises() {
-        guard pullDone, let staging, let summary = machine.phase.summary else { return }
-        for (index, promise) in promises where !delivered.contains(index) {
-            delivered.insert(index)
-            let name = summary.items[index].name
-            do {
-                try FileDragStaging.deliver(name: name, from: staging, to: promise.url)
-                promises.removeValue(forKey: index)
-                promise.completion(nil)
-            } catch {
-                promises.removeValue(forKey: index)
-                promise.completion(error)
-                delivered.remove(index)
-                if FileDragPasteboard.isAccessDenied(error) {
-                    onDestinationAccess(false)
-                    run(.pullFailed("写入被拒绝。请在「键鼠共享」中检查文件访问权限，或换一个可写的文件夹。"))
-                } else {
-                    run(.pullFailed(FinderPasteFailure.message(error)))
-                }
-                return
-            }
+        guard writing == nil, let staging, let summary = machine.phase.summary,
+              let (index, promise) = promises.first else { return }
+        promises.removeValue(forKey: index)
+        graceTask?.cancel(); graceTask = nil
+        let preserve = providers[index].claimPromise()
+        let name = summary.items[index].name
+        let destination = promise.url
+        // A folder copy may outlive this mouse gesture. Keep file I/O off
+        // the main actor and resolve each AppKit callback exactly once.
+        let job = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
+            try FileDragStaging.deliver(name: name, from: staging, to: destination, preserveSource: preserve)
         }
-        if delivered.count == summary.items.count {
-            onDestinationAccess(true)
-            graceTask?.cancel()
-            run(.pullFinished)
+        writing = job
+        writingIndex = index
+        Task { [weak self] in
+            let result = await job.result
+            switch result {
+            case .success: promise.completion(nil)
+            case let .failure(error): promise.completion(error)
+            }
+            guard let self, self.machine.phase.summary?.dragID == summary.dragID else { return }
+            self.writing = nil
+            self.writingIndex = nil
+            switch result {
+            case .success:
+                self.delivered.insert(index)
+                if self.delivered.count == summary.items.count { self.owner?.onDestinationAccess(true) }
+                self.settleDelivery()
+            case let .failure(error):
+                if FileDragPasteboard.isAccessDenied(error) {
+                    self.owner?.onDestinationAccess(false)
+                    self.run(.pullFailed("写入被拒绝。请在「键鼠共享」中检查文件访问权限，或换一个可写的文件夹。"))
+                } else if (error as? CocoaError)?.code == .fileWriteFileExists {
+                    self.run(.pullFailed("目标位置已有同名文件，请换一个文件夹或重命名后再拖动。"))
+                } else {
+                    self.run(.pullFailed(FinderPasteFailure.message(error)))
+                }
+            }
         }
     }
 
     private func cancelPull() {
         downloadTask?.cancel(); downloadTask = nil
         graceTask?.cancel(); graceTask = nil
+        writing?.cancel()
         if let transferID, let files { try? files.cancel(transferID) }
         // Promises still waiting must be answered or the drop target hangs on them.
         for (_, promise) in promises { promise.completion(FileDragError.notActive) }
@@ -356,19 +506,27 @@ final class FileDragTargetCoordinator: NSObject {
     }
 
     /// Drops the staged files and the received job. Idempotent.
-    private func cleanupFiles() {
+    private func cleanupFiles(keepURLs: Bool = false) {
         let transferID = self.transferID
         let staging = self.staging
         self.transferID = nil; self.staging = nil; pullDone = false
+        let retained = keepURLs && providers.contains { $0.providedURL }
         providers.removeAll()
         graceTask?.cancel(); graceTask = nil
         downloadTask = nil
-        if let staging { FileDragStaging.remove(staging) }
+        if let staging {
+            let delivery = writing
+            Task.detached(priority: .utility) {
+                _ = await delivery?.result
+                if retained { FileDragStaging.retainForDrop(staging) }
+                else { FileDragStaging.remove(staging) }
+            }
+        }
         if let transferID, let files { Task { try? await files.removeReceived(transferID) } }
     }
 
     private func finishCleanup(dragID: UUID, reason: FileDragEndReason) {
-        cleanupFiles()
+        cleanupFiles(keepURLs: reason == .dropped)
         if let files { Task { try? await files.endDrag(dragID: dragID, reason: reason) } }
     }
 }
@@ -391,7 +549,7 @@ private final class FileDragPanel: NSPanel {
     let leaseID: UUID
     var expectedPress: InputAnchor?
 
-    init(screen: NSScreen, leaseID: UUID, coordinator: FileDragTargetCoordinator) {
+    init(screen: NSScreen, leaseID: UUID, coordinator: FileDragTargetBatch) {
         self.leaseID = leaseID
         super.init(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         level = .screenSaver
@@ -428,8 +586,8 @@ private final class FileDragPanel: NSPanel {
 }
 
 private final class FileDragHostView: NSView, NSDraggingSource {
-    private weak var coordinator: FileDragTargetCoordinator?
-    init(frame: NSRect, coordinator: FileDragTargetCoordinator) {
+    private weak var coordinator: FileDragTargetBatch?
+    init(frame: NSRect, coordinator: FileDragTargetBatch) {
         self.coordinator = coordinator
         super.init(frame: frame)
     }
@@ -451,6 +609,51 @@ private final class FileDragHostView: NSView, NSDraggingSource {
         coordinator?.sessionEnded(in: self, operation: operation)
     }
 
+}
+
+/// Keep Finder's file promise and additionally vend a real file URL to
+/// attachment fields. AppKit can ask off the main thread or during a hover.
+private final class FileDragProvider: NSFilePromiseProvider, @unchecked Sendable {
+    private struct State {
+        var url: URL?
+        var provided = false
+        var earlyRead = false
+    }
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    var providedURL: Bool { state.withLock { $0.provided } }
+    var requestedBeforeReady: Bool { state.withLock { $0.earlyRead } }
+    func publish(_ url: URL) { state.withLock { $0.url = url } }
+
+    /// A promised write may move the file only if no URL reader can still use it.
+    func claimPromise() -> Bool {
+        state.withLock { value in
+            if !value.provided { value.url = nil }
+            return value.provided
+        }
+    }
+
+    override func writableTypes(for pasteboard: NSPasteboard) -> [NSPasteboard.PasteboardType] {
+        var types = super.writableTypes(for: pasteboard)
+        if !types.contains(.fileURL) { types.append(.fileURL) }
+        return types
+    }
+
+    override func writingOptions(forType type: NSPasteboard.PasteboardType,
+                                 pasteboard: NSPasteboard) -> NSPasteboard.WritingOptions {
+        if type == .fileURL { return .promised }
+        return super.writingOptions(forType: type, pasteboard: pasteboard)
+    }
+
+    override func pasteboardPropertyList(forType type: NSPasteboard.PasteboardType) -> Any? {
+        guard type == .fileURL else { return super.pasteboardPropertyList(forType: type) }
+        let url = state.withLock { value -> URL? in
+            guard let url = value.url else { value.earlyRead = true; return nil }
+            value.provided = true
+            return url
+        }
+        guard let url else { return nil }
+        return (url as NSURL).pasteboardPropertyList(forType: .fileURL)
+    }
 }
 
 /// A promise delegate can be called by AppKit from a file operation queue.

@@ -246,8 +246,10 @@ extension DevicesModel {
         runtime?.updatePreferences { $0.inputEmergencyPaused = true }
         groupPauseKey.stop()
         stopFreeHandoffMonitor()
-        fileDragSource.aborted()
-        for peer in sessions { peer.cancelIncomingDragForPause() }
+        for peer in sessions {
+            peer.cancelOutgoingDragsForPause()
+            peer.cancelIncomingDragForPause()
+        }
         stopInput()
         objectWillChange.send()
         tickInputEnvironment(broadcastNow: true)
@@ -264,7 +266,7 @@ extension DevicesModel {
     var sharesLocalKeyboard: Bool { runtime?.preferences.shareLocalKeyboard != false }
     var sharesLocalMouse: Bool { runtime?.preferences.shareLocalMouse != false }
     var canChangeLocalInput: Bool {
-        !startingInput && !switchingInput && !sessions.contains(where: { $0.isReceivingFileDrag || $0.fileDragSourceID != nil })
+        !startingInput && !switchingInput && !sessions.contains(where: { $0.isReceivingFileDrag || $0.hasHeldFileDrag })
     }
 
     func setLocalInputSharing(keyboard: Bool, mouse: Bool) {
@@ -1454,7 +1456,7 @@ extension DevicesModel {
                     }
                     try source.sendCaptured(event, profile: profile)
                     if case .release(.button(0)) = event, fileDragSource.isActive, !fileDragSource.hasReleased {
-                        fileDragSource.buttonReleased()
+                        fileDragSource = fileDragSource.releaseButtonAndResumeProbing()
                         // Give the target its native mouse-up before another edge
                         // crossing can end this lease, even within the same batch.
                         boundaryEnteredAt = NativePairingClock.milliseconds
