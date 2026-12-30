@@ -1709,6 +1709,7 @@ final class DevicesModel: ObservableObject {
     func inputTargetChanged(_ session: DevicesPeerSession) {
         guard !session.inputLeaseActive else {
             publishInputActivity()
+            if freeHandoffEnabled, receiveOwner === session { synchronizeScreenLayouts() }
             return
         }
         let lostPermission = receiveOwner === session && !MacInputEnvironment.current().canPost
@@ -2016,6 +2017,9 @@ final class DevicesModel: ObservableObject {
             lines.append("peer_\(index)_control_phase=\(session.controlPhase.rawValue)")
             lines.append("peer_\(index)_receive_lease=\(session.inputLeaseActive)")
             lines.append("peer_\(index)_layout_sync=\(session.screenLayoutSyncAvailable)")
+            lines.append("peer_\(index)_layout_included=\(isPeerIncludedInScreenLayout(session.id.fingerprint))")
+            lines.append("peer_\(index)_layout_pending=\(session.pendingScreenLayout != nil)")
+            lines.append("peer_\(index)_layout_displays=\(routingLayout?.displays(of: session.id.fingerprint).count ?? 0)")
             lines.append("peer_\(index)_remote_wallpapers=\(session.inputRemoteWallpapers.count)")
             if includeDetails { lines.append("peer_\(index)_error=\(session.mainError ?? "none")") }
         }

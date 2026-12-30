@@ -458,6 +458,14 @@ struct Engine::Link {
         if (newScene) layoutOffered = false;
         repeatInitialLayoutAt = 0;
     }
+    bool receiverAllowsLayout(const Engine& engine) const {
+        // Win32 injects into the leased display's native bounds. Updating
+        // routing geometry does not move the pointer or change that display.
+        const auto& lease = engine.lease_;
+        return !lease || (lease->peer == peerId && lease->binding == inputBinding &&
+            lease->topology == localTopology && lease->expiresAt > nowMs() && engine.motionGate_ &&
+            engine.held_.empty() && !engine.dragButton_ && engine.futureMotion_.empty());
+    }
     Bytes deferredNetworkMembership;
     bool systemAudioAvailable = false;
     int systemAudioMode = audioOff;
@@ -6534,7 +6542,8 @@ void Engine::refreshLayoutScene() {
         if (peer->layout.hasOffset || peer->layout.revision > 1) saveConfig();
         return;
     }
-    if (controllerRequesting_ || controllerCapturing_ || lease_ || fileDragActive() || platform_.leftButtonHeld()) return;
+    if (controllerRequesting_ || controllerCapturing_ || fileDragActive() || platform_.leftButtonHeld() ||
+        (lease_ && (!canSyncLayout() || !mainLink_->receiverAllowsLayout(*this)))) return;
     auto& scenes = peer->otherLayouts;
     auto found = std::find_if(scenes.begin(), scenes.end(), [&](const auto& item) {
         return item.scene == layoutSceneKey_;
@@ -6582,9 +6591,9 @@ void Engine::syncLayout(std::uint64_t now) {
     auto* peer = trustStore_.findTrustedMutable(config_.peer);
     if (!peer || peer->layout.scene != layoutSceneKey_ ||
         (!link.pendingLayout && link.sentLayoutRevision == peer->layout.revision)) return;
-    // Do not change a live crossing, a file drop or an in-progress layout drag.
+    // Keep an update queued through outbound control, held inputs and drags.
     if (peerTargets_.empty() || localDisplays_.empty() || controllerRequesting_ || controllerCapturing_ ||
-        lease_ || fileDragActive() || platform_.leftButtonHeld()) return;
+        !link.receiverAllowsLayout(*this) || fileDragActive() || platform_.leftButtonHeld()) return;
 
     if (link.pendingLayout) {
         auto incoming = std::move(*link.pendingLayout);

@@ -437,7 +437,7 @@ struct InputPageView: View {
             return model.sharesLocalKeyboard ? "仅共享键盘，在「\(sharingMenuTitle)」中选择设备" : "本机键盘和鼠标均已停止共享"
         }
         guard model.freeHandoffEnabled else { return "拖动屏幕匹配实际位置，排布会随场景保存" }
-        if model.receiveOwner != nil {
+        if let owner = model.receiveOwner, !owner.canYieldToLocalInput || owner.isReceivingFileDrag {
             let source = model.sharesLocalKeyboard ? "键鼠" : "鼠标"
             return "等对方松开按键或结束拖动，再用本机\(source)接管"
         }

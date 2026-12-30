@@ -2913,6 +2913,9 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
 
     // Keep only the newest geometry while a lease, topology refresh or local edit is in flight.
     var pendingScreenLayout: (scene: InputSceneKey, layout: ScreenLayout)?
+    // An actual input grant, scoped to this connection and desk, can resolve
+    // an ambiguous membership list from before local removals were tracked.
+    var receivedInputScene: InputSceneKey?
     private var offeredScreenLayout: (scene: InputSceneKey, layout: ScreenLayout)?
     private var firstLayoutRetry: (scene: InputSceneKey, after: UInt64)?
     private var answeredScreenLayout: (scene: InputSceneKey, revision: UInt64)?
@@ -3195,6 +3198,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         inputRemoteWallpapers = [:]
         inputRemoteTopology = 0
         pendingScreenLayout = nil
+        receivedInputScene = nil
         resetScreenLayoutOffer()
     }
 

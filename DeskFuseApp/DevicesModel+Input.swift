@@ -35,6 +35,12 @@ extension DevicesModel {
             inputCapture?.stop()
         }
         if previousPhase != source.phase {
+            // The first offer can precede the receiver's scene selection.
+            // Permit one repair per revision when this pair starts sharing.
+            if source.phase == .controlling, freeHandoffEnabled, let layout = routingLayout,
+               routingLayoutScene == currentInputSceneKey {
+                session.allowScreenLayoutReply(scene: currentInputSceneKey, revision: layout.revision)
+            }
             DFLog.info("input", "\(session.logTag) controller \(previousPhase.rawValue)→\(source.phase.rawValue) "
                 + "captureActive=\(inputCapture?.buffer.isActive == true) starting=\(startingInput) switching=\(switchingInput) "
                 + "denial=\(source.denial.map { String(describing: $0) } ?? "none") "
@@ -761,20 +767,27 @@ extension DevicesModel {
         return Set(layout.displays.filter { !available.contains($0.key) }.map(\.key))
     }
 
-    func addPeerToScreenLayout(_ fingerprint: String) {
-        guard !fingerprint.isEmpty, let runtime else { return }
-        DFLog.info("input", "屏幕排布加入设备 tag=\(DFLog.tag(fingerprint))")
-        let sceneStorageKey = currentInputSceneStorageKey
-        let seedPeers = includedScreenPeers.map(\.deviceID.fingerprint)
+    // A mirrored layout has already been composed and saved. Joining its author
+    // must not start a second load of the previous, local-only layout.
+    func includeInCurrentScreenLayout(_ fingerprint: String) -> Bool {
+        guard !fingerprint.isEmpty, let runtime else { return false }
+        if isPeerIncludedInScreenLayout(fingerprint) { return true }
         var next = runtime.preferences
         next.setPeerIncludedInScreenLayout(
             true,
             fingerprint: fingerprint,
-            sceneKey: sceneStorageKey,
-            seedPeers: seedPeers
+            sceneKey: currentInputSceneStorageKey,
+            seedPeers: includedScreenPeers.map(\.deviceID.fingerprint)
         )
         runtime.updatePreferences(next)
+        guard isPeerIncludedInScreenLayout(fingerprint) else { return false }
+        DFLog.info("input", "屏幕排布加入设备 tag=\(DFLog.tag(fingerprint))")
         objectWillChange.send()
+        return true
+    }
+
+    func addPeerToScreenLayout(_ fingerprint: String) {
+        guard includeInCurrentScreenLayout(fingerprint) else { return }
         tickInputEnvironment(broadcastNow: false)
         loadScreenLayout()
         autoEnableCrossingIfReady()

@@ -71,6 +71,11 @@ public struct NativePreferences: Codable, Equatable, Sendable {
     /// controller's screen sharing / KVM layout, keyed by scene storage key
     /// (Wi-Fi SSID or `tb:<16 hex>`).
     public var screenIncludedPeersByScene: [String: [String]] = [:]
+    /// Distinguish a local removal from a peer that has never joined this desk.
+    /// An empty key denotes the default scene, which has no SSID.
+    private var screenRemovalsByScene: [String: [String]] = [:]
+    /// Older explicit lists did not distinguish omission from removal.
+    private var legacyScreenSelections: [String] = []
     public var automaticPeerReconnect = true
     public var automaticPeerUpdate = false
     public var defaultMainTransport: MainTransportMode = .automatic
@@ -194,7 +199,26 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         return isPeerIncludedInScreenLayout(fingerprint)
     }
 
+    public func needsActiveScreenShareForFirstJoin(sceneKey: String?) -> Bool {
+        let key = sceneKey.flatMap { screenIncludedPeersByScene[$0] == nil ? nil : $0 } ?? ""
+        return legacyScreenSelections.contains(key)
+    }
+
+    public func wasRemovedFromScreenLayout(_ fingerprint: String, sceneKey: String?) -> Bool {
+        if let key = sceneKey, screenIncludedPeersByScene[key]?.contains(fingerprint) == true { return false }
+        return screenRemovalsByScene[sceneKey ?? ""]?.contains(fingerprint) == true ||
+            screenRemovalsByScene[""]?.contains(fingerprint) == true
+    }
+
+    private mutating func recordScreenMembership(_ included: Bool, fingerprint: String, sceneKey: String?) {
+        let key = sceneKey ?? ""
+        var removed = Set(screenRemovalsByScene[key] ?? [])
+        if included { removed.remove(fingerprint) } else { removed.insert(fingerprint) }
+        screenRemovalsByScene[key] = removed.isEmpty ? nil : removed.sorted()
+    }
+
     public mutating func setPeerIncludedInScreenLayout(_ included: Bool, fingerprint: String) {
+        recordScreenMembership(included, fingerprint: fingerprint, sceneKey: nil)
         var next = screenIncludedPeers ?? Array(screenLayouts.keys)
         if included {
             if !next.contains(fingerprint) {
@@ -216,6 +240,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
             setPeerIncludedInScreenLayout(included, fingerprint: fingerprint)
             return
         }
+        recordScreenMembership(included, fingerprint: fingerprint, sceneKey: key)
         var next = screenIncludedPeersByScene[key] ?? seedPeers
         if included {
             if !next.contains(fingerprint) {
@@ -236,11 +261,16 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         for key in Array(screenIncludedPeersByScene.keys) {
             screenIncludedPeersByScene[key]?.removeAll { $0 == fingerprint }
         }
+        for key in Array(screenRemovalsByScene.keys) {
+            screenRemovalsByScene[key]?.removeAll { $0 == fingerprint }
+            if screenRemovalsByScene[key]?.isEmpty == true { screenRemovalsByScene[key] = nil }
+        }
     }
 
     private enum CodingKeys: String, CodingKey {
         case schema, automaticHistory, automaticImageOCR, historyPanelHotKeyEnabled, historyPanelHotKey, fileShelfEnabled, shelfHotKey
         case clipboardPausedPeers, clipboardDirections
+        case screenRemovalsByScene, legacyScreenSelections
         case historyRetentionDays, historyExcludedBundleIDs
         case keepAwakeDuringInput, keepAwakeAlways, keepAwakeManualDuration
         case historyEntries, historyPayloadBytes, historyUnlimitedCapacity, clipboardSyncBufferBytes, clipboardSyncBufferUnlimited, transferPayloadBytes, screenLayouts, screenIncludedPeers, screenIncludedPeersByScene, networkInterfaceName, peerConnections, automaticPeerReconnect, automaticPeerUpdate, defaultMainTransport, lanWebEnabled, aiMcpEnabled, aiMcpPort, newPairingPaused, hideDockIcon, appearance, disabledFeatures
@@ -271,6 +301,13 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         screenLayouts = try values.decode([String: PeerScreenLayout].self, forKey: .screenLayouts)
         screenIncludedPeers = try values.decodeIfPresent([String].self, forKey: .screenIncludedPeers)
         screenIncludedPeersByScene = try values.decodeIfPresent([String: [String]].self, forKey: .screenIncludedPeersByScene) ?? [:]
+        screenRemovalsByScene = try values.decodeIfPresent([String: [String]].self, forKey: .screenRemovalsByScene) ?? [:]
+        if values.contains(.screenRemovalsByScene) {
+            legacyScreenSelections = try values.decodeIfPresent([String].self, forKey: .legacyScreenSelections) ?? []
+        } else {
+            legacyScreenSelections = screenIncludedPeersByScene.keys.sorted()
+            if screenIncludedPeers != nil { legacyScreenSelections.append("") }
+        }
         automaticPeerReconnect = try values.decodeIfPresent(Bool.self, forKey: .automaticPeerReconnect) ?? false
         automaticPeerUpdate = try values.decodeIfPresent(Bool.self, forKey: .automaticPeerUpdate) ?? false
         defaultMainTransport = try values.decodeIfPresent(MainTransportMode.self, forKey: .defaultMainTransport) ?? .automatic
@@ -350,6 +387,16 @@ public struct NativePreferences: Codable, Equatable, Sendable {
             for id in included {
                 _ = try DeviceID(fullFingerprint: id)
             }
+        }
+        guard legacyScreenSelections.count <= InputSharingEnvironmentRules.maximumRules + 1,
+              legacyScreenSelections.allSatisfy({ $0.isEmpty || InputSharingEnvironmentRules.isValidSceneStorageKey($0) }),
+              screenRemovalsByScene.count <= InputSharingEnvironmentRules.maximumRules + 1 else {
+            throw HistoryError.invalidData
+        }
+        for (sceneKey, removed) in screenRemovalsByScene {
+            guard sceneKey.isEmpty || InputSharingEnvironmentRules.isValidSceneStorageKey(sceneKey),
+                  removed.count <= 256, Set(removed).count == removed.count else { throw HistoryError.invalidData }
+            for id in removed { _ = try DeviceID(fullFingerprint: id) }
         }
         guard screenIncludedPeersByScene.count <= InputSharingEnvironmentRules.maximumRules else {
             throw HistoryError.invalidData

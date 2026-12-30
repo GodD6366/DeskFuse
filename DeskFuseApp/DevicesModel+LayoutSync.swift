@@ -21,19 +21,23 @@ extension DevicesModel {
               let env = inputEnvironment, !env.pendingTransition, !env.receiverPausedByUser,
               !env.peerReceiverPaused.contains(peer.id.fingerprint), env.sameDeskPeers.contains(peer.id.fingerprint),
               peers.contains(where: { $0.deviceID == peer.id }) else { return false }
-        return !freeHandoffEnabled || isPeerIncludedInScreenLayout(peer.id.fingerprint) ||
-            implicitLayoutPeer == peer.id.fingerprint
+        return true
     }
 
     func canSendScreenLayout(to peer: DevicesPeerSession) -> Bool {
         guard layoutPeerReady(peer), !peer.inputRemoteDisplays.isEmpty else { return false }
-        if freeHandoffEnabled { return true }
-        return canConfigureInputLayout && isPeerIncludedInScreenLayout(peer.id.fingerprint)
+        return (freeHandoffEnabled || canConfigureInputLayout) && isPeerIncludedInScreenLayout(peer.id.fingerprint)
     }
 
     private func canReceiveScreenLayout(from peer: DevicesPeerSession) -> Bool {
         guard layoutPeerReady(peer) else { return false }
-        return freeHandoffEnabled || (!canConfigureInputLayout && inputEnvironment?.controlledByPeer == peer.id.fingerprint)
+        let sender = peer.id.fingerprint
+        if !freeHandoffEnabled { return !canConfigureInputLayout && inputEnvironment?.controlledByPeer == sender }
+        if isPeerIncludedInScreenLayout(sender) { return true }
+        // Only an authenticated sender's own layout containing this Mac can
+        // introduce the pair. Other devices named in it never gain membership.
+        return peer.inputEnvironmentAvailable &&
+            runtime?.preferences.wasRemovedFromScreenLayout(sender, sceneKey: currentInputSceneStorageKey) == false
     }
 
     // A provisional row built from overlapping Windows input origins is not
@@ -76,10 +80,22 @@ extension DevicesModel {
         synchronizeScreenLayouts()
     }
 
-    private var layoutSyncIdle: Bool {
-        canChangeLocalInput && !fileDragSource.isActive && !inputControlling && receiveOwner == nil &&
+    private func canApplyLayout(from peer: DevicesPeerSession) -> Bool {
+        // Old explicit lists cannot tell a previously removed peer from a new
+        // one. Require an actual authorized input session before filling that gap.
+        if freeHandoffEnabled, !isPeerIncludedInScreenLayout(peer.id.fingerprint),
+           runtime?.preferences.needsActiveScreenShareForFirstJoin(sceneKey: currentInputSceneStorageKey) == true,
+           peer.receivedInputScene != currentInputSceneKey { return false }
+        // An incoming lease injects into a physical display. It can remain open
+        // indefinitely while the pointer rests here, without using routingLayout.
+        if receiveOwner != nil || peer.inputLeaseActive {
+            guard freeHandoffEnabled, receiveOwner === peer, peer.inputLeaseActive,
+                  peer.canYieldToLocalInput else { return false }
+        }
+        return canChangeLocalInput && !fileDragSource.isActive && !inputControlling &&
             controlSession == nil && inputCleanup == nil && layoutLoad == nil && layoutController?.model.busy != true &&
-            NSEvent.pressedMouseButtons & 1 == 0 && !sessions.contains { $0.inputLeaseActive || $0.inputReleasePending }
+            NSEvent.pressedMouseButtons & 1 == 0 &&
+            !sessions.contains { $0.inputReleasePending || ($0 !== peer && $0.inputLeaseActive) }
     }
 
     /// Called on receipt, after topology load, and by the existing environment tick.
@@ -87,8 +103,16 @@ extension DevicesModel {
         let scene = currentInputSceneKey
         for peer in sessions {
             if !canSendScreenLayout(to: peer) { peer.resetScreenLayoutOffer() }
-            if peer.pendingScreenLayout != nil, peer.pendingScreenLayout?.scene != scene || !canReceiveScreenLayout(from: peer) {
+            guard canReceiveScreenLayout(from: peer) else {
                 peer.pendingScreenLayout = nil
+                peer.receivedInputScene = nil
+                continue
+            }
+            if peer.pendingScreenLayout?.scene != scene { peer.pendingScreenLayout = nil }
+            if freeHandoffEnabled, receiveOwner === peer, peer.inputLeaseActive {
+                peer.receivedInputScene = scene
+            } else if peer.receivedInputScene != scene || !freeHandoffEnabled {
+                peer.receivedInputScene = nil
             }
         }
         guard !stopping, !savingLayoutMove, layoutLoad == nil,
@@ -96,20 +120,23 @@ extension DevicesModel {
         for peer in sessions {
             guard let pending = peer.pendingScreenLayout, !peer.inputRemoteDisplays.isEmpty else { continue }
             let remote = pending.layout
-            if remote.revision < current.revision {
+            let sender = peer.id.fingerprint
+            let joining = freeHandoffEnabled && !isPeerIncludedInScreenLayout(sender)
+            // A saved revision for this Mac alone (or for another pair) says
+            // nothing about the position of a screen that has never joined.
+            if remote.revision < current.revision && !joining {
                 peer.pendingScreenLayout = nil
                 peer.allowScreenLayoutReply(scene: scene, revision: current.revision)
                 continue
             }
-            guard layoutSyncIdle else { return }
+            guard canApplyLayout(from: peer) else { continue }
             do {
                 let updated = try mergeScreenLayout(remote, from: peer, current: current)
-                if updated == current {
+                if updated == current && !joining {
                     peer.pendingScreenLayout = nil
                     continue
                 }
-                let sender = peer.id.fingerprint
-                if remote.revision == current.revision, sender < current.localDevice,
+                if !joining, remote.revision == current.revision, sender < current.localDevice,
                    !current.displays(of: sender).isEmpty, !needsNativePlacement(peer, in: current) {
                     peer.pendingScreenLayout = nil
                     peer.allowScreenLayoutReply(scene: scene, revision: current.revision)
@@ -124,14 +151,19 @@ extension DevicesModel {
                     // A new lease, another edit or a scene change can race disk I/O.
                     // Leave the pending update queued while input is in use.
                     @MainActor func canApply() -> Bool {
-                        self.layoutSyncIdle && self.currentInputSceneKey == scene && self.routingLayoutScene == scene &&
+                        self.canApplyLayout(from: peer) && self.currentInputSceneKey == scene && self.routingLayoutScene == scene &&
                             self.routingLayout == current && peer.pendingScreenLayout?.layout == remote &&
-                            self.canReceiveScreenLayout(from: peer)
+                            self.canReceiveScreenLayout(from: peer) &&
+                            joining == (self.freeHandoffEnabled && !self.isPeerIncludedInScreenLayout(sender))
                     }
                     guard canApply() else { return }
                     do {
                         try await store.save(updated)
                         guard canApply() else { return }
+                        if joining, !self.includeInCurrentScreenLayout(sender) {
+                            self.recordDiagnostic("screen layout membership could not be saved")
+                            return
+                        }
                         peer.pendingScreenLayout = nil
                         self.layoutUndo.removeAll()
                         self.layoutRedo.removeAll()
@@ -144,7 +176,8 @@ extension DevicesModel {
                         self.layoutController?.model.setUnavailable(self.unavailableLayoutDisplays(updated))
                         self.alignLegacyScreenSides(updated)
                         self.syncFreeHandoffMonitor()
-                        self.broadcastScreenLayout(updated, receivedFrom: peer)
+                        self.broadcastScreenLayout(updated, receivedFrom: updated.revision == remote.revision ? peer : nil)
+                        if joining { self.tickInputEnvironment() }
                     } catch {
                         self.recordDiagnostic("screen layout save failed: \(error)")
                     }
@@ -172,7 +205,11 @@ extension DevicesModel {
                 group.contains { $0.key.displayID == descriptor.id && $0.nativeBounds == descriptor.bounds }
             }
         }
-        let allowed = Set(inventories.filter { matches($0.device.fingerprint, $0.displays) }.map(\.device.fingerprint))
+        let allowed = Set(inventories.filter {
+            // Never let an older invitation reposition the rest of this desk.
+            ($0.device == sender.id || incoming.revision >= current.revision) &&
+                matches($0.device.fingerprint, $0.displays)
+        }.map(\.device.fingerprint))
         let shared = try incoming.filteringPeers(allowed)
         guard let identity, let anchor = current.localDisplays.first, let incomingAnchor = shared.display(anchor.key),
               matches(current.localDevice, inputLocalDisplays), allowed.contains(sender.id.fingerprint)
@@ -199,7 +236,7 @@ extension DevicesModel {
         let disconnected = Set(merged.diagnostics().disconnectedDisplays)
         guard merged.displays(of: sender.id.fingerprint).contains(where: { !disconnected.contains($0.key) })
         else { throw ScreenLayoutError.noAvailablePlacement }
-        return try merged.updatingDisplays(merged.displays, revision: incoming.revision)
+        return try merged.updatingDisplays(merged.displays, revision: max(incoming.revision, current.revision))
     }
 
     func alignLegacyScreenSides(_ layout: ScreenLayout) {
