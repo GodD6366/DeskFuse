@@ -13,6 +13,13 @@ extension DevicesModel {
         inputPhase = source.phase
         switch source.phase {
         case .releasing, .idle, .closed:
+            // A revocation can clear inputCapture before its queued stop
+            // callback runs. Retire this held gesture while we still own it.
+            if let id = fileDragSource.dragID, !fileDragSource.hasReleased {
+                DFLog.fileDrag(.source, id, "lease-ended-held",
+                               "phase=\(source.phase.rawValue) revoked=\(source.revocation?.rawValue ?? "none")")
+                fileDragSource.controlEnded()
+            }
             mouseHardware.stopInputDiversion()
         case .requesting, .granted, .controlling:
             break
@@ -1411,6 +1418,7 @@ extension DevicesModel {
     func drainInputCapture() {
         guard let capture = inputCapture, let session = controlSession, let source = session.inputSource else {
             let orphaned = inputCapture != nil
+            if orphaned { fileDragSource.controlEnded() }
             inputCapture?.stop(); inputCapture = nil
             if orphaned {
                 DFLog.warning("input", "capture orphaned session=\(controlSession != nil) phase=\(inputPhase.rawValue) switching=\(switchingInput)")
