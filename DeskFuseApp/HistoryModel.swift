@@ -426,6 +426,9 @@ final class AppRuntime: ObservableObject {
     }
 
     private func applyFeatureTransitions(from previous: NativePreferences, to current: NativePreferences) {
+        if previous.newPairingPaused != current.newPairingPaused {
+            devices?.newPairingPreferenceChanged()
+        }
         if previous.automaticHistory != current.automaticHistory {
             DFLog.info("settings", "automatic history=\(current.automaticHistory)")
         }
@@ -444,8 +447,10 @@ final class AppRuntime: ObservableObject {
             scheduleAutomaticOCR()
         }
         if previous.isFeatureEnabled(.clipboard) != current.isFeatureEnabled(.clipboard)
-            || previous.clipboardPausedPeers != current.clipboardPausedPeers {
-            for session in devices?.sessions ?? [] where previous.allowsClipboardSync(for: session.id) != current.allowsClipboardSync(for: session.id) {
+            || previous.clipboardPausedPeers != current.clipboardPausedPeers
+            || previous.clipboardDirections != current.clipboardDirections {
+            for session in devices?.sessions ?? [] where previous.allowsClipboardSync(for: session.id) != current.allowsClipboardSync(for: session.id)
+                || previous.clipboardDirection(for: session.id) != current.clipboardDirection(for: session.id) {
                 session.refreshClipboardSyncPreference()
             }
             devices?.clipboardSyncStateChanged()

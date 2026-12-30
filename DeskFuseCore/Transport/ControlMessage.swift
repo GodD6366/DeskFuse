@@ -63,6 +63,9 @@ public struct ControlCapabilities: OptionSet, Equatable, Sendable {
     public static let sharedShelf = Self(rawValue: 1 << 29)
     /// Synchronizes shelf hide events and normalized relative display anchors across participating peers.
     public static let sharedShelfSync = Self(rawValue: 1 << 30)
+    /// Cross-screen drag v2 uses independent Transfer tags. Never negotiate the legacy bit 28.
+    public static let fileDrag = Self(rawValue: 1 << 31)
+    public static let fileDragRequirements: Self = [.fileDrag, .input, .transfer, .bulk, .transferLink]
 }
 
 public struct ControlBinding: Equatable, Sendable {

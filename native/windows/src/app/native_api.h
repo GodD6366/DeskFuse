@@ -51,23 +51,38 @@ DFW_API void dfw_select_peer(DfwHandle* handle, const char* device_key_utf8);
 DFW_API void dfw_connect_peer(DfwHandle* handle, const char* device_key_utf8,
                               const char* host_utf8, std::uint16_t main_port);
 DFW_API void dfw_disconnect_peer(DfwHandle* handle, const char* device_key_utf8);
+DFW_API void dfw_set_share_trend(DfwHandle* handle, const char* device_key_utf8, int enabled);
+
+DFW_API void dfw_set_playback_volume(DfwHandle* handle, const char* device_key_utf8, int volume);
+
+DFW_API void dfw_set_system_audio(DfwHandle* handle, const char* device_key_utf8, int mode);
+DFW_API void dfw_set_screen_link(DfwHandle* handle, const char* device_key_utf8, int enabled);
+DFW_API void dfw_request_screen_action(DfwHandle* handle, const char* device_key_utf8, int lock);
+DFW_API void dfw_screen_session_changed(DfwHandle* handle, int locked);
 DFW_API void dfw_forget_peer(DfwHandle* handle, const char* device_key_utf8);
 DFW_API void dfw_forget_all_peers(DfwHandle* handle);
 DFW_API void dfw_wait_for_peer_connection(DfwHandle* handle, const char* device_key_utf8);
 
 // Core features: clipboard, input, remote desktop, file transfer
+DFW_API void dfw_set_new_pairing_paused(DfwHandle* handle, int paused);
 DFW_API void dfw_set_file_shelf_enabled(DfwHandle* handle, int enabled);
 // UI diagnostics accept short event codes only. Never pass display text or user content.
 DFW_API void dfw_log_event(DfwHandle* handle, const char* category, const char* event_name, int failed);
+DFW_API void dfw_set_clipboard_direction(DfwHandle* handle, const char* peer, int sending, int receiving);
 DFW_API void dfw_set_clipboard_sync(DfwHandle* handle, int enabled);
 DFW_API void dfw_set_input_allowed(DfwHandle* handle, int enabled);
 DFW_API void dfw_toggle_control_mac(DfwHandle* handle);
 
 // Mac-parity input sharing role, 2D screen layout, and seamless edge crossing
+DFW_API void dfw_set_local_input_sharing(DfwHandle* handle, int keyboard, int enabled);
+DFW_API void dfw_set_group_pause_enabled(DfwHandle* handle, int enabled);
+DFW_API void dfw_resume_input_locally(DfwHandle* handle);
+DFW_API void dfw_set_free_handoff(DfwHandle* handle, int enabled);
 DFW_API void dfw_enable_local_controller(DfwHandle* handle);
 DFW_API void dfw_stop_local_controller(DfwHandle* handle);
 DFW_API void dfw_close_incoming_control(DfwHandle* handle);
 DFW_API void dfw_resume_incoming_control(DfwHandle* handle);
+DFW_API void dfw_set_pointer_option(DfwHandle* handle, int option, int value);
 DFW_API void dfw_set_screen_crossing(DfwHandle* handle, int enabled);
 DFW_API void dfw_return_to_local(DfwHandle* handle);
 DFW_API void dfw_set_peer_in_layout(DfwHandle* handle, int included);

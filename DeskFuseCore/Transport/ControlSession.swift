@@ -26,6 +26,10 @@ public struct ControlEffects: Sendable {
     public var routeEndpoints: PeerRouteAdvertisement?
     public var networkMembership: NetworkMembershipMessage?
     public var clipboardCollections: ClipboardCollectionSyncMessage?
+    public var peerRTT: UInt16?
+    public var systemSound: Data?
+    public var groupPause = false
+    public var screenAction: PeerScreenAction?
     public var receivedPong = false
     /// Non-nil when an optional business frame was safely ignored for forward compatibility
     /// (unknown top-level tag, unrecognized sub-protocol payload, or unnegotiated optional capability).
@@ -41,6 +45,16 @@ public struct ControlSession: Sendable {
     public static let pongMilliseconds: UInt64 = 3_000
     public private(set) var binding: ControlBinding?
     public private(set) var windowsRdpPort: UInt16?
+    static let groupPauseHello = ControlHelloExtension(type: 0x4750, value: Data([1]))
+    static let groupPauseTag: UInt8 = 0x24
+    private(set) var groupPauseNegotiated = false
+    static let rttHello = ControlHelloExtension(type: 0x4451, value: Data([1]))
+    static let rttTag: UInt8 = 0x23
+    private(set) var rttNegotiated = false
+    static let soundHello = ControlHelloExtension(type: 0x5341, value: Data([1]))
+    static let soundTag: UInt8 = 0x22
+    private(set) var soundNegotiated = false
+    public private(set) var screenActionsNegotiated = false
     public private(set) var negotiated: ControlCapabilities = []
     public private(set) var sendMaximum = ControlMessage.minimumReceiveMaximum
     var receiveMaximum: Int { options.receiveMaximum }
@@ -106,6 +120,14 @@ public struct ControlSession: Sendable {
                 guard remote.binding.generation > 0, remote.binding.generation < .max,
                       binding == nil || remote.binding == binding else { throw ControlProtocolError.bindingMismatch }
                 windowsRdpPort = remote.windowsRdpPort
+                rttNegotiated = options.capabilities.contains(.input) && remote.capabilities.contains(.input)
+                    && remote.extensions.contains(Self.rttHello)
+                soundNegotiated = options.capabilities.contains(.input) && remote.capabilities.contains(.input)
+                    && min(remote.receiveMaximum, options.receiveMaximum) >= 1946 && remote.extensions.contains(Self.soundHello)
+                groupPauseNegotiated = options.capabilities.contains([.input, .inputEnvironment])
+                    && remote.capabilities.contains([.input, .inputEnvironment]) && remote.extensions.contains(Self.groupPauseHello)
+                screenActionsNegotiated = options.capabilities.contains(.input) &&
+                    remote.capabilities.contains(.input) && remote.extensions.contains(PeerScreenAction.hello)
                 binding = remote.binding
                 negotiated = options.capabilities.intersection(remote.capabilities)
                 sendMaximum = remote.receiveMaximum
@@ -154,6 +176,7 @@ public struct ControlSession: Sendable {
                 if message.requiresSharedShelf, !negotiated.contains(.sharedShelf) { throw ControlProtocolError.unsupportedCapability }
                 if message.requiresSharedShelfSync, !negotiated.contains(.sharedShelfSync) { throw ControlProtocolError.unsupportedCapability }
                 if message.requiresClipboardFiles, !negotiated.contains([.clipboard, .clipboardFiles]) { throw ControlProtocolError.unsupportedCapability }
+                if message.requiresFileDrag, !negotiated.contains(ControlCapabilities.fileDragRequirements) { throw ControlProtocolError.unsupportedCapability }
                 return ControlEffects(transfer: message)
             case let .mouseProfile(remote, message):
                 try validateInputBinding(remote)
@@ -229,8 +252,26 @@ public struct ControlSession: Sendable {
             close()
             throw error
         }
-        if case let .unknown(unknownTag, remote, _) = message {
-            return try receive(.unknown(tag: unknownTag, binding: remote, payload: Data()), now: now)
+        if case let .unknown(unknownTag, remote, payload) = message {
+            // Optional extension tags still go through the common active/binding/rate checks.
+            var effects = try receive(.unknown(tag: unknownTag, binding: remote, payload: Data()), now: now)
+            if unknownTag == Self.rttTag, rttNegotiated, payload.count == 2 {
+                effects.ignoredBusinessTag = nil
+                effects.peerRTT = payload.withUnsafeBytes { UInt16(littleEndian: $0.loadUnaligned(as: UInt16.self)) }
+            }
+            if unknownTag == Self.soundTag, soundNegotiated, Self.soundValid(payload) {
+                effects.ignoredBusinessTag = nil
+                effects.systemSound = payload
+            }
+            if unknownTag == Self.groupPauseTag, groupPauseNegotiated, payload == Data([1]) {
+                effects.ignoredBusinessTag = nil
+                effects.groupPause = true
+            }
+            if unknownTag == PeerScreenAction.tag, screenActionsNegotiated, let action = PeerScreenAction(payload: payload) {
+                effects.ignoredBusinessTag = nil
+                effects.screenAction = action
+            }
+            return effects
         }
         // Snapshot before validating optional business capability so an unnegotiated optional
         // business message never kills the live ControlSession (and LAN update channel).
@@ -246,6 +287,32 @@ public struct ControlSession: Sendable {
             }
             return try receive(.unknown(tag: tag, binding: remote, payload: Data()), now: now)
         }
+    }
+
+    func rttSample(_ value: UInt16) throws -> ControlMessage {
+        guard isActive, let binding, rttNegotiated else { throw ControlProtocolError.notReady }
+        return .unknown(tag: Self.rttTag, binding: binding, payload: Data([UInt8(truncatingIfNeeded: value), UInt8(value >> 8)]))
+    }
+
+    private static func soundValid(_ payload: Data) -> Bool {
+        // Receiver subscription state or 20 ms of 48 kHz mono signed PCM16LE.
+        (payload.count == 1 && (payload.first == 0 || payload.first == 1))
+            || (payload.count == 1921 && payload.first == 2)
+    }
+
+    func systemSound(_ payload: Data) throws -> ControlMessage {
+        guard isActive, let binding, soundNegotiated, Self.soundValid(payload) else { throw ControlProtocolError.notReady }
+        return .unknown(tag: Self.soundTag, binding: binding, payload: payload)
+    }
+
+    func groupPause() throws -> ControlMessage {
+        guard isActive, let binding, groupPauseNegotiated else { throw ControlProtocolError.notReady }
+        return .unknown(tag: Self.groupPauseTag, binding: binding, payload: Data([1]))
+    }
+
+    func screenAction(_ action: PeerScreenAction) throws -> ControlMessage {
+        guard isActive, let binding, screenActionsNegotiated else { throw ControlProtocolError.notReady }
+        return .unknown(tag: PeerScreenAction.tag, binding: binding, payload: action.payload)
     }
 
     public func deliveryProbe(_ bytes: Data) throws -> ControlMessage {
@@ -293,6 +360,7 @@ public struct ControlSession: Sendable {
         if message.requiresSharedShelf, !negotiated.contains(.sharedShelf) { throw ControlProtocolError.unsupportedCapability }
         if message.requiresSharedShelfSync, !negotiated.contains(.sharedShelfSync) { throw ControlProtocolError.unsupportedCapability }
         if message.requiresClipboardFiles, !negotiated.contains([.clipboard, .clipboardFiles]) { throw ControlProtocolError.unsupportedCapability }
+        if message.requiresFileDrag, !negotiated.contains(ControlCapabilities.fileDragRequirements) { throw ControlProtocolError.unsupportedCapability }
         guard try message.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
         return .transfer(binding, message)
     }
@@ -413,7 +481,8 @@ public struct ControlSession: Sendable {
     private func hello() throws -> ControlHello {
         guard let binding else { throw ControlProtocolError.bindingMismatch }
         return ControlHello(device: local, initiator: initiator, binding: binding, capabilities: options.capabilities,
-                            required: options.required, receiveMaximum: options.receiveMaximum)
+                            required: options.required, receiveMaximum: options.receiveMaximum,
+                            extensions: options.capabilities.contains(.input) ? [PeerScreenAction.hello, Self.soundHello, Self.rttHello, Self.groupPauseHello] : [])
     }
     private func requireActive(_ remote: ControlBinding) throws {
         guard isActive else { throw ControlProtocolError.notReady }

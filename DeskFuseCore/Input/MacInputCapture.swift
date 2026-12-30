@@ -259,10 +259,13 @@ public struct MacCaptureReducer {
     private let forwardsFn: Bool
     private let forwardsAux: Bool
     private let forwardsTrackpad: Bool
-    public init(forwardsFn: Bool = true, forwardsAux: Bool = false, forwardsTrackpad: Bool = false) {
+    /// `initiallyHeld`: buttons already physically down when capture starts (a file drag carried across the edge).
+    /// They are announced to the peer in the Enter record, so their later release is a normal release, not a protocol fault.
+    public init(forwardsFn: Bool = true, forwardsAux: Bool = false, forwardsTrackpad: Bool = false, initiallyHeld: Set<InputControl> = []) {
         self.forwardsFn = forwardsFn
         self.forwardsAux = forwardsAux
         self.forwardsTrackpad = forwardsTrackpad
+        held = initiallyHeld
     }
     /// A tap disable can swallow the matching Caps up edge. Re-arm the edge
     /// tracker so the next physical press is still forwarded.
@@ -473,10 +476,13 @@ private final class MacTapContext {
     private var currentLocalCaps: (() -> Bool?)?
     private var tap: CFMachPort?
     private let forwardsTrackpad: Bool
-    init(buffer: MacCaptureBuffer, forwardsFn: Bool, forwardsAux: Bool, forwardsTrackpad: Bool) {
+    private let sharesKeyboard: Bool
+    init(buffer: MacCaptureBuffer, forwardsFn: Bool, forwardsAux: Bool, forwardsTrackpad: Bool,
+         sharesKeyboard: Bool, initiallyHeld: Set<InputControl>) {
+        self.sharesKeyboard = sharesKeyboard
         self.buffer = buffer
         self.forwardsTrackpad = forwardsTrackpad
-        reducer = MacCaptureReducer(forwardsFn: forwardsFn, forwardsAux: forwardsAux, forwardsTrackpad: forwardsTrackpad)
+        reducer = MacCaptureReducer(forwardsFn: forwardsFn, forwardsAux: forwardsAux, forwardsTrackpad: forwardsTrackpad, initiallyHeld: initiallyHeld)
     }
     func attach(tap: CFMachPort, gestureTap: CFMachPort?) {
         self.tap = tap
@@ -525,6 +531,7 @@ private final class MacTapContext {
                 buffer.stop(.emergency)
                 return nil
             }
+            guard sharesKeyboard else { return Unmanaged.passUnretained(event) }
             if !synthetic, type == .keyDown, key == kVK_F1 || key == kVK_F2 {
                 brightnessKeys.observeFunctionKey(key, now: Self.now)
             }
@@ -655,17 +662,26 @@ public final class MacInputCapture: Sendable {
     private let forwardsFn: Bool
     private let forwardsAux: Bool
     private let forwardsTrackpad: Bool
+    /// Buttons allowed to be down when capture starts (see `FileDragGate`). Empty for every ordinary capture.
+    public let initiallyHeldButtons: Set<UInt8>
+    private let sharesKeyboard: Bool
+    private let sharesMouse: Bool
     private final class Lifetime: Sendable {
         struct State { var started = false; var finished = false; var returnPoint: CGPoint?; var restored = false }
         let state = Mutex(State())
     }
     private let lifetime = Lifetime()
     public init(deadline: UInt64, forwardsFn: Bool = true, forwardsAux: Bool = false, forwardsTrackpad: Bool = false,
+                initiallyHeldButtons: Set<UInt8> = [],
+                sharesKeyboard: Bool = true, sharesMouse: Bool = true,
                 onReady: @escaping @Sendable () -> Void) {
         buffer = MacCaptureBuffer(deadline: deadline, onReady: onReady)
-        self.forwardsFn = forwardsFn
-        self.forwardsAux = forwardsAux
-        self.forwardsTrackpad = forwardsTrackpad
+        self.initiallyHeldButtons = initiallyHeldButtons
+        self.sharesKeyboard = sharesKeyboard
+        self.sharesMouse = sharesMouse
+        self.forwardsFn = sharesKeyboard && forwardsFn
+        self.forwardsAux = sharesKeyboard && forwardsAux
+        self.forwardsTrackpad = sharesMouse && forwardsTrackpad
     }
 
     /// Returns true when a physical mouse button or active modifier key is held,
@@ -677,6 +693,7 @@ public final class MacInputCapture: Sendable {
     public static func hasBlockingHeldControls(
         modifierFlags: CGEventFlags,
         forwardsFn: Bool = true,
+        allowingButtons: Set<UInt32> = [],
         buttonIsDown: (UInt32) -> Bool
     ) -> Bool {
         var blockingModifiers: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskCommand]
@@ -686,13 +703,14 @@ public final class MacInputCapture: Sendable {
         if !modifierFlags.intersection(blockingModifiers).isEmpty {
             return true
         }
-        return (0..<32).contains(where: buttonIsDown)
+        return (0..<32).contains { !allowingButtons.contains($0) && buttonIsDown($0) }
     }
 
-    public static func hasBlockingHeldControls(forwardsFn: Bool = true) -> Bool {
+    public static func hasBlockingHeldControls(forwardsFn: Bool = true, allowingButtons: Set<UInt32> = []) -> Bool {
         hasBlockingHeldControls(
             modifierFlags: CGEventSource.flagsState(.hidSystemState),
             forwardsFn: forwardsFn,
+            allowingButtons: allowingButtons,
             buttonIsDown: { index in
                 guard let button = CGMouseButton(rawValue: index) else { return false }
                 return CGEventSource.buttonState(.hidSystemState, button: button)
@@ -705,6 +723,7 @@ public final class MacInputCapture: Sendable {
         let first = lifetime.state.withLock { value in if value.started { return false }; value.started = true; return true }
         guard first else { throw MacCaptureError.tapUnavailable }
         let buffer = buffer, lifetime = lifetime, forwardsFn = forwardsFn, forwardsAux = forwardsAux, forwardsTrackpad = forwardsTrackpad
+        let heldButtons = initiallyHeldButtons, sharesKeyboard = self.sharesKeyboard, sharesMouse = self.sharesMouse
         try await withCheckedThrowingContinuation { (completion: CheckedContinuation<Void, any Error>) in
             let thread = Thread {
                 guard MacBackgroundCursor.ownership.lock(before: Date(timeIntervalSinceNow: 0.05)) else {
@@ -721,19 +740,25 @@ public final class MacInputCapture: Sendable {
                         state.finished = true
                         return state.restored ? nil : state.returnPoint
                     }
-                    if let pending { _ = CGWarpMouseCursorPosition(pending); Self.recouple() }
+                    if sharesMouse, let pending { _ = CGWarpMouseCursorPosition(pending); Self.recouple() }
                 }
                 if let blocker = MacInputEnvironment.current().captureBlocker {
                     completion.resume(throwing: blocker); return
                 }
                 guard buffer.check(now: MacTapContext.now) else { completion.resume(throwing: MacCaptureError.expired); return }
-                guard !Self.hasBlockingHeldControls(forwardsFn: forwardsFn) else {
+                guard !Self.hasBlockingHeldControls(forwardsFn: forwardsFn, allowingButtons: Set(heldButtons.map(UInt32.init))) else {
                     completion.resume(throwing: MacCaptureError.keysHeld)
                     return
                 }
-                let context = MacTapContext(buffer: buffer, forwardsFn: forwardsFn, forwardsAux: forwardsAux, forwardsTrackpad: forwardsTrackpad)
-                let types: [CGEventType] = [MacAuxiliaryKey.type, .keyDown, .keyUp, .flagsChanged, .mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
-                                           .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp, .scrollWheel]
+                let context = MacTapContext(buffer: buffer, forwardsFn: forwardsFn, forwardsAux: forwardsAux, forwardsTrackpad: forwardsTrackpad,
+                                            sharesKeyboard: sharesKeyboard, initiallyHeld: Set(heldButtons.map { InputControl.button($0) }))
+                // The emergency shortcut stays local even during mouse-only control.
+                var types: [CGEventType] = [.keyDown]
+                if sharesKeyboard { types += [MacAuxiliaryKey.type, .keyUp, .flagsChanged] }
+                if sharesMouse {
+                    types += [.mouseMoved, .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+                              .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp, .scrollWheel]
+                }
                 let mask = types.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << $1.rawValue) }
                 let callback: CGEventTapCallBack = { _, type, event, info in
                     guard let info else { return Unmanaged.passUnretained(event) }
@@ -759,20 +784,25 @@ public final class MacInputCapture: Sendable {
                 CGEvent.tapEnable(tap: tap, enable: false)
                 // Also catch auxiliary keys synthesized after the HID tap. Keys
                 // already consumed at HID never reach this session tap.
-                var sessionMask = MacGestureField.tapMask
+                var sessionMask = sharesMouse ? MacGestureField.tapMask : 0
                 if forwardsAux && !sessionFallback {
                     sessionMask |= CGEventMask(1) << MacAuxiliaryKey.type.rawValue
                 }
-                let gestureTap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                let gestureTap = sessionMask == 0 ? nil : CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                                                    eventsOfInterest: sessionMask, callback: callback, userInfo: userInfo)
                 let gestureSource = gestureTap.flatMap { CFMachPortCreateRunLoopSource(nil, $0, 0) }
-                if gestureSource == nil { DFLog.warning("trackpad", "gesture tap unavailable; gestures stay local") }
+                if sharesMouse, gestureSource == nil { DFLog.warning("trackpad", "gesture tap unavailable; gestures stay local") }
                 MacEventSuppression.clear()
                 let origin = CGEvent(source: nil)?.location
-                let cursor: MacParkedCursor
+                let cursor: MacParkedCursor?
                 do {
-                    guard let origin else { throw MacCaptureError.cursorUnavailable }
-                    cursor = try MacParkedCursor(near: origin)
+                    if sharesMouse {
+                        guard let origin else { throw MacCaptureError.cursorUnavailable }
+                        cursor = try MacParkedCursor(near: origin)
+                        DFLog.info("input", "跨屏捕获已隐藏本机光标")
+                    } else {
+                        cursor = nil
+                    }
                 } catch {
                     if let origin { _ = CGWarpMouseCursorPosition(origin) }
                     Self.recouple()
@@ -781,15 +811,16 @@ public final class MacInputCapture: Sendable {
                     CFMachPortInvalidate(tap)
                     completion.resume(throwing: error); return
                 }
-                DFLog.info("input", "跨屏捕获已隐藏本机光标")
                 defer {
-                    let point = lifetime.state.withLock { state in state.restored = true; return state.returnPoint ?? origin }
-                    if let point { _ = CGWarpMouseCursorPosition(point) }
-                    Self.recouple()
-                    if cursor.restoreVisibility() {
-                        DFLog.info("input", "跨屏捕获结束，已恢复本机光标")
-                    } else {
-                        DFLog.warning("input", "跨屏捕获结束，系统未能恢复本机光标")
+                    if let cursor {
+                        let point = lifetime.state.withLock { state in state.restored = true; return state.returnPoint ?? origin }
+                        if let point { _ = CGWarpMouseCursorPosition(point) }
+                        Self.recouple()
+                        if cursor.restoreVisibility() {
+                            DFLog.info("input", "跨屏捕获结束，已恢复本机光标")
+                        } else {
+                            DFLog.warning("input", "跨屏捕获结束，系统未能恢复本机光标")
+                        }
                     }
                 }
                 context.attach(tap: tap, gestureTap: gestureSource == nil ? nil : gestureTap)
@@ -802,7 +833,7 @@ public final class MacInputCapture: Sendable {
                     }
                     let now = MacTapContext.now
                     guard buffer.check(now: now) else { CFRunLoopStop(CFRunLoopGetCurrent()); return }
-                    guard cursor.maintain(now: now) else {
+                    guard cursor?.maintain(now: now) != false else {
                         DFLog.warning("input", "无法维持本机光标隐藏，已停止跨屏捕获")
                         buffer.stop(.tapDisabled)
                         CFRunLoopStop(CFRunLoopGetCurrent())

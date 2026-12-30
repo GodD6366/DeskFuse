@@ -63,17 +63,17 @@ struct NativeFileShelfTests {
         #expect(try JSONDecoder().decode(NativePreferences.self, from: currentPreferences).shelfHotKey == preferences.shelfHotKey)
     }
 
-    @Test func shelfIsEnabledForNewAndExistingInstallsAndRemembersOptOut() throws {
+    @Test func shelfDefaultsToOffAndRemembersExplicitOptIn() throws {
         var preferences = NativePreferences()
         preferences.shelfHotKey = NativeHistoryPanelHotKeyDefaults.shelfBinding
-        #expect(preferences.fileShelfAvailable)
+        #expect(!preferences.fileShelfAvailable)
         var old = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(preferences)) as? [String: Any])
         old.removeValue(forKey: "fileShelfEnabled")
         let migrated = try JSONDecoder().decode(NativePreferences.self, from: JSONSerialization.data(withJSONObject: old))
-        #expect(migrated.fileShelfAvailable)
-        preferences.fileShelfEnabled = false
+        #expect(!migrated.fileShelfAvailable)
+        preferences.fileShelfEnabled = true
         let restored = try JSONDecoder().decode(NativePreferences.self, from: JSONEncoder().encode(preferences))
-        #expect(!restored.fileShelfAvailable && restored.isFeatureEnabled(.files))
+        #expect(restored.fileShelfAvailable && restored.isFeatureEnabled(.files))
         #expect(restored.shelfHotKey == preferences.shelfHotKey)
     }
 

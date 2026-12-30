@@ -565,6 +565,23 @@ struct MainShellView: View {
 
     private var topBarOverflowMenu: some View {
         Menu {
+            if state.page == .clipboard, let devices = runtime.devices, runtime.preferences.isFeatureEnabled(.clipboard) {
+                ForEach(devices.sessions, id: \.id) { session in
+                    Menu(session.peer.name) {
+                        Picker("剪贴板同步", selection: Binding(
+                            get: { session.clipboardDirection },
+                            set: { session.setClipboardDirection($0) }
+                        )) {
+                            Text("双向").tag(ClipboardSyncDirection.both)
+                            Text("仅发送").tag(ClipboardSyncDirection.sendOnly)
+                            Text("仅接收").tag(ClipboardSyncDirection.receiveOnly)
+                            Text("关闭").tag(ClipboardSyncDirection.paused)
+                        }
+                        .pickerStyle(.inline)
+                    }
+                }
+                Divider()
+            }
             Button(state.sidebarVisible ? "隐藏侧栏" : "显示侧栏") {
                 withMotion(DFMotion.snappy) { state.sidebarVisible.toggle() }
             }

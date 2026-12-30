@@ -14,6 +14,7 @@ struct SettingsPageView: View {
     var openUpdateSheet: () -> Void = {}
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var generalQuery = ""
     @State private var loginEnabled = false
     @State private var loginRequiresApproval = false
     @State private var loginBusy = false
@@ -82,7 +83,41 @@ struct SettingsPageView: View {
 
     // MARK: - 通用
 
+    private enum GroupIndex: String, CaseIterable {
+        case appearance = "外观模式 浅色 深色 系统 登录时启动 开机 自动启动 隐藏 Dock 图标 保持唤醒 常亮 睡眠 暂停新配对 附近 隐私"
+        case pointer = "键鼠共享 鼠标 指针 全屏防误触 游戏 演示 跨屏阻力 角落保护 边缘 快捷键 临时放行 锁定 跳转 切换 设备 速度 频率 Hz 键盘 交换 Command Control"
+        case history = "剪贴板历史 收集 截图 识别 图片 文字 OCR 搜索 容量 大小 保留 天数 自动清理"
+        case features = "功能管理 剪贴板同步 键鼠共享 远程桌面 远程控制 局域网传输 手机 共享文件 工作流 麦克风 音频"
+        case tools = "常用工具 剪贴板浮窗 快捷键 文件暂存区 暂存抽屉 拖放 晃动"
+    }
+
     @ViewBuilder private func general(_ proxy: ScrollViewProxy) -> some View {
+        let words = generalQuery.split(whereSeparator: { $0.isWhitespace })
+        let groups = GroupIndex.allCases.filter { group in
+            words.allSatisfy { group.rawValue.localizedCaseInsensitiveContains(String($0)) }
+        }
+        DFSearchField(placeholder: "搜索通用设置", text: $generalQuery)
+        if groups.isEmpty { Text("未找到匹配的通用设置").font(DFType.caption).dfSecondaryText() }
+        if groups.contains(.appearance) { appearanceSettings }
+        VStack(spacing: 0) {
+            if groups.contains(.pointer), let devices = runtime.devices {
+                PointerSettings(model: devices, controls: devices.pointerControls, searching: !words.isEmpty)
+            }
+            if groups.contains(.history) {
+                SettingsDisclosure("剪贴板历史", icon: .clipboard, summary: Self.historySummary(runtime.preferences),
+                                   initiallyExpanded: !words.isEmpty) { clipboardHistorySection }
+            }
+            if groups.contains(.features) {
+                SettingsDisclosure("功能管理", icon: .sliders, summary: Self.featureSummary(runtime.preferences),
+                                   initiallyExpanded: featureTarget != nil || !words.isEmpty) { featureControls }
+                    .id(ScrollTarget.features)
+                    .onAppear { if featureTarget != nil { proxy.scrollTo(ScrollTarget.features, anchor: .top) } }
+            }
+        }.id(words.isEmpty)
+        if groups.contains(.tools) { tools }
+    }
+
+    private var appearanceSettings: some View {
         DFSection("外观与运行", icon: .monitor, padding: DFSpace.m) {
             DFSettingRow(title: "外观模式") {
                 DFSegmented(
@@ -112,22 +147,16 @@ struct SettingsPageView: View {
             ))
             .disabled(!runtime.preferencesLoaded)
             DFDivider()
+            DFToggleRow("暂停新配对", detail: "停止向附近设备公开配对，暂停加入新设备。已配对设备仍可发现和自动重连。", isOn: Binding(
+                get: { runtime.preferences.newPairingPaused },
+                set: { paused in runtime.updatePreferences { $0.newPairingPaused = paused } }
+            ))
+            .disabled(!runtime.preferencesLoaded)
+            DFDivider()
             KeepAwakeSettingsRow(keepAwake: runtime.keepAwake, canChange: runtime.canChangeKeepAwake,
                                  select: runtime.setKeepAwake)
         }
 
-        VStack(spacing: 0) {
-            SettingsDisclosure("剪贴板历史", icon: .clipboard, summary: Self.historySummary(runtime.preferences)) {
-                clipboardHistorySection
-            }
-            SettingsDisclosure("功能管理", icon: .sliders, summary: Self.featureSummary(runtime.preferences),
-                               initiallyExpanded: featureTarget != nil) {
-                featureControls
-            }
-            .id(ScrollTarget.features)
-            .onAppear { if featureTarget != nil { proxy.scrollTo(ScrollTarget.features, anchor: .top) } }
-        }
-        tools
     }
 
     private var tools: some View {

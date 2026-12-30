@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -77,6 +78,25 @@ struct EdgeSample {
     double prevY = 0;
     double curX = 0;
     double curY = 0;
+    bool localActivation = false;
+    bool keyboardActivation = false;
+    bool leftButtonHeld = false;
+};
+
+// One native drag runs on its own STA. The probe publishes paths before done;
+// on a receiving drag the engine publishes verified local paths before ready.
+struct FileDragJob {
+    std::atomic<bool> cancelled{}, released{}, ready{}, done{};
+    std::vector<std::filesystem::path> paths;
+    Bytes summary;
+    bool dropped = false;
+    std::filesystem::path temporary;
+    ~FileDragJob() {
+        if (!temporary.empty()) {
+            std::error_code ignored;
+            std::filesystem::remove_all(temporary, ignored);
+        }
+    }
 };
 
 // Platform boundary. All methods are called on the engine thread except
@@ -112,6 +132,7 @@ class Platform {
     virtual bool inputDesktopAvailable() { return true; }
     virtual void applyInput(const InjectionBatch& batch) = 0;
     virtual void releaseInput() = 0;
+    virtual bool foregroundFullscreen() { return false; }
     virtual void setCursorPosition(double x, double y) {
         (void)x;
         (void)y;
@@ -120,6 +141,14 @@ class Platform {
         (void)callback;
         return false;
     }
+    virtual void setHandoffOnly(bool) {}
+    virtual void setSharedDevices(bool, bool) {}
+    virtual void setGroupPauseMonitor(bool) {}
+    virtual bool consumeGroupPauseHold() { return false; }
+    virtual bool leftButtonHeld() const { return false; }
+    virtual bool cancelLocalFileDrag() { return false; }
+    virtual bool startFileDrag(const std::shared_ptr<FileDragJob>&, bool /*probe*/) { return false; }
+    virtual void wakeFileDrag() {}
     virtual void stopEdgeMonitor() {}
     virtual bool startCapture(std::function<void(const CaptureEvent&)> callback) {
         (void)callback;

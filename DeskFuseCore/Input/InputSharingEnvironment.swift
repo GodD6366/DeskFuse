@@ -242,6 +242,8 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
     private var peers: [String: PeerPresence] = [:]
     private var peerContexts: [String: PeerLinkContext] = [:]
     private var lastClaimWinner: String?
+    // Physical takeovers select the live controller without rewriting an existing scene preference.
+    private var handoffController: String?
     public private(set) var preferencesDirty = false
 
     public init(
@@ -386,7 +388,7 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
             let temporaryClaim: UInt64? = temporary == localDevice
                 ? (localControllerEnabled ? localClaimedAtMs : nil)
                 : (peers[temporary]?.isController == true ? peers[temporary]?.claimedAtMs : nil)
-            if temporaryClaim.map({ claim > $0 }) ?? true {
+            if temporaryClaim.map({ claim > $0 || (claim == $0 && peer > temporary) }) ?? true {
                 temporaryController = nil
             }
         }
@@ -431,6 +433,7 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
             return
         }
 
+        handoffController = remember ? nil : controller
         if controller == localDevice, localControllerEnabled {
             localClaimedAtMs = wallClockMs
             preferencesDirty = true
@@ -525,17 +528,24 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
         connectedPeers: Set<String>,
         activeIncomingPeer: String?,
         isActivelyControlling: Bool,
-        peerContexts incomingContexts: [String: PeerLinkContext] = [:]
+        peerContexts incomingContexts: [String: PeerLinkContext] = [:],
+        rememberSelection: Bool = true
     ) -> [InputLeaseWireMessage] {
+        handoffController = rememberSelection ? nil : localDevice
         localControllerEnabled = true
-        localClaimedAtMs = max(wallClockMs, (localClaimedAtMs ?? 0) &+ 1)
+        // Desk clocks need not agree. Advance past the newest observed local-desk
+        // claim so a physical handoff does not lose to the previous controller.
+        let latest = peers.values.reduce(localClaimedAtMs ?? 0) { value, peer in
+            scope(for: peer).isSameDesk ? max(value, peer.claimedAtMs ?? 0) : value
+        }
+        localClaimedAtMs = max(wallClockMs, latest == .max ? latest : latest + 1)
         temporaryController = localDevice
         pausedController = nil
         pausedControllerClaimedAtMs = nil
         preferencesDirty = true
 
         var outgoing: [InputLeaseWireMessage] = []
-        if pendingSSID == nil, let storageKey = effectiveSceneKey.storageKey,
+        if rememberSelection, pendingSSID == nil, let storageKey = effectiveSceneKey.storageKey,
            rules[storageKey] != nil || rules.count < InputSharingEnvironmentRules.maximumRules {
             rules[storageKey] = localDevice
         }
@@ -549,7 +559,7 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
         )
         if temporaryController != localDevice {
             temporaryController = localDevice
-            if pendingSSID == nil, let storageKey = effectiveSceneKey.storageKey,
+            if rememberSelection, pendingSSID == nil, let storageKey = effectiveSceneKey.storageKey,
                rules[storageKey] != nil || rules.count < InputSharingEnvironmentRules.maximumRules {
                 rules[storageKey] = localDevice
             }
@@ -567,7 +577,7 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
         outgoing.append(.controllerSelection(
             controller: localDevice,
             ssid: settledSSID,
-            remember: settledStorageKey != nil
+            remember: rememberSelection && settledStorageKey != nil
         ))
         outgoing.append(presenceMessage())
         return outgoing
@@ -582,6 +592,7 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
         isActivelyControlling: Bool,
         peerContexts incomingContexts: [String: PeerLinkContext] = [:]
     ) -> [InputLeaseWireMessage] {
+        handoffController = nil
         localControllerEnabled = false
         localClaimedAtMs = nil
         if temporaryController == localDevice {
@@ -756,6 +767,7 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
         if candidateSceneKey != effectiveSceneKey {
             if ssidChanged || !isActivelyControlling {
                 effectiveSceneKey = candidateSceneKey
+                handoffController = nil
                 if !ssidChanged {
                     temporaryController = nil
                     layoutPending = true
@@ -848,7 +860,7 @@ public struct InputEnvironmentEngine: Equatable, Sendable {
                        nextSelected == nil, rules[storageKey] == localDevice {
                         rules.removeValue(forKey: storageKey)
                         preferencesDirty = true
-                    } else if let winner = nextSelected,
+                    } else if let winner = nextSelected, winner != handoffController,
                               sameSceneCandidates.contains(winner),
                               rules[storageKey] != winner,
                               rules[storageKey] != nil || rules.count < InputSharingEnvironmentRules.maximumRules {

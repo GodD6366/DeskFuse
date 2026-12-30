@@ -34,6 +34,8 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         HorizontalContentAlignment = HorizontalAlignment.Stretch,
         Padding = new Thickness(20, 8, 20, 28),
     };
+    private readonly TextBox _generalSearch = new() { PlaceholderText = "搜索通用设置", Margin = new Thickness(20, 4, 20, 4) };
+    private bool _pointerExpanded;
     private bool _historyExpanded, _featuresExpanded, _logsExpanded, _compatibilityExpanded;
     private TextBlock? _logText;
     private Border? _updateSection;
@@ -44,9 +46,18 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         var layout = new Grid();
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         layout.RowDefinitions.Add(new RowDefinition());
+        layout.RowDefinitions.Insert(1, new RowDefinition { Height = GridLength.Auto });
         layout.Children.Add(_compactTabs);
+        Grid.SetRow(_generalSearch, 1);
+        layout.Children.Add(_generalSearch);
+        _generalSearch.TextChanged += (_, _) =>
+        {
+            if (_tab != SettingsTab.General) return;
+            Rebuild();
+            if (_scroll.IsLoaded) _scroll.ChangeView(null, 0, null, true);
+        };
         _scroll.Content = _contentStack;
-        Grid.SetRow(_scroll, 1);
+        Grid.SetRow(_scroll, 2);
         layout.Children.Add(_scroll);
         Content = layout;
     }
@@ -67,7 +78,13 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
             _state.ClipboardEnabled != state.ClipboardEnabled || _state.ClipboardFilesEnabled != state.ClipboardFilesEnabled;
         var refresh = _tab switch
         {
-            SettingsTab.General => peerChanged || _state.FileShelfEnabled != state.FileShelfEnabled ||
+            SettingsTab.General => peerChanged || _state.Controlling != state.Controlling ||
+                _state.NewPairingPaused != state.NewPairingPaused ||
+                _state.PointerFullScreenGuard != state.PointerFullScreenGuard ||
+                _state.PointerShortcuts != state.PointerShortcuts || _state.PointerLocked != state.PointerLocked ||
+                _state.PointerGain != state.PointerGain || _state.PointerPollLimit != state.PointerPollLimit ||
+                _state.PointerResistance != state.PointerResistance || _state.PointerCorners != state.PointerCorners ||
+                _state.PointerSwapModifiers != state.PointerSwapModifiers || _state.FileShelfEnabled != state.FileShelfEnabled ||
                 _state.InputRoleState != state.InputRoleState || _state.ScreenCrossingEnabled != state.ScreenCrossingEnabled ||
                 !ReferenceEquals(_history, history),
             SettingsTab.Permissions => peerChanged || _state.InputAllowed != state.InputAllowed ||
@@ -109,6 +126,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         _contentStack.Children.Clear();
         _logText = null;
         _updateSection = null;
+        _generalSearch.Visibility = _tab == SettingsTab.General ? Visibility.Visible : Visibility.Collapsed;
         switch (_tab)
         {
             case SettingsTab.General: BuildGeneral(); break;
@@ -143,13 +161,17 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         label.Children.Add(header);
         var section = new Expander
         {
-            Header = label, Content = body, IsExpanded = expanded, CornerRadius = new CornerRadius(14),
+            Header = label, Content = body, IsExpanded = expanded || (_tab == SettingsTab.General && !string.IsNullOrWhiteSpace(_generalSearch.Text)), CornerRadius = new CornerRadius(14),
             HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
         };
         section.Expanding += (_, _) => save(true);
         section.Collapsed += (_, _) => save(false);
         return section;
     }
+
+    private bool Matches(string keywords) =>
+        _generalSearch.Text.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .All(word => keywords.Contains(word, StringComparison.OrdinalIgnoreCase));
 
     private void BuildGeneral()
     {
@@ -213,14 +235,18 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
             awake.SelectedIndex = _shell.KeepAwakeMode;
             _shell.ShowToast("无法应用保持唤醒设置，已恢复原选项");
         };
-        _contentStack.Children.Add(MakeSection("外观与运行", new UIElement[]
+        if (Matches("外观与运行 模式 浅色 深色 跟随系统 登录时启动 开机 自动启动 保持唤醒 常亮 睡眠 暂停新配对 附近 隐私"))
+            _contentStack.Children.Add(MakeSection("外观与运行", new UIElement[]
         {
             MakeSettingRow("外观模式", "", themeSeg),
             MakeSettingRow("登录时启动", startup.HasValue ? "当前用户登录 Windows 时自动打开 DeskFuse。" : "无法读取系统启动项。", loginSwitch),
+            MakeSettingRow("暂停新配对", "停止向附近设备公开配对，暂停加入新设备。已配对设备仍可发现和自动重连。",
+                MakeSwitch(_state.NewPairingPaused, _shell.Engine.SetNewPairingPaused)),
             MakeSettingRow("保持唤醒", "控制时包括共享键鼠的控制端和被控端。仅阻止自动休眠，退出应用即解除。", awake),
         }));
 
-        BuildHistory();
+        if (Matches("剪贴板历史 收集 内容 搜索 识别 图片 文字 OCR 容量 大小 保留 天数 清理")) BuildHistory();
+        if (Matches("键鼠共享 跨屏与指针 全屏防误触 游戏 演示 边缘 角落保护 跨屏阻力 频率 速度 快捷键 跳转 锁定 鼠标 交换 Windows Ctrl 键盘")) BuildPointerControls();
         var roleSummary = _state.InputRoleState switch
         {
             "activeController" => "当前为主控端（边缘跨屏" + (_state.ScreenCrossingEnabled ? "已开启" : "已暂停") + "）",
@@ -248,9 +274,55 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
             MakeSettingRow("远程控制", "查看可用屏幕和应用。", OpenPage("查看屏幕与应用", NavPage.RemoteControl)),
             MakeSettingRow("局域网传输", "管理文件传输与手机扫码快传。", OpenPage("打开传输", NavPage.Files)),
         });
-        _contentStack.Children.Add(Disclosure(DFIconKind.Settings, "功能管理", "剪贴板、键鼠共享、远程控制与局域网传输",
+        if (Matches("功能管理 剪贴板同步 键鼠共享 远程桌面 远程控制 局域网传输 文件 手机"))
+            _contentStack.Children.Add(Disclosure(DFIconKind.Settings, "功能管理", "剪贴板、键鼠共享、远程控制与局域网传输",
             _featuresExpanded, value => _featuresExpanded = value, features));
-        BuildTools();
+        if (Matches("常用工具 文件暂存区 暂存抽屉 快捷键 剪贴板浮窗 晃动 拖动")) BuildTools();
+        if (_contentStack.Children.Count == 0)
+            _contentStack.Children.Add(new TextBlock { Text = "未找到匹配的通用设置", FontSize = 13 });
+    }
+
+    private void BuildPointerControls()
+    {
+        ComboBox Pick(string name, NativeBridge.PointerOption option, int value, int[] choices, string[] labels)
+        {
+            var control = new ComboBox { ItemsSource = labels, SelectedIndex = Array.IndexOf(choices, value), MinWidth = 112 };
+            AutomationProperties.SetName(control, name);
+            control.SelectionChanged += (_, _) =>
+            {
+                if (control.SelectedIndex >= 0) _shell.Engine.SetPointerOption(option, choices[control.SelectedIndex]);
+            };
+            return control;
+        }
+        ToggleSwitch Toggle(string name, NativeBridge.PointerOption option, bool value)
+        {
+            var control = MakeSwitch(value, enabled => _shell.Engine.SetPointerOption(option, enabled ? 1 : 0));
+            AutomationProperties.SetName(control, name);
+            return control;
+        }
+        var jumps = string.Join("、", _state.Peers.OrderBy(p => p.DeviceKey, StringComparer.Ordinal).Take(9)
+            .Select((peer, i) => $"{i + 1} {peer.DisplayName}"));
+        var swap = Toggle("交换 Windows 和 Ctrl", NativeBridge.PointerOption.SwapModifiers, _state.PointerSwapModifiers);
+        swap.IsEnabled = !_state.Controlling;
+        var controls = MakeRows(new UIElement[] {
+            MakeSettingRow("跨屏阻力", "继续向外推，或在 0.4 秒内再碰一次边缘。文件直拖不受影响。",
+                Pick("跨屏阻力", NativeBridge.PointerOption.Resistance, _state.PointerResistance, [0, 1, 2], ["无", "中", "高"])),
+            MakeSettingRow("角落保护", "从每条边的两端留出保护区，短接缝仍保留通道。",
+                Pick("角落保护", NativeBridge.PointerOption.Corners, _state.PointerCorners, [0, 3, 5, 10, 15, 20], ["关闭", "3%", "5%", "10%", "15%", "20%"])),
+            MakeSettingRow("远程指针速度", "仅在使用本机鼠标控制其他设备时生效。",
+                Pick("远程指针速度", NativeBridge.PointerOption.Gain, _state.PointerGain, [50, 75, 100, 125, 150, 200], ["50%", "75%", "100%", "125%", "150%", "200%"])),
+            MakeSettingRow("指针发送频率", "正常移动时的发送上限，实际频率取决于输入设备和链路。",
+                Pick("指针发送频率", NativeBridge.PointerOption.PollLimit, _state.PointerPollLimit, [0, 125, 250, 500], ["默认", "125 Hz", "250 Hz", "500 Hz"])),
+            MakeSettingRow("全屏防误触", "全屏游戏或演示时阻止本机指针越界，可用快捷键临时放行。",
+                Toggle("全屏防误触", NativeBridge.PointerOption.FullScreenGuard, _state.PointerFullScreenGuard)),
+            MakeSettingRow("锁定指针", "临时停留在当前设备，Ctrl + Alt + Esc 仍可紧急返回。",
+                Toggle("锁定指针", NativeBridge.PointerOption.Locked, _state.PointerLocked)),
+            MakeSettingRow("指针快捷键", "本机主控时按 Ctrl + Alt + Shift 加 L 锁定或解锁、P 放行 5 秒、H 召回、0 切换本机与当前对端。数字直达已加入布局的在线设备。" + jumps,
+                Toggle("指针快捷键", NativeBridge.PointerOption.Shortcuts, _state.PointerShortcuts)),
+            MakeSettingRow("交换 Windows 和 Ctrl", "控制其他设备时交换左右两侧修饰键，返回本机后可更改。", swap),
+        });
+        _contentStack.Children.Add(Disclosure(DFIconKind.Settings, "跨屏与指针",
+            _state.PointerLocked ? "已锁定指针" : "边缘保护、快捷切换与速度", _pointerExpanded, value => _pointerExpanded = value, controls));
     }
 
     private Button OpenPage(string title, NavPage page)

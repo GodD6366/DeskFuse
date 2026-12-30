@@ -15,7 +15,15 @@ struct InputPageView: View {
 
     var body: some View {
         Group {
-            if model.canConfigureInputLayout {
+            if model.inputEmergencyPaused {
+                VStack(spacing: DFSpace.m) {
+                    Text("键鼠共享已紧急暂停").font(DFType.title)
+                    Text("所有键鼠操作留在本机。其他设备需要分别恢复。").font(DFType.body).dfSecondaryText()
+                    Button("恢复本机共享") { model.resumeInputLocally() }
+                        .buttonStyle(.dfGlassSecondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if model.canConfigureInputLayout {
                 controllerView
             } else {
                 receiverOrWaitingView
@@ -61,10 +69,61 @@ struct InputPageView: View {
         }
     }
 
+    private var freeHandoffToggle: some View {
+        Menu {
+            Toggle("自由接管", isOn: Binding(
+                get: { model.freeHandoffEnabled },
+                set: { enabled in
+                    model.setFreeHandoffEnabled(enabled)
+                    if enabled { PermissionCoordinator.shared.ensurePermissions(.inputController) }
+                }
+            ))
+            Toggle("长按 Esc 5 秒暂停同组键鼠（允许接收）", isOn: Binding(
+                get: { model.groupPauseEnabled },
+                set: { enabled in
+                    model.setGroupPauseEnabled(enabled)
+                    if enabled { PermissionCoordinator.shared.ensurePermissions(.inputController) }
+                }
+            ))
+            Divider()
+            Group {
+                Toggle("共享本机键盘", isOn: Binding(
+                    get: { model.sharesLocalKeyboard },
+                    set: { model.setLocalInputSharing(keyboard: $0, mouse: model.sharesLocalMouse) }
+                ))
+                Toggle("共享本机鼠标和触控板", isOn: Binding(
+                    get: { model.sharesLocalMouse },
+                    set: { model.setLocalInputSharing(keyboard: model.sharesLocalKeyboard, mouse: $0) }
+                ))
+            }
+            .disabled(!model.canChangeLocalInput)
+            if model.canConfigureInputLayout {
+                Divider()
+                Button("撤销屏幕移动") { Task { await model.restoreLayoutMove(redo: false) } }
+                    .disabled(!model.hasLayoutHistory || model.layoutUndo.isEmpty)
+                Button("重做屏幕移动") { Task { await model.restoreLayoutMove(redo: true) } }
+                    .disabled(!model.hasLayoutHistory || model.layoutRedo.isEmpty)
+            }
+            if model.canConfigureInputLayout, model.sharesLocalKeyboard, !model.sharesLocalMouse {
+                Divider()
+                ForEach(model.onlineIncludedScreenSessions.filter(\.inputAvailable), id: \.id) { peer in
+                    Button("将键盘切换到“\(peer.peer.name)”") {
+                        Task { await model.beginInputControl(session: peer) }
+                    }
+                }
+            }
+        } label: {
+            Text(model.freeHandoffEnabled ? "自由接管" : "键鼠共享")
+        }
+        .controlSize(.small)
+        .fixedSize()
+    }
+
     private var receiverOrWaitingView: some View {
         GeometryReader { proxy in
             ScrollView {
                 VStack(spacing: DFSpace.l) {
+                    freeHandoffToggle.frame(maxWidth: .infinity, alignment: .trailing)
                     switch model.inputRoleState {
                     case let .controlled(controllerFP):
                         controlledStage(controllerFP: controllerFP, paused: false)
@@ -103,12 +162,20 @@ struct InputPageView: View {
         let connected = session?.mainActive == true
         let receiving = connected && !paused && session?.inputLeaseActive == true
         let status: (title: String, tone: DFTone, hint: String)
+        let handoffHint = model.sharesLocalMouse
+            ? (model.sharesLocalKeyboard ? "本机点击、滚动或按键可接管。" : "本机点击或滚动可接管。")
+            : "本机按键可接管，随后可在共享菜单中切换键盘。"
+        let handoff = model.freeHandoffEnabled && (model.sharesLocalMouse || model.sharesLocalKeyboard)
         if paused {
             status = ("已暂停接收", .warning, "可恢复接收，或改用本机的键鼠控制其他电脑。")
         } else if receiving {
-            status = ("正在接收键鼠", .success, "沿原路移回鼠标即可返回主控端。要切换主控，请先暂停接收。")
+            status = ("正在接收键鼠", .success, handoff
+                      ? handoffHint + "对方正在按键或拖动时请先松开。"
+                      : "沿原路移回鼠标即可返回主控端。要切换主控，请先暂停接收。")
         } else if connected {
-            status = ("等待鼠标移入", .accent, "从主控端将鼠标移过相接的屏幕边缘，即可操作这台 Mac。")
+            status = ("等待鼠标移入", .accent, handoff
+                      ? handoffHint
+                      : "从主控端将鼠标移过相接的屏幕边缘，即可操作这台 Mac。")
         } else {
             status = ("等待主控连接", .neutral, "请确认主控端已打开 DeskFuse，也可以在设备页重新连接。")
         }
@@ -363,11 +430,15 @@ struct InputPageView: View {
         HStack(spacing: DFSpace.m) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("本机主控").font(DFType.title)
-                Text(model.inputControlling ? "沿相接边缘移回，或按 ⌃⌥⌘Esc 返回" : "拖动屏幕匹配实际位置，排布会随场景保存")
+                Text(model.inputControlling
+                     ? (model.sharesLocalMouse ? "沿相接边缘移回，或按 ⌃⌥⌘Esc 返回" : "正在共享键盘，按 ⌃⌥⌘Esc 返回")
+                     : model.sharesLocalMouse ? "拖动屏幕匹配实际位置，排布会随场景保存"
+                     : model.sharesLocalKeyboard ? "仅共享键盘，从共享菜单选择目标设备" : "本机键盘和鼠标均已停止共享")
                     .font(DFType.detail).dfSecondaryText().lineLimit(2)
             }
             Spacer(minLength: DFSpace.s)
             HStack(spacing: DFSpace.s) {
+                freeHandoffToggle
                 Button("结束主控") {
                     model.stopAsInputController()
                 }

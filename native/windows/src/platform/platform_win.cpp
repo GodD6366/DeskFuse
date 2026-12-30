@@ -41,6 +41,7 @@
 #include "app/screen_layout.hpp"
 #include "common/crypto.hpp"
 #include "platform/platform.hpp"
+#include "platform/file_drag_win.hpp"
 
 namespace dfw {
 namespace {
@@ -768,6 +769,24 @@ class Win32Platform final : public Platform {
         }
     }
 
+    bool leftButtonHeld() const override { return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0; }
+    bool cancelLocalFileDrag() override {
+        if (!leftButtonHeld()) return false;
+        // Capture now consumes the physical up. Cancel the local shell operation
+        // before balancing its original down. Injected events bypass our hook.
+        INPUT events[3]{};
+        events[0].type = events[1].type = INPUT_KEYBOARD;
+        events[0].ki.wVk = events[1].ki.wVk = VK_ESCAPE;
+        events[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        events[2].type = INPUT_MOUSE;
+        events[2].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        return SendInput(3, events, sizeof(INPUT)) == 3;
+    }
+    bool startFileDrag(const std::shared_ptr<FileDragJob>& job, bool probe) override {
+        return fileDrag_.start(job, probe, [](const Bytes& bytes) { return dibToPng(bytes); });
+    }
+    void wakeFileDrag() override { FileDragSTA::wake(); }
+
     double displayScale() override {
         HMONITOR primary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
         const double scale = monitorDpiScale(primary);
@@ -777,6 +796,18 @@ class Win32Platform final : public Platform {
 
     Bytes localWallpaperJpeg() override {
         return encodeWallpaperJpeg(resolveWallpaperPath());
+    }
+
+    bool foregroundFullscreen() override {
+        const HWND window = GetForegroundWindow();
+        if (!window || window == GetDesktopWindow() || window == GetShellWindow()) return false;
+        RECT bounds{};
+        MONITORINFO info{};
+        info.cbSize = sizeof(info);
+        if (!GetClientRect(window, &bounds) ||
+            !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &info)) return false;
+        return bounds.right - bounds.left >= info.rcMonitor.right - info.rcMonitor.left &&
+               bounds.bottom - bounds.top >= info.rcMonitor.bottom - info.rcMonitor.top;
     }
 
     void setCursorPosition(double x, double y) override {
@@ -789,6 +820,30 @@ class Win32Platform final : public Platform {
         edgePointInitialized_ = true;
     }
 
+    void setGroupPauseMonitor(bool enabled) override {
+        monitorGroupPause_ = enabled;
+        if (!enabled) escapeDownAt_ = 0;
+    }
+    bool consumeGroupPauseHold() override {
+        auto start = escapeDownAt_.load();
+        if (!monitorGroupPause_ || !start || GetTickCount64() < start + 5000) return false;
+        return escapeDownAt_.compare_exchange_strong(start, 0);
+    }
+    void observeEscape(bool down) {
+        if (!monitorGroupPause_) return;
+        if (!down) { escapeDownAt_ = 0; return; }
+        std::uint64_t idle = 0;
+        escapeDownAt_.compare_exchange_strong(idle, GetTickCount64());
+    }
+    void setSharedDevices(bool keyboard, bool mouse) override {
+        shareKeyboard_ = keyboard;
+        shareMouse_ = mouse;
+    }
+    void setHandoffOnly(bool enabled) override {
+        if (handoffOnly_.exchange(enabled) == enabled) return;
+        std::lock_guard lock(edgeMutex_);
+        edgePointInitialized_ = false;
+    }
     bool startEdgeMonitor(std::function<void(const EdgeSample&)> callback) override {
         if (edgeActive_.exchange(true)) return true;
         if (edgeThread_.joinable()) edgeThread_.join();
@@ -1518,6 +1573,7 @@ class Win32Platform final : public Platform {
     bool startCapture(std::function<void(const CaptureEvent&)> callback) override {
         if (captureActive_.exchange(true)) return false;
         if (captureThread_.joinable()) captureThread_.join();
+        escapeDownAt_ = 0;
         captureCallback_ = std::move(callback);
         emergencyEscape_ = false;
         controlDown_ = false;
@@ -1536,6 +1592,7 @@ class Win32Platform final : public Platform {
     }
 
     void stopCapture() override {
+        escapeDownAt_ = 0;
         if (!captureActive_.exchange(false)) {
             if (captureThread_.joinable()) captureThread_.join();
             captureCallback_ = {};
@@ -1667,6 +1724,8 @@ class Win32Platform final : public Platform {
     static LRESULT CALLBACK keyboardHook(int code, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK mouseHook(int code, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK edgeMouseHook(int code, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK activationKeyHook(int code, WPARAM wParam, LPARAM lParam);
+    void signalLocalActivation(HWND target, bool keyboard = false);
     LRESULT handleKeyboard(WPARAM wParam, LPARAM lParam);
     LRESULT handleMouse(WPARAM wParam, LPARAM lParam);
     LRESULT handleEdgeMouse(WPARAM wParam, LPARAM lParam);
@@ -1678,6 +1737,7 @@ class Win32Platform final : public Platform {
     }
 
     BrightnessWorker brightness_;
+    FileDragSTA fileDrag_;
     std::thread captureThread_;
     std::atomic<bool> captureActive_{false};
     std::function<void(const CaptureEvent&)> captureCallback_;
@@ -1691,6 +1751,10 @@ class Win32Platform final : public Platform {
 
     std::thread edgeThread_;
     std::atomic<bool> edgeActive_{false};
+    std::atomic<bool> monitorGroupPause_{false};
+    std::atomic<std::uint64_t> escapeDownAt_{0};
+    std::atomic<bool> handoffOnly_{false};
+    std::atomic<bool> shareKeyboard_{true}, shareMouse_{true};
     std::function<void(const EdgeSample&)> edgeCallback_;
     DWORD edgeThreadId_ = 0;
     HHOOK edgeMouseHandle_ = nullptr;
@@ -1876,7 +1940,7 @@ void Win32Platform::captureLoop(const std::shared_ptr<std::promise<bool>>& start
     captureThreadId_ = GetCurrentThreadId();
     // Park before installing WH_MOUSE_LL. Restore after unhooking on all exits.
     CaptureCursor cursor;
-    if (!cursor.park(freezePoint_)) {
+    if (shareMouse_ && !cursor.park(freezePoint_)) {
         started->set_value(false);
         return;
     }
@@ -1884,8 +1948,8 @@ void Win32Platform::captureLoop(const std::shared_ptr<std::promise<bool>>& start
 
     HINSTANCE instance = GetModuleHandleW(nullptr);
     keyboardHandle_ = SetWindowsHookExW(WH_KEYBOARD_LL, keyboardHook, instance, 0);
-    mouseHandle_ = SetWindowsHookExW(WH_MOUSE_LL, mouseHook, instance, 0);
-    if (!keyboardHandle_ || !mouseHandle_) {
+    if (shareMouse_) mouseHandle_ = SetWindowsHookExW(WH_MOUSE_LL, mouseHook, instance, 0);
+    if (!keyboardHandle_ || (shareMouse_ && !mouseHandle_)) {
         if (keyboardHandle_) UnhookWindowsHookEx(keyboardHandle_);
         if (mouseHandle_) UnhookWindowsHookEx(mouseHandle_);
         keyboardHandle_ = mouseHandle_ = nullptr;
@@ -1920,31 +1984,70 @@ void Win32Platform::edgeLoop(const std::shared_ptr<std::promise<bool>>& started)
         started->set_value(false);
         return;
     }
+    const HHOOK activationKeys = SetWindowsHookExW(WH_KEYBOARD_LL, activationKeyHook, instance, 0);
     started->set_value(true);
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }
+    if (activationKeys) UnhookWindowsHookEx(activationKeys);
     if (edgeMouseHandle_) UnhookWindowsHookEx(edgeMouseHandle_);
     edgeMouseHandle_ = nullptr;
     if (edgeOwner_ == this) edgeOwner_ = nullptr;
 }
 
+void Win32Platform::signalLocalActivation(HWND target, bool keyboard) {
+    DWORD pid = 0;
+    if (target) GetWindowThreadProcessId(target, &pid);
+    if (pid == GetCurrentProcessId() || !edgeCallback_) return;
+    EdgeSample sample{};
+    sample.localActivation = true;
+    sample.keyboardActivation = keyboard;
+    edgeCallback_(sample);
+}
+
+LRESULT CALLBACK Win32Platform::activationKeyHook(int code, WPARAM wParam, LPARAM lParam) {
+    auto* owner = edgeOwner_;
+    if (code == HC_ACTION && owner && owner->edgeActive_ && !owner->captureActive_) {
+        const auto* info = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+        const bool down = wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN;
+        if (!(info->flags & LLKHF_INJECTED)) {
+            if (owner->monitorGroupPause_ && info->vkCode == VK_ESCAPE) {
+                owner->observeEscape(down);
+            } else if (owner->shareKeyboard_ && owner->handoffOnly_ && down &&
+                       !(GetAsyncKeyState(static_cast<int>(info->vkCode)) & 0x8000)) {
+                // The low-level hook runs before the async key state is updated.
+                // Ignore injected input and repeats. Only an activation bit is queued.
+                owner->signalLocalActivation(GetForegroundWindow(), true);
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, wParam, lParam);
+}
+
 LRESULT CALLBACK Win32Platform::edgeMouseHook(int code, WPARAM wParam, LPARAM lParam) {
     auto* owner = edgeOwner_;
-    if (code >= 0 && owner && owner->edgeActive_ && !owner->captureActive_) {
+    if (code >= 0 && owner && owner->shareMouse_ && owner->edgeActive_ && !owner->captureActive_) {
         owner->handleEdgeMouse(wParam, lParam);
     }
     return CallNextHookEx(nullptr, code, wParam, lParam);
 }
 
 LRESULT Win32Platform::handleEdgeMouse(WPARAM wParam, LPARAM lParam) {
-    if (wParam != WM_MOUSEMOVE) return 0;
     const auto* info = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
     if (info->flags & LLMHF_INJECTED) return 0;
+    if (handoffOnly_) {
+        if (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN || wParam == WM_MBUTTONDOWN ||
+            wParam == WM_XBUTTONDOWN || wParam == WM_MOUSEWHEEL || wParam == WM_MOUSEHWHEEL) {
+            signalLocalActivation(WindowFromPoint(info->pt));
+        }
+        return 0;
+    }
+    if (wParam != WM_MOUSEMOVE) return 0;
 
     EdgeSample sample{};
+    sample.leftButtonHeld = leftButtonHeld();
     bool emit = false;
     {
         std::lock_guard lock(edgeMutex_);
@@ -1993,6 +2096,7 @@ LRESULT Win32Platform::handleKeyboard(WPARAM wParam, LPARAM lParam) {
     const auto* info = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
     if (info->flags & LLKHF_INJECTED) return CallNextHookEx(nullptr, HC_ACTION, wParam, lParam);
     const bool down = wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN;
+    if (info->vkCode == VK_ESCAPE) observeEscape(down);
     if (info->vkCode == VK_CONTROL || info->vkCode == VK_LCONTROL || info->vkCode == VK_RCONTROL) {
         controlDown_ = down;
     } else if (info->vkCode == VK_MENU || info->vkCode == VK_LMENU || info->vkCode == VK_RMENU) {
@@ -2005,6 +2109,8 @@ LRESULT Win32Platform::handleKeyboard(WPARAM wParam, LPARAM lParam) {
         emergencyEscape_ = false;
         return 1;
     }
+    // Keep Ctrl+Alt+Esc above, but leave all other keystrokes on this PC in mouse-only mode.
+    if (!shareKeyboard_) return CallNextHookEx(nullptr, HC_ACTION, wParam, lParam);
     auto control = hidControlFromKeyboard(*info);
     if (!control) return 1;
     CaptureEvent event;

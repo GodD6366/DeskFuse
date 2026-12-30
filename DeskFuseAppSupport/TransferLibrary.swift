@@ -7,6 +7,8 @@ import Foundation
 public actor TransferLibrary {
     public let source: TransferSourceStore
     public let clipboardSource: TransferSourceStore
+    // A carried drag must never evict a clipboard offer or a normal send.
+    let dragSource: TransferSourceStore
     public let receiver: TransferReceiveStore
     private let shelfDirectory: URL
     let quotaBytes: UInt64
@@ -31,6 +33,7 @@ public actor TransferLibrary {
         if FileManager.default.fileExists(atPath: shelfDirectory.path) { try FileManager.default.removeItem(at: shelfDirectory) }
         source = try TransferSourceStore(directory: directory.appendingPathComponent("Source"), quotaBytes: quotaBytes)
         clipboardSource = try TransferSourceStore(directory: directory.appendingPathComponent("ClipboardSource"), quotaBytes: quotaBytes, discardPreviousSnapshots: true)
+        dragSource = try TransferSourceStore(directory: directory.appendingPathComponent("DragSource"), quotaBytes: quotaBytes, discardPreviousSnapshots: true)
         receiver = try TransferReceiveStore(directory: directory.appendingPathComponent("Received"), quotaBytes: quotaBytes)
         self.lease = lease
     }
@@ -47,7 +50,7 @@ public actor TransferLibrary {
         let backup = directory.deletingLastPathComponent().appendingPathComponent("Transfers-Recovery-\(UUID())", isDirectory: true)
         try FileManager.default.moveItem(at: directory, to: backup)
     }
-    public func close() async { await source.close(); await clipboardSource.close(); await receiver.close(); lease = nil }
+    public func close() async { await source.close(); await clipboardSource.close(); await dragSource.close(); await receiver.close(); lease = nil }
 }
 
 private final class TransferLibraryLease: Sendable {

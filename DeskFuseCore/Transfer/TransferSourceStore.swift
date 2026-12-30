@@ -178,10 +178,13 @@ public actor TransferSourceStore {
             guard before.device != storage.device || before.inode != storage.inode else { throw TransferError.unsafeFile }
             entries.append(try TransferEntry(path: relative, kind: .directory))
             let directory = try TransferDirectory(taking: dup(descriptor), privateOnly: false)
-            for name in try directory.names(limit: TransferManifest.maximumEntries - entries.count) {
+            // Reserve a slot for Finder metadata. An explicitly chosen root
+            // or a folder with this name is still transferred normally.
+            for name in try directory.names(limit: TransferManifest.maximumEntries - entries.count + 1) {
                 let child = openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
                 guard child >= 0 else { throw TransferError.unsafeFile }
                 defer { Darwin.close(child) }
+                if name == ".DS_Store", try TransferFileSignature(child).kind == S_IFREG { continue }
                 try copy(descriptor: child, relative: relative + "/" + name.precomposedStringWithCanonicalMapping,
                          job: job, entries: &entries, payloads: &payloads, total: &total, remainingQuota: remainingQuota)
             }

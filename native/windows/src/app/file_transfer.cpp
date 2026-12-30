@@ -271,10 +271,12 @@ struct FileTransfer::Impl {
             if (GetFileAttributesW(path.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) throw WireError("不支持链接文件");
 #endif
             const bool directory = is_directory(type);
-            if ((!is_regular_file(type) && !directory) || file->entries.size() >= 4096)
-                throw WireError("只支持普通文件和最多 4096 项的文件夹");
-            const auto relative = path.lexically_relative(scan->parent).generic_u8string();
-            file->entries.push_back({{relative.begin(), relative.end()}, directory, directory ? 0 : std::filesystem::file_size(path)});
+            if (root || !is_regular_file(type) || path.filename() != ".DS_Store") {
+                if ((!is_regular_file(type) && !directory) || file->entries.size() >= 4096)
+                    throw WireError("只支持普通文件和最多 4096 项的文件夹");
+                const auto relative = path.lexically_relative(scan->parent).generic_u8string();
+                file->entries.push_back({{relative.begin(), relative.end()}, directory, directory ? 0 : std::filesystem::file_size(path)});
+            }
             if (root) {
                 if (!sourceParents.emplace(file->entries.back().name, scan->parent).second)
                     throw WireError("所选项目重名，请分开发送");
@@ -665,7 +667,8 @@ bool FileTransfer::decline() {
     job.end(FileTransferPhase::declined); return true;
 }
 
-void FileTransfer::onControl(Bytes data, bool singleRootOnly) {
+void FileTransfer::onControl(Bytes data, bool singleRootOnly,
+                             const std::map<std::string, bool>* expectedRoots) {
     auto& job = *impl_;
     if (!job.binding || !matches(data, controlMagic)) return;
     try {
@@ -674,6 +677,13 @@ void FileTransfer::onControl(Bytes data, bool singleRootOnly) {
             File identity;
             auto file = readOffer(data, identity);
             if (file && singleRootOnly && file->roots != 1) file.reset();
+            if (file && expectedRoots) {
+                std::map<std::string, bool> roots;
+                for (const auto& entry : file->entries) {
+                    if (entry.name.find('/') == std::string::npos) roots.emplace(entry.name, entry.directory);
+                }
+                if (roots != *expectedRoots) file.reset();
+            }
             if (!file || job.file) {
                 if (identity.hash.size() == 32 && (!job.file || job.file->id != identity.id))
                     job.callbacks.sendControl(identity.control(2, file ? 3 : 2));

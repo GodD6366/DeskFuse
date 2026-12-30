@@ -61,7 +61,7 @@ public sealed class TrayIconController : IDisposable
     private readonly Action _onFeedback;
     private readonly Action _onExit;
     private readonly Action _onShelf;
-    internal bool FileShelfEnabled { get; set; } = true;
+    internal bool FileShelfEnabled { get; set; }
     private readonly Action<IntPtr> _onClipboardHistory;
     private readonly uint _taskbarCreatedMsg;
 

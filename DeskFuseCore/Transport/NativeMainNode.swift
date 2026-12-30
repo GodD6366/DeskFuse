@@ -54,6 +54,19 @@ public final class NativeMainNode {
     public var onWorkflowRemote: @MainActor (WorkflowRemoteMessage) throws -> Void = { _ in }
     public var onUpdate: @MainActor (UpdateWireMessage) -> Void = { _ in }
     public var onRouteEndpoints: @MainActor (PeerRouteAdvertisement) -> Void = { _ in }
+    private var checkingGroupPause = false
+    public var onGroupPause: @MainActor () -> Void = {}
+    public var groupPauseAvailable: Bool { businessActive && socket?.groupPauseAvailable == true }
+    private var checkingScreenAction = false
+    public var onLocalRTT: @MainActor (UInt16) -> Void = { _ in }
+    public var onPeerRTT: @MainActor (UInt16) -> Void = { _ in }
+    public var shareRTT = false
+    public var rttAvailable: Bool { businessActive && socket?.rttAvailable == true }
+    private var observedSample: UInt64 = 0
+    public var onSystemSound: @MainActor (Data) -> Void = { _ in }
+    public var soundAvailable: Bool { businessActive && socket?.soundAvailable == true }
+    public var onScreenAction: @MainActor (PeerScreenAction) -> Void = { _ in }
+    public var screenActionsAvailable: Bool { isActive && socket?.screenActionsAvailable == true }
     public var onNetworkMembership: @MainActor (NetworkMembershipMessage) -> Void = { _ in }
     public var onClipboardCollections: @MainActor (ClipboardCollectionSyncMessage) -> Void = { _ in }
     /// Independent bounded file streams on the authenticated main. A stream
@@ -106,8 +119,8 @@ public final class NativeMainNode {
     /// requires a new connection before any non-input owner can resume.
     public private(set) var isInputOnly = false
     private var businessActive: Bool { isActive && !isInputOnly }
-    public func restrictToIncomingInput() {
-        guard isActive, !isInputOnly, let socket else { return }
+    public func restrictToIncomingInput(wakeOnly: Bool = false) {
+        guard isActive, !isInputOnly || wakeOnly, let socket else { return }
         isInputOnly = true
         socket.setAudioStandby(false)
         closeView()
@@ -125,6 +138,17 @@ public final class NativeMainNode {
         socket.onAudio = { _ in }
         socket.onAudioPacket = { _, _ in }
         socket.onDataStream = { [weak self] event in self?.closeDataStream(event.streamID) }
+        if wakeOnly {
+            // A wake grant cannot grant input. Release the controller promptly
+            // instead of making it wait for the lease timeout.
+            socket.onInputLease = { [weak socket] message in
+                if case let .request(id, _, _, _) = message {
+                    try? socket?.sendInputLease(.denied(requestID: id, reason: .permissionDenied))
+                }
+            }
+            socket.onInputEnvelope = { _ in }
+            return
+        }
         socket.onInputLease = { [weak self] message in
             switch message {
             case .request, .renew, .release, .controllerPresence: try self?.onInputLease(message)
@@ -164,11 +188,13 @@ public final class NativeMainNode {
     public var updateReceiveChunkMaximum: Int { socket?.updateReceiveChunkMaximum ?? 0 }
     public var dataStreamsAvailable: Bool { businessActive && socket?.dataStreamsAvailable == true }
     public var largeTransferChunksAvailable: Bool { businessActive && socket?.largeTransferChunksAvailable == true }
+    public var fileDragAvailable: Bool { businessActive && socket?.fileDragAvailable == true }
     public var transferLinkAvailable: Bool { businessActive && socket?.transferLinkAvailable == true }
     public var isMainInitiator: Bool { socket?.isMainInitiator == true }
     public var audioAvailable: Bool { businessActive && socket?.audioAvailable == true }
     public var audioTransportKind: AudioTransportKind? { socket?.audioTransportKind }
     public var audioMediaStatus: AudioMediaStatus { socket?.audioMediaStatus ?? AudioMediaStatus() }
+    private var lastSoundActivity: UInt64?
     private var lastInputActivity: UInt64?
     public var inputRecentlyActive: Bool {
         guard let lastInputActivity else { return false }
@@ -177,7 +203,8 @@ public final class NativeMainNode {
     private var bulkRate = BulkRateController()
     private var realtimeActive: Bool {
         let audio = audioMediaStatus
-        return inputRecentlyActive || audio.sendArmed || audio.receiveArmed
+        let sound = lastSoundActivity.map { NativePairingClock.milliseconds < $0 + 500 } ?? false
+        return inputRecentlyActive || audio.sendArmed || audio.receiveArmed || sound
     }
     /// Bulk 发送限速：空闲时不设限；键鼠/音频活跃时按主连接 RTT 抬升自适应——
     /// 雷电等有余量的链路 RTT 不涨，约 1 秒内回到不设限；Wi-Fi 排队时乘性减让路给实时流。
@@ -247,7 +274,9 @@ public final class NativeMainNode {
         // bit still falls back to the Bulk socket.
         var normalized = options
         if normalized.capabilities.contains([.transfer, .bulk]) {
-            normalized = ControlSessionOptions(capabilities: normalized.capabilities.union([.dataStreams, .largeTransferChunks, .transferLink]),
+            var capabilities = normalized.capabilities.union([.dataStreams, .largeTransferChunks, .transferLink])
+            if capabilities.contains(.input) { capabilities.insert(.fileDrag) }
+            normalized = ControlSessionOptions(capabilities: capabilities,
                                                required: normalized.required,
                                                receiveMaximum: normalized.receiveMaximum)
         }
@@ -430,6 +459,24 @@ public final class NativeMainNode {
         guard businessActive, let socket, admitted(), socket.routeProbeAvailable else { throw ControlProtocolError.notReady }
         try socket.sendRouteEndpoints(ad)
     }
+    public func sendSystemSound(_ payload: Data) throws {
+        guard soundAvailable, let socket else { throw ControlProtocolError.notReady }
+        if payload.count > 1 { lastSoundActivity = NativePairingClock.milliseconds }
+        try socket.sendSystemSound(payload)
+    }
+
+    // The lock notification retires ordinary channels synchronously. Submit on
+    // the current authenticated binding before the owner restricts the socket.
+    public func sendGroupPause() throws {
+        guard groupPauseAvailable, let socket else { throw ControlProtocolError.notReady }
+        try socket.sendGroupPause()
+    }
+
+    public func sendScreenAction(_ action: PeerScreenAction) throws {
+        guard screenActionsAvailable, let socket else { throw ControlProtocolError.notReady }
+        try socket.sendScreenAction(action)
+    }
+
     public func sendNetworkMembership(_ message: NetworkMembershipMessage, admitted: @MainActor () -> Bool = { true }) async throws {
         guard businessActive else { throw ControlProtocolError.notReady }
         try await validateTrust()
@@ -690,6 +737,37 @@ public final class NativeMainNode {
             guard self.isActive else { return }
             self.onRouteEndpoints(ad)
         }
+        peer.onPeerRTT = { [weak self] value in
+            guard let self, self.rttAvailable else { return }
+            self.onPeerRTT(value)
+        }
+        peer.onSystemSound = { [weak self] payload in
+            guard let self, self.soundAvailable else { return }
+            if payload.count > 1 { self.lastSoundActivity = NativePairingClock.milliseconds }
+            self.onSystemSound(payload)
+        }
+        peer.onGroupPause = { [weak self] in
+            guard let self, self.groupPauseAvailable, !self.checkingGroupPause else { return }
+            self.checkingGroupPause = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.checkingGroupPause = false }
+                await self.refreshTrust()
+                guard self.groupPauseAvailable else { return }
+                self.onGroupPause()
+            }
+        }
+        peer.onScreenAction = { [weak self] action in
+            guard let self, self.screenActionsAvailable, !self.checkingScreenAction else { return }
+            self.checkingScreenAction = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.checkingScreenAction = false }
+                await self.refreshTrust()
+                guard self.screenActionsAvailable else { return }
+                self.onScreenAction(action)
+            }
+        }
         peer.onNetworkMembership = { [weak self] message in
             guard let self, !self.isStopped else { return }
             if self.snapshot.phase == .checkingTrust {
@@ -846,6 +924,13 @@ public final class NativeMainNode {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 guard let self, !self.isStopped else { return }
+                if self.businessActive, let socket = self.socket, socket.roundTripSamples != self.observedSample,
+                   let rtt = socket.roundTripMilliseconds {
+                    self.observedSample = socket.roundTripSamples
+                    let value = UInt16(clamping: rtt)
+                    self.onLocalRTT(value)
+                    if self.shareRTT && self.rttAvailable { socket.sendRTT(value) }
+                }
                 self.observeRoundTrip(realtime: self.realtimeActive) // keep the RTT baseline fresh between sends
                 await self.refreshTrust()
             }

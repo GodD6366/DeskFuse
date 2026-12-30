@@ -35,6 +35,13 @@ public enum NativeAppearanceMode: String, CaseIterable, Codable, Identifiable, H
     public var id: Self { self }
 }
 
+public enum ClipboardSyncDirection: String, Codable, Sendable {
+    case both, sendOnly, receiveOnly, paused
+
+    public var canSend: Bool { self == .both || self == .sendOnly }
+    public var canReceive: Bool { self == .both || self == .receiveOnly }
+}
+
 /// Clipboard sync choices are per trusted device. Other receive permissions
 /// and input leases are not persisted here.
 public struct NativePreferences: Codable, Equatable, Sendable {
@@ -43,7 +50,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
     public var automaticImageOCR = true
     public var historyPanelHotKeyEnabled = true
     public var historyPanelHotKey: WorkflowHotKey? = try? WorkflowHotKey(keyCode: 0x09, modifiers: [.control, .option])
-    public var fileShelfEnabled = true
+    public var fileShelfEnabled = false
     public var fileShelfAvailable: Bool { fileShelfEnabled && isFeatureEnabled(.files) }
     public var shelfHotKey: WorkflowHotKey?
     /// nil preserves the existing count/byte-only policy until explicitly set.
@@ -69,10 +76,12 @@ public struct NativePreferences: Codable, Equatable, Sendable {
     public var defaultMainTransport: MainTransportMode = .automatic
     public var peerConnections: [String: NativePeerConnectionPreference] = [:]
     public private(set) var clipboardPausedPeers: [String] = []
+    public private(set) var clipboardDirections: [String: ClipboardSyncDirection] = [:]
     public var networkInterfaceName: String?
     public var lanWebEnabled = false
     public var aiMcpEnabled = false
     public var aiMcpPort: UInt16 = 27182
+    public var newPairingPaused = false
     public var hideDockIcon = false
     public var appearance: NativeAppearanceMode = .system
     public var keepAwakeDuringInput = false
@@ -82,6 +91,12 @@ public struct NativePreferences: Codable, Equatable, Sendable {
     public var disabledFeatures: [NativeFeature] = []
     // Older profiles wrote an empty disabled list even when the user never chose workflows.
     private var hasWorkflowPreference = false
+    public var groupPauseEnabled = false
+    public var inputEmergencyPaused = false
+    /// Physical input may claim control only within the current shared desk.
+    public var inputFreeHandoff = true
+    public var shareLocalKeyboard = true
+    public var shareLocalMouse = true
     /// Local controller intent for keyboard/mouse sharing (independent of per-Wi-Fi overrides).
     public var inputControllerEnabled = false
     /// Unix millisecond timestamp when this Mac was last explicitly claimed as input controller.
@@ -114,12 +129,23 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         isFeatureEnabled(.clipboard) && !isClipboardSyncPaused(for: peer)
     }
 
+    public func clipboardDirection(for peer: DeviceID) -> ClipboardSyncDirection {
+        if isClipboardSyncPaused(for: peer) { return .paused }
+        return clipboardDirections[peer.fingerprint] ?? .both
+    }
+
+    public mutating func setClipboardDirection(_ direction: ClipboardSyncDirection, for peer: DeviceID) {
+        setClipboardSyncPaused(direction == .paused, for: peer)
+        clipboardDirections[peer.fingerprint] = direction == .both ? nil : direction
+    }
+
     public mutating func setClipboardSyncPaused(_ paused: Bool, for peer: DeviceID) {
         if paused, !isClipboardSyncPaused(for: peer) {
             clipboardPausedPeers.append(peer.fingerprint)
             clipboardPausedPeers.sort()
         } else if !paused {
             clipboardPausedPeers.removeAll { $0 == peer.fingerprint }
+            if clipboardDirections[peer.fingerprint] == .paused { clipboardDirections[peer.fingerprint] = nil }
         }
     }
 
@@ -214,11 +240,12 @@ public struct NativePreferences: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case schema, automaticHistory, automaticImageOCR, historyPanelHotKeyEnabled, historyPanelHotKey, fileShelfEnabled, shelfHotKey
-        case clipboardPausedPeers
+        case clipboardPausedPeers, clipboardDirections
         case historyRetentionDays, historyExcludedBundleIDs
         case keepAwakeDuringInput, keepAwakeAlways, keepAwakeManualDuration
-        case historyEntries, historyPayloadBytes, historyUnlimitedCapacity, clipboardSyncBufferBytes, clipboardSyncBufferUnlimited, transferPayloadBytes, screenLayouts, screenIncludedPeers, screenIncludedPeersByScene, networkInterfaceName, peerConnections, automaticPeerReconnect, automaticPeerUpdate, defaultMainTransport, lanWebEnabled, aiMcpEnabled, aiMcpPort, hideDockIcon, appearance, disabledFeatures
-        case inputControllerEnabled, inputControllerClaimedAtMs, inputWifiControllerRules
+        case historyEntries, historyPayloadBytes, historyUnlimitedCapacity, clipboardSyncBufferBytes, clipboardSyncBufferUnlimited, transferPayloadBytes, screenLayouts, screenIncludedPeers, screenIncludedPeersByScene, networkInterfaceName, peerConnections, automaticPeerReconnect, automaticPeerUpdate, defaultMainTransport, lanWebEnabled, aiMcpEnabled, aiMcpPort, newPairingPaused, hideDockIcon, appearance, disabledFeatures
+        case groupPauseEnabled, inputEmergencyPaused, shareLocalKeyboard, shareLocalMouse
+        case inputFreeHandoff, inputControllerEnabled, inputControllerClaimedAtMs, inputWifiControllerRules
         case permissionOnboardingCompleted, hasWorkflowPreference
     }
     private enum LegacyAICodingKeys: String, CodingKey {
@@ -231,7 +258,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         automaticImageOCR = try values.decodeIfPresent(Bool.self, forKey: .automaticImageOCR) ?? true
         historyPanelHotKeyEnabled = try values.decodeIfPresent(Bool.self, forKey: .historyPanelHotKeyEnabled) ?? false
         historyPanelHotKey = try values.decodeIfPresent(WorkflowHotKey.self, forKey: .historyPanelHotKey)
-        fileShelfEnabled = try values.decodeIfPresent(Bool.self, forKey: .fileShelfEnabled) ?? true
+        fileShelfEnabled = try values.decodeIfPresent(Bool.self, forKey: .fileShelfEnabled) ?? false
         shelfHotKey = try values.decodeIfPresent(WorkflowHotKey.self, forKey: .shelfHotKey)
         historyRetentionDays = try values.decodeIfPresent(UInt32.self, forKey: .historyRetentionDays)
         historyExcludedBundleIDs = try values.decodeIfPresent([String].self, forKey: .historyExcludedBundleIDs) ?? []
@@ -249,6 +276,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         defaultMainTransport = try values.decodeIfPresent(MainTransportMode.self, forKey: .defaultMainTransport) ?? .automatic
         peerConnections = try values.decodeIfPresent([String: NativePeerConnectionPreference].self, forKey: .peerConnections) ?? [:]
         clipboardPausedPeers = try values.decodeIfPresent([String].self, forKey: .clipboardPausedPeers) ?? []
+        clipboardDirections = try values.decodeIfPresent([String: ClipboardSyncDirection].self, forKey: .clipboardDirections) ?? [:]
         networkInterfaceName = try values.decodeIfPresent(String.self, forKey: .networkInterfaceName)
         lanWebEnabled = try values.decodeIfPresent(Bool.self, forKey: .lanWebEnabled) ?? false
         let legacyAI = try? decoder.container(keyedBy: LegacyAICodingKeys.self)
@@ -256,6 +284,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
             ?? (try? legacyAI?.decodeIfPresent(Bool.self, forKey: .aiCliEnabled))
             ?? false
         aiMcpPort = try values.decodeIfPresent(UInt16.self, forKey: .aiMcpPort) ?? 27182
+        newPairingPaused = try values.decodeIfPresent(Bool.self, forKey: .newPairingPaused) ?? false
         hideDockIcon = try values.decodeIfPresent(Bool.self, forKey: .hideDockIcon) ?? false
         appearance = try values.decodeIfPresent(NativeAppearanceMode.self, forKey: .appearance) ?? .system
         keepAwakeDuringInput = try values.decodeIfPresent(Bool.self, forKey: .keepAwakeDuringInput) ?? false
@@ -263,6 +292,11 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         keepAwakeManualDuration = try values.decodeIfPresent(NativeKeepAwakeDuration.self, forKey: .keepAwakeManualDuration) ?? .thirtyMinutes
         disabledFeatures = try values.decodeIfPresent([NativeFeature].self, forKey: .disabledFeatures) ?? []
         hasWorkflowPreference = try values.decodeIfPresent(Bool.self, forKey: .hasWorkflowPreference) ?? false
+        groupPauseEnabled = try values.decodeIfPresent(Bool.self, forKey: .groupPauseEnabled) ?? false
+        inputEmergencyPaused = try values.decodeIfPresent(Bool.self, forKey: .inputEmergencyPaused) ?? false
+        shareLocalKeyboard = try values.decodeIfPresent(Bool.self, forKey: .shareLocalKeyboard) ?? true
+        shareLocalMouse = try values.decodeIfPresent(Bool.self, forKey: .shareLocalMouse) ?? true
+        inputFreeHandoff = try values.decodeIfPresent(Bool.self, forKey: .inputFreeHandoff) ?? true
         inputControllerEnabled = try values.decodeIfPresent(Bool.self, forKey: .inputControllerEnabled) ?? false
         inputControllerClaimedAtMs = try values.decodeIfPresent(UInt64.self, forKey: .inputControllerClaimedAtMs)
         inputWifiControllerRules = try values.decodeIfPresent([String: String].self, forKey: .inputWifiControllerRules) ?? [:]
@@ -293,6 +327,8 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         guard peerConnections.count <= 256,
               peerConnections.values.filter(\.restoreOnLaunch).count <= 8 else { throw HistoryError.invalidData }
         guard clipboardPausedPeers.count <= 256, Set(clipboardPausedPeers).count == clipboardPausedPeers.count else { throw HistoryError.invalidData }
+        guard clipboardDirections.count <= 256 else { throw HistoryError.invalidData }
+        for id in clipboardDirections.keys { _ = try DeviceID(fullFingerprint: id) }
         for id in clipboardPausedPeers { _ = try DeviceID(fullFingerprint: id) }
         for (id, connection) in peerConnections {
             _ = try DeviceID(fullFingerprint: id)

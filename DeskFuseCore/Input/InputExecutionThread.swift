@@ -34,6 +34,7 @@ public struct InputExecutionObservation: Sendable {
 struct InputExecutionLeaseSnapshot: Sendable {
     let lease: InputLease
     let deadline: UInt64
+    let hasHeldInput: Bool
 }
 
 /// One dedicated Thread owns model AND sink. Producers enqueue only value
@@ -96,7 +97,7 @@ public final class InputExecutionThread: @unchecked Sendable {
                         case let .reliable(input, sequence, lease): result = receiver.receiveReliable(input, sequence: sequence, binding: lease, now: now)
                         case let .revoke(reason): result = receiver.revoke(reason)
                         }
-                        snapshot = receiver.lease.map { .init(lease: $0, deadline: receiver.leaseDeadline) }
+                        snapshot = receiver.lease.map { .init(lease: $0, deadline: receiver.leaseDeadline, hasHeldInput: !receiver.held.isEmpty) }
                         return (result, now)
                     }
                     do {

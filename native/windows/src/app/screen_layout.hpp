@@ -128,6 +128,10 @@ struct CrossingDecision {
     bool targetIsLocal = false;
     double entryX = 0;
     double entryY = 0;
+    ScreenEdge sourceEdge = ScreenEdge::left;
+    double outward = 0;
+    double cornerFraction = 1;
+    double seamFraction = 1;
 };
 
 class ScreenLayoutEngine {

@@ -18,6 +18,7 @@ set(DFW_CORE_SOURCES
     src/app/clipboard_format.cpp
     src/app/clipboard_history.cpp
     src/app/engine.cpp
+    src/app/system_audio.cpp
     src/app/file_shelf.cpp
     src/app/file_transfer.cpp
     src/app/screen_layout.cpp
@@ -45,7 +46,7 @@ if(WIN32)
     target_sources(dfw-core PRIVATE src/common/quic_client.cpp src/app/remote_apps.cpp)
     target_include_directories(dfw-core PRIVATE "${msquic_sdk_SOURCE_DIR}/build/native/include")
     target_link_libraries(dfw-core PUBLIC OpenSSL::SSL OpenSSL::Crypto ws2_32 iphlpapi crypt32 bcrypt user32 gdi32 advapi32
-        ole32 shell32 uuid dwmapi windowscodecs d3d11 dxgi mfplat mfuuid wmcodecdspuuid)
+        ole32 shell32 uuid winmm dwmapi windowscodecs d3d11 dxgi mfplat mfuuid wmcodecdspuuid)
     target_compile_definitions(dfw-core PUBLIC _WIN32_WINNT=0x0A00 WIN32_LEAN_AND_MEAN NOMINMAX)
     add_library(dfw-platform-win STATIC src/platform/platform_win.cpp)
     target_include_directories(dfw-platform-win PUBLIC src)

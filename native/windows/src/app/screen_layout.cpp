@@ -494,6 +494,12 @@ CrossingDecision ScreenLayoutEngine::decideCrossing(const std::string& activeDev
         target->isLocal,
         entryX,
         entryY,
+        chosenEdge.edge,
+        chosenEdge.outward,
+        std::min(chosenEdge.layoutAlong - (isVerticalEdge(chosenEdge.edge) ? fr.minY() : fr.minX()),
+                 (isVerticalEdge(chosenEdge.edge) ? fr.maxY() : fr.maxX()) - chosenEdge.layoutAlong)
+            / (isVerticalEdge(chosenEdge.edge) ? fr.height : fr.width),
+        (seam->overlapHigh - seam->overlapLow) / (isVerticalEdge(chosenEdge.edge) ? fr.height : fr.width),
     };
 }
 
@@ -678,9 +684,14 @@ std::vector<InputLeaseMessage> InputRoleMachine::enableLocalController(const Dev
                                                                        std::uint64_t wallMs,
                                                                        std::uint64_t nowMs) {
     localControllerEnabled_ = true;
-    const std::uint64_t nextClaim =
-        localClaimedAtMs_.has_value() ? std::max(wallMs, *localClaimedAtMs_ + 1) : std::max<std::uint64_t>(1, wallMs);
-    localClaimedAtMs_ = nextClaim;
+    // Advance the same-desk claim clock even when the two wall clocks differ.
+    auto latest = localClaimedAtMs_.value_or(0);
+    if (peerIsSameDesk()) latest = std::max(latest, peerClaimedAtMs_.value_or(0));
+    for (const auto& [peer, claim] : meshClaims_) {
+        if (isPeerOnSameDesk(localSsid_, claim.ssid, claim.locality, claim.included))
+            latest = std::max(latest, claim.claim);
+    }
+    localClaimedAtMs_ = std::max(wallMs, latest == std::numeric_limits<std::uint64_t>::max() ? latest : latest + 1);
     localSuspended_ = false;
     receiverPaused_ = false;
     pausedPeerClaimedAtMs_.reset();

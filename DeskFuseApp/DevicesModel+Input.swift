@@ -192,8 +192,149 @@ extension DevicesModel {
         }
     }
 
-    func enableAsInputController() {
-        guard !stopping, var engine = inputEnvironmentEngine else { return }
+    var groupPauseEnabled: Bool { runtime?.preferences.groupPauseEnabled == true }
+    var inputEmergencyPaused: Bool { runtime?.preferences.inputEmergencyPaused == true }
+
+    func setGroupPauseEnabled(_ enabled: Bool) {
+        runtime?.updatePreferences { $0.groupPauseEnabled = enabled }
+        objectWillChange.send()
+        syncGroupPauseKey()
+    }
+
+    private func isSharingInput(with session: DevicesPeerSession) -> Bool {
+        let peer = session.id.fingerprint
+        guard session.inputAvailable, session.inputEnvironmentAvailable,
+              session.inputPeerLinkLocality != .remoteTunnel, !session.isLockScreenConnection,
+              let environment = inputEnvironment, !environment.pendingTransition,
+              environment.sameDeskPeers.contains(peer) else { return false }
+        return receiveOwner === session || controlSession === session ||
+            environment.controlledByPeer == peer ||
+            (isPeerIncludedInScreenLayout(peer) && (environment.canConfigureLayout || environment.controlledByPeer != nil))
+    }
+
+    func syncGroupPauseKey() {
+        guard !stopping, groupPauseEnabled, !inputEmergencyPaused, connectionBlocks.isEmpty,
+              runtime?.preferences.isFeatureEnabled(.input) == true,
+              sessions.contains(where: { isSharingInput(with: $0) }) else {
+            groupPauseKey.stop()
+            return
+        }
+        groupPauseKey.start { [weak self] in self?.pauseInputGroup(from: nil) }
+    }
+
+    func pauseInputGroup(from sender: DevicesPeerSession?) {
+        guard !stopping, groupPauseEnabled, !inputEmergencyPaused, connectionBlocks.isEmpty,
+              runtime?.preferences.isFeatureEnabled(.input) == true else { return }
+        let shared = sessions.filter { isSharingInput(with: $0) }
+        guard !shared.isEmpty else { return }
+        if let sender {
+            guard sender.groupPauseAvailable, shared.contains(where: { $0 === sender }) else { return }
+        } else {
+            // Only a physical hold originates a broadcast. Never relay a received command.
+            for peer in shared where peer.groupPauseAvailable { peer.sendGroupPause() }
+        }
+        runtime?.updatePreferences { $0.inputEmergencyPaused = true }
+        groupPauseKey.stop()
+        stopFreeHandoffMonitor()
+        fileDragSource.aborted()
+        for peer in sessions { peer.cancelIncomingDragForPause() }
+        stopInput()
+        objectWillChange.send()
+        tickInputEnvironment(broadcastNow: true)
+    }
+
+    func resumeInputLocally() {
+        guard inputEmergencyPaused, connectionBlocks.isEmpty else { return }
+        runtime?.updatePreferences { $0.inputEmergencyPaused = false }
+        objectWillChange.send()
+        if canConfigureInputLayout { loadScreenLayout() }
+        tickInputEnvironment(broadcastNow: true)
+    }
+
+    var sharesLocalKeyboard: Bool { runtime?.preferences.shareLocalKeyboard != false }
+    var sharesLocalMouse: Bool { runtime?.preferences.shareLocalMouse != false }
+    var canChangeLocalInput: Bool {
+        !startingInput && !switchingInput && !sessions.contains(where: { $0.isReceivingFileDrag || $0.fileDragSourceID != nil })
+    }
+
+    func setLocalInputSharing(keyboard: Bool, mouse: Bool) {
+        guard canChangeLocalInput, keyboard != sharesLocalKeyboard || mouse != sharesLocalMouse else { return }
+        // Stop the lease (including held keys/buttons) before changing the capture mask.
+        if controlSession != nil { endInputControl() }
+        if !mouse && screenCrossing { setScreenCrossing(false) }
+        runtime?.updatePreferences {
+            $0.shareLocalKeyboard = keyboard
+            $0.shareLocalMouse = mouse
+        }
+        objectWillChange.send()
+        syncFreeHandoffMonitor()
+        if mouse { autoEnableCrossingIfReady() }
+    }
+
+    var freeHandoffEnabled: Bool { runtime?.preferences.inputFreeHandoff == true }
+
+    func setFreeHandoffEnabled(_ enabled: Bool) {
+        runtime?.updatePreferences { $0.inputFreeHandoff = enabled }
+        objectWillChange.send()
+        syncFreeHandoffMonitor()
+    }
+
+    /// First use on a receiver may have only a controller-supplied layout.
+    /// Never reinstate an explicitly removed peer or a peer from a different desk.
+    private var handoffPeer: DevicesPeerSession? {
+        guard !stopping, !inputEmergencyPaused, freeHandoffEnabled, sharesLocalKeyboard || sharesLocalMouse, connectionBlocks.isEmpty, !DFDeveloper.enabled,
+              runtime?.preferences.isFeatureEnabled(.input) == true,
+              let env = inputEnvironment, !env.canConfigureLayout, !env.pendingTransition,
+              !env.receiverPausedByUser, controlSession == nil, !startingInput, !switchingInput,
+              inputCleanup == nil else { return nil }
+        return sessions.first { peer in
+            let id = peer.peer.deviceID.fingerprint
+            guard peer.inputAvailable, peer.inputEnvironmentAvailable, !peer.inputRemoteDisplays.isEmpty,
+                  peer.inputPeerLinkLocality != .remoteTunnel, env.sameDeskPeers.contains(id),
+                  !env.peerReceiverPaused.contains(id), env.controlledByPeer == nil || env.controlledByPeer == id
+            else { return false }
+            if isPeerIncludedInScreenLayout(id) { return true }
+            guard let prefs = runtime?.preferences, env.controlledByPeer == id,
+                  !prefs.hasExplicitScreenIncludedPeers(forSceneKey: currentInputSceneStorageKey),
+                  !prefs.hasExplicitScreenIncludedPeers(forSceneKey: nil) else { return false }
+            return receiveOwner === peer || routingLayout?.displays.contains(where: { $0.deviceFingerprint == id }) == true
+        }
+    }
+
+    func stopFreeHandoffMonitor() {
+        if let freeHandoffMonitor { NSEvent.removeMonitor(freeHandoffMonitor) }
+        freeHandoffMonitor = nil
+    }
+
+    private func syncFreeHandoffMonitor() {
+        guard handoffPeer != nil else { stopFreeHandoffMonitor(); return }
+        guard freeHandoffMonitor == nil else { return }
+        // Global only: interacting with DeskFuse's own pause/settings controls
+        // must never take over the desk. No key values or text are retained.
+        freeHandoffMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel, .keyDown]
+        ) { [weak self] event in
+            MainActor.assumeIsolated {
+                guard let self, let cg = event.cgEvent,
+                      !MacSyntheticInput.isSynthetic(userData: cg.getIntegerValueField(.eventSourceUserData),
+                                                     sourcePID: cg.getIntegerValueField(.eventSourceUnixProcessID)),
+                      (event.type == .keyDown ? self.sharesLocalKeyboard : self.sharesLocalMouse),
+                      event.type != .keyDown || (!event.isARepeat && (!self.groupPauseEnabled || event.keyCode != 53)),
+                      event.type != .scrollWheel || event.momentumPhase.isEmpty,
+                      let peer = self.handoffPeer,
+                      self.receiveOwner?.canYieldToLocalInput != false,
+                      !self.sessions.contains(where: { $0.isReceivingFileDrag || $0.fileDragSourceID != nil }),
+                      MacInputEnvironment.cached().accessibilityTrusted, MacInputEnvironment.cached().listenAccess
+                else { return }
+                let id = peer.peer.deviceID.fingerprint
+                if !self.isPeerIncludedInScreenLayout(id) { self.addPeerToScreenLayout(id) }
+                self.enableAsInputController(rememberSelection: false)
+            }
+        }
+    }
+
+    func enableAsInputController(rememberSelection: Bool = true) {
+        guard !stopping, !inputEmergencyPaused, var engine = inputEnvironmentEngine else { return }
         inputError = nil
         // Immediately drop any incoming control before taking over as controller.
         if let owner = receiveOwner {
@@ -215,7 +356,8 @@ extension DevicesModel {
             connectedPeers: connected,
             activeIncomingPeer: nil,
             isActivelyControlling: inputControlling,
-            peerContexts: contexts
+            peerContexts: contexts,
+            rememberSelection: rememberSelection
         )
         let sameDesk = engine.snapshot(activeIncomingPeer: nil, connectedPeers: connected).sameDeskPeers
         inputEnvironmentEngine = engine
@@ -227,6 +369,8 @@ extension DevicesModel {
 
     func stopAsInputController() {
         guard !stopping, var engine = inputEnvironmentEngine else { return }
+        // Explicit stop must survive the user's next click.
+        if freeHandoffEnabled { setFreeHandoffEnabled(false) }
         inputError = nil
         if screenCrossing || controlSession != nil || activeBoundary != nil || activeLayoutDisplay != nil {
             setScreenCrossing(false)
@@ -381,8 +525,11 @@ extension DevicesModel {
                     + "paused=\(next.receiverPausedByUser) pending=\(next.pendingTransition) connected=\(connected.count) crossing=\(screenCrossing)")
             }
             inputEnvironment = next
+            pointerControls.selectScene(next.sceneKey)
         }
 
+        syncFreeHandoffMonitor()
+        syncGroupPauseKey()
         sharedShelf.reconcile()
 
         // Enforce strict controller vs controlled separation.
@@ -465,6 +612,16 @@ extension DevicesModel {
                     saved: saved,
                     preferredSide: preferred?.remoteScreenSide
                 )
+                // Composition increments the revision even for an unchanged desk.
+                // Keep move history only across identical display geometry in the same scene.
+                if let previous = self.routingLayout, self.layoutHistoryScene == self.currentInputSceneKey,
+                   self.layoutHistoryRevision == previous.revision, previous.displays == layout.displays {
+                    self.layoutHistoryRevision = layout.revision
+                } else {
+                    self.layoutUndo.removeAll()
+                    self.layoutRedo.removeAll()
+                    self.layoutHistoryRevision = nil
+                }
                 self.routingLayout = layout
                 self.usesArbitraryScreenLayout = saved != nil
                 if let saved {
@@ -599,9 +756,20 @@ extension DevicesModel {
         return names
     }
 
+    var hasLayoutHistory: Bool {
+        !savingLayoutMove && canConfigureInputLayout && !inputControlling &&
+            layoutHistoryRevision == routingLayout?.revision && layoutHistoryScene == currentInputSceneKey
+    }
+
+    func restoreLayoutMove(redo: Bool) async {
+        guard hasLayoutHistory, let previous = redo ? layoutRedo.last : layoutUndo.last else { return }
+        await moveDeviceInScreenLayout(deviceFingerprint: previous.localDevice, dx: 0, dy: 0, restoring: previous, redo: redo)
+    }
+
     /// Directly repositions all displays of a device in 2D layout space, attaches flush to
     /// the nearest non-overlapping edge, and persists the updated arbitrary layout.
-    func moveDeviceInScreenLayout(deviceFingerprint: String, dx: Double, dy: Double) async {
+    func moveDeviceInScreenLayout(deviceFingerprint: String, dx: Double, dy: Double,
+                                  restoring: ScreenLayout? = nil, redo: Bool = false) async {
         guard canConfigureInputLayout else {
             inputError = "只能在主控电脑上调整屏幕布局。"
             return
@@ -610,10 +778,14 @@ extension DevicesModel {
             inputError = "正在切换场景，请稍候再调整屏幕布局。"
             return
         }
-        guard !inputControlling, let current = routingLayout, let identity else { return }
-        let targetStore = arbitraryLayoutStore(for: currentInputSceneKey)
+        guard !savingLayoutMove, !inputControlling, let current = routingLayout, let identity else { return }
+        let scene = currentInputSceneKey
+        let targetStore = arbitraryLayoutStore(for: scene)
+        let keepHistory = hasLayoutHistory
+        savingLayoutMove = true
+        defer { savingLayoutMove = false }
         do {
-            let moved = try current.movingDevice(
+            let moved = try restoring ?? current.movingDevice(
                 deviceFingerprint: deviceFingerprint,
                 dx: dx,
                 dy: dy,
@@ -622,8 +794,23 @@ extension DevicesModel {
             let nowMs = UInt64(max(1, Int64(Date().timeIntervalSince1970 * 1000)))
             let revision = max(nowMs, max(lastSyncedLayoutRevision, moved.revision) &+ 1)
             let updated = try moved.retargeted(toLocalDevice: identity.deviceID, revision: revision)
-            lastSyncedLayoutRevision = revision
             try await targetStore.save(updated)
+            guard currentInputSceneKey == scene, routingLayout?.displays == current.displays, !stopping else { return }
+            if !keepHistory { layoutUndo.removeAll(); layoutRedo.removeAll() }
+            if restoring == nil {
+                layoutRedo.removeAll()
+                layoutUndo.append(current)
+                if layoutUndo.count > 30 { layoutUndo.removeFirst() }
+            } else if redo {
+                _ = layoutRedo.popLast()
+                layoutUndo.append(current)
+            } else {
+                _ = layoutUndo.popLast()
+                layoutRedo.append(current)
+            }
+            layoutHistoryScene = scene
+            layoutHistoryRevision = revision
+            lastSyncedLayoutRevision = revision
             routingLayout = updated
             usesArbitraryScreenLayout = true
             activeLayoutDisplay = nil
@@ -744,6 +931,7 @@ extension DevicesModel {
     }
 
     func shouldAllowIncomingInput(from session: DevicesPeerSession, roleState: InputLocalRoleState? = nil) -> Bool {
+        guard !inputEmergencyPaused else { return false }
         let state = roleState ?? inputRoleState
         if !connectionBlocks.isEmpty {
             // An incoming lease alone can produce .controlled while an
@@ -771,10 +959,10 @@ extension DevicesModel {
     /// is the active controller and at least one peer has an active input session,
     /// without requiring the user to open the window or switch to InputPage.
     func autoEnableCrossingIfReady() {
-        guard !stopping, connectionBlocks.isEmpty,
+        guard !stopping, !inputEmergencyPaused, connectionBlocks.isEmpty,
               canConfigureInputLayout, !DFDeveloper.enabled,
               runtime?.preferences.isFeatureEnabled(.input) != false,
-              screenInputAvailable, !screenCrossing,
+              sharesLocalMouse, screenInputAvailable, !screenCrossing,
               !inputControlling, !startingInput, receiveOwner == nil,
               inputCleanup == nil,
               inputStackOwner == nil || inputStackOwner == .armed,
@@ -786,6 +974,7 @@ extension DevicesModel {
 
     func setScreenCrossing(_ enabled: Bool) {
         if enabled {
+            guard !inputEmergencyPaused, sharesLocalMouse else { return }
             guard canConfigureInputLayout else {
                 inputError = "当前未作为主控，请先启用主控后再开启跨屏。"
                 return
@@ -839,11 +1028,12 @@ extension DevicesModel {
 
     func beginInputControl(session: DevicesPeerSession, entry: InputAnchor? = nil,
                            boundary: ScreenBoundary? = nil, crossing: ScreenLayoutCrossing? = nil,
-                           displayID: String? = nil) async {
+                           displayID: String? = nil, fileDrag: FileDragSourceCoordinator.Carry? = nil) async {
         guard canConfigureInputLayout else {
             inputError = "当前未作为主控，请先启用主控后再跨屏控制。"
             return
         }
+        guard !inputEmergencyPaused, sharesLocalMouse || (sharesLocalKeyboard && fileDrag == nil && crossing == nil && boundary == nil) else { return }
         let requestedID = crossing?.targetKey.displayID ?? displayID
         if !startingInput, let requestedID {
             inputRetryDisplay = try? ScreenLayoutDisplayKey(device: session.id, displayID: requestedID)
@@ -876,8 +1066,15 @@ extension DevicesModel {
         defer { startingInput = false }
         guard !stopping, operation == inputGeneration, !Task.isCancelled,
               receiveOwner == nil, session.mainActive, session.inputAvailable else { return }
+        // Only announce the summary before the lease. Snapshot and serve after the grant.
+        if let fileDrag {
+            DFLog.info("filedrag", "\(session.logTag) carrying \(fileDrag.summary.items.count) item(s) across")
+            guard await fileDragSource.start(fileDrag, session: session) else { return }
+            guard operation == inputGeneration, !stopping, controlSession == nil else { fileDragSource.aborted(); return }
+        }
         guard let display = InputDisplayDescriptor.controlTarget(in: session.inputRemoteDisplays,
                   requestedID: requestedID, preferredID: session.inputRemoteDisplayID) else {
+            if fileDrag != nil { fileDragSource.aborted() }
             inputError = requestedID == nil ? "对端尚未报告可用显示器。" : Self.screenLayoutChangedMessage
             return
         }
@@ -896,8 +1093,9 @@ extension DevicesModel {
             controlSession = session
             // Freeze and hide the local cursor now instead of after the grant round trip;
             // motion buffers meanwhile. The deadline stays inside the request's 1 s TTL.
-            let capture = prepareCapture(session: session)
+            let capture = prepareCapture(session: session, carryingDrag: fileDrag != nil)
             async let captureReady: Void = capture.start()
+            if entry != nil && fileDrag == nil { session.requestWakeOnEntry() }
             try await source.request(displayID: display.id, topologyGeneration: session.inputRemoteTopology, bounds: display.bounds)
             try await captureReady
             let capturedAt = NativePairingClock.milliseconds
@@ -910,7 +1108,12 @@ extension DevicesModel {
                   session.inputSource === source, source.phase == .granted, capture.buffer.isActive else {
                 throw source.denial ?? InputControllerError.expired
             }
-            try source.begin(anchor: entry ?? display.bounds.center)
+            if fileDrag != nil, !fileDragSource.isActive || !Self.heldMouseButtons().contains(FileDragGate.leftButton) {
+                throw InputControllerError.expired
+            }
+            source.motionRateLimit = pointerControls.rateLimit
+            try source.begin(anchor: entry ?? display.bounds.center, held: fileDrag == nil ? [] : [.button(UInt8(FileDragGate.leftButton))])
+            if fileDrag != nil { fileDragSource.captureStarted() }
             activeBoundary = boundary; boundaryEnteredAt = NativePairingClock.milliseconds
             activeLayoutDisplay = crossing?.targetKey ?? (boundary == nil ? try? ScreenLayoutDisplayKey(device: session.id, displayID: display.id) : nil)
             if let key = crossing?.source, let routed = routingLayout?.display(key) {
@@ -922,6 +1125,7 @@ extension DevicesModel {
             DFLog.info("input", "\(session.logTag) enter total=\(now - startedAt)ms cleanupWait=\(cleanedAt - startedAt)ms "
                 + "capture=\(capturedAt - cleanedAt)ms grantWait=\(grantedAt - cleanedAt)ms begin=\(now - grantedAt)ms")
         } catch {
+            if fileDrag != nil { fileDragSource.aborted() }
             guard operation == inputGeneration else { return }
             DFLog.info("input", "\(session.logTag) enter failed after \(NativePairingClock.milliseconds - startedAt)ms: \(error)")
             abortControlAttempt(session: session, error: error)
@@ -936,10 +1140,13 @@ extension DevicesModel {
         }
     }
 
-    func prepareCapture(session: DevicesPeerSession) -> MacInputCapture {
+    func prepareCapture(session: DevicesPeerSession, carryingDrag: Bool = false) -> MacInputCapture {
         mouseProfilesModel.stopLocalWheelGlide()
+        pointerControls.resetCapture()
         let capture = MacInputCapture(deadline: NativePairingClock.milliseconds + 1_000, forwardsFn: session.inputAppleFnAvailable, forwardsAux: session.inputMacAuxAvailable,
-                                      forwardsTrackpad: session.inputTrackpadAvailable) { [weak self] in
+                                      forwardsTrackpad: session.inputTrackpadAvailable,
+                                      initiallyHeldButtons: carryingDrag ? [UInt8(FileDragGate.leftButton)] : [],
+                                      sharesKeyboard: sharesLocalKeyboard, sharesMouse: sharesLocalMouse) { [weak self] in
             Task { @MainActor in self?.drainInputCapture() }
         }
         inputCapture?.stop()
@@ -1025,6 +1232,7 @@ extension DevicesModel {
         inputRetryDisplay = try? ScreenLayoutDisplayKey(device: target.id, displayID: display.id)
         do {
             let source = try target.prepareControlSource()
+            if entry != nil { target.requestWakeOnEntry() }
             try await source.request(displayID: display.id, topologyGeneration: target.inputRemoteTopology, bounds: display.bounds)
             let timeout = ContinuousClock.now.advanced(by: .seconds(2))
             while source.phase == .requesting, operation == inputGeneration, ContinuousClock.now < timeout {
@@ -1039,6 +1247,7 @@ extension DevicesModel {
             try await capture.start()
             guard operation == inputGeneration, controlSession === target, target.inputSource === source,
                   source.phase == .granted, capture.buffer.isActive else { throw InputControllerError.expired }
+            source.motionRateLimit = pointerControls.rateLimit
             try source.begin(anchor: entry ?? display.bounds.center)
             activeBoundary = nil
             boundaryReturn = nil
@@ -1064,6 +1273,7 @@ extension DevicesModel {
     }
 
     func endInputControl() {
+        fileDragSource.controlEnded()
         mouseHardware.stopInputDiversion()
         inputGeneration += 1
         let operation = inputGeneration
@@ -1133,6 +1343,7 @@ extension DevicesModel {
         let batch = capture.buffer.drain()
         if let reason = batch.stopped {
             if pending, startingInput, reason == .localStop { return }
+            fileDragSource.controlEnded()
             let phase = source.phase
             if source.canCapture { source.release() } else if pending { endInputControl() }
             DFLog.info("input", "\(session.logTag) capture stopped reason=\(reason.rawValue) phase=\(phase.rawValue) mainActive=\(session.mainActive)")
@@ -1163,20 +1374,22 @@ extension DevicesModel {
                         continue
                     }
                     let activeDisplay = activeLayoutDisplay.flatMap { routingLayout?.display($0) }
-                    let dx = totals.dx * (activeDisplay.map { layoutCaptureScale.x / $0.scaleX } ?? 1)
-                    let dy = totals.dy * (activeDisplay.map { layoutCaptureScale.y / $0.scaleY } ?? 1)
+                    let gain = pointerControls.gain(for: activeLayoutDisplay)
+                    let dx = totals.dx * gain * (activeDisplay.map { layoutCaptureScale.x / $0.scaleX } ?? 1)
+                    let dy = totals.dy * gain * (activeDisplay.map { layoutCaptureScale.y / $0.scaleY } ?? 1)
+                    let carrying = fileDragSource.isActive && !fileDragSource.hasReleased
                     if let layout = routingLayout, let active = activeLayoutDisplay,
-                       !source.hasHeldControls, NativePairingClock.milliseconds - boundaryEnteredAt >= 300,
+                       carrying || !source.hasHeldControls, NativePairingClock.milliseconds - boundaryEnteredAt >= 300,
                        case let .cross(crossing) = layout.decision(
                         active: active, previous: source.currentAnchor,
                         current: InputAnchor(x: source.currentAnchor.x + dx, y: source.currentAnchor.y + dy),
                         pointerIsClamped: false, unavailable: unavailableLayoutDisplays(layout)
-                       ) {
+                       ), carrying || pointerControls.permit(crossing, in: layout, point: source.currentAnchor, dx: dx, dy: dy) {
                         if crossing.intent == .returnLocal {
                             boundaryReturn = crossing.entry
                             endInputControl(); return
                         }
-                        if crossing.intent == .switchRemote,
+                        if !carrying, crossing.intent == .switchRemote,
                            let target = sessionForFingerprint(crossing.target.deviceFingerprint) {
                             if target === session {
                                 switchRemoteDisplay(crossing)
@@ -1186,20 +1399,27 @@ extension DevicesModel {
                             return
                         }
                     }
-                    if let boundary = activeBoundary, !source.hasHeldControls,
+                    if let boundary = activeBoundary, carrying || !source.hasHeldControls,
                        NativePairingClock.milliseconds - boundaryEnteredAt >= 300,
-                       boundary.shouldReturn(anchor: source.currentAnchor, dx: dx, dy: dy) {
+                       boundary.shouldReturn(anchor: source.currentAnchor, dx: dx, dy: dy),
+                       let edge = ScreenLayoutEdge(rawValue: boundary.side.rawValue),
+                       carrying || pointerControls.permit(edge.opposite, bounds: boundary.remote, point: source.currentAnchor, dx: dx, dy: dy) {
                         boundaryReturn = boundary.localReturn(from: source.currentAnchor)
                         endInputControl(); return
                     }
                     try source.move(dx: dx, dy: dy, scrollX: totals.scrollX, scrollY: totals.scrollY)
-                case let .semantic(event):
+                case let .semantic(captured):
+                    guard let event = pointerControls.filter(captured, model: self) else {
+                        guard inputCapture === capture, controlSession === session, source.canCapture else { return }
+                        continue
+                    }
                     var profile: MouseProfile?
                     if case .press(.button) = event, mouseProfilesModel.mappingEnabled,
                        let selected = mouseProfilesModel.selected, session.mouseProfiles?.isAcknowledged(selected) == true {
                         profile = selected
                     }
                     try source.sendCaptured(event, profile: profile)
+                    if case .release(.button(0)) = event, fileDragSource.isActive { fileDragSource.buttonReleased() }
                 }
             }
         } catch {
@@ -1225,14 +1445,42 @@ extension DevicesModel {
         }
     }
 
+    /// Mouse buttons physically down right now.
+    static func heldMouseButtons() -> Set<UInt32> {
+        // CGMouseButton only names left/right/center; higher buttons cannot be queried this way (same as the capture gate).
+        Set((0..<3).filter { index in
+            guard let button = CGMouseButton(rawValue: index) else { return false }
+            return CGEventSource.buttonState(.hidSystemState, button: button)
+        })
+    }
+
+    /// What the buttons/modifiers held at a crossing mean: nothing (ordinary crossing), a Finder file drag to carry
+    /// over, or something that must keep the pointer local.
+    func fileDragDecision(for session: DevicesPeerSession) -> FileDragGate.Decision {
+        let modifiers = MacInputCapture.hasBlockingHeldControls(
+            modifierFlags: CGEventSource.flagsState(.hidSystemState), forwardsFn: session.inputAppleFnAvailable, buttonIsDown: { _ in false })
+        let buttons = Self.heldMouseButtons()
+        guard !buttons.isEmpty else { return modifiers ? .blocked : .free }
+        guard session.fileDragAvailable, !fileDragSource.isActive else { return .blocked }
+        let probe = FileDragPasteboard.probe(heldButtons: buttons, modifierHeld: modifiers, baseline: fileDragBaseline)
+        return FileDragGate.decide(probe, peerSupportsFileDrag: true)
+    }
+
     func startBoundaryMonitor() {
         boundaryMonitor?.cancel()
-        let pointer = MacPointerMonitor()
+        // Left-drag samples are needed so a Finder drag reaching the edge is seen; `fileDragDecision` still blocks every other drag.
+        fileDragBaseline.reset()
+        fileDragBaseline.observe(anyButtonDown: !Self.heldMouseButtons().isEmpty, changeCount: FileDragPasteboard.board.changeCount)
+        let pointer = MacPointerMonitor(includeLeftDrag: true)
         boundaryMonitor = Task { [weak self] in
             defer { pointer.stop() }
             for await sample in pointer.samples {
                 guard let self else { return }
-                guard self.screenCrossing, !Task.isCancelled else { return }
+                guard self.sharesLocalMouse, self.screenCrossing, !Task.isCancelled else { return }
+                if sample.buttonChanged {
+                    self.fileDragBaseline.observe(anyButtonDown: false, changeCount: FileDragPasteboard.board.changeCount)
+                    continue
+                }
                 let permissions = MacInputEnvironment.cached()
                 guard permissions.accessibilityTrusted, permissions.listenAccess else {
                     self.setScreenCrossing(false)
@@ -1258,10 +1506,15 @@ extension DevicesModel {
                             active: localDisplay.key, previous: previous, current: current,
                             pointerIsClamped: true, unavailable: self.unavailableLayoutDisplays(layout)
                           ), crossing.intent == .enterRemote || crossing.intent == .switchRemote,
-                          let target = self.sessionForFingerprint(crossing.target.deviceFingerprint),
-                          !MacInputCapture.hasBlockingHeldControls(forwardsFn: target.inputAppleFnAvailable) else { continue }
+                          let target = self.sessionForFingerprint(crossing.target.deviceFingerprint) else { continue }
+                    let held = self.fileDragDecision(for: target)
+                    guard held != .blocked, held == .fileDrag || self.pointerControls.permit(
+                        crossing, in: layout, point: current, dx: current.x - previous.x, dy: current.y - previous.y
+                    ) else { continue }
+                    let carry = held == .fileDrag ? FileDragSourceCoordinator.carryFromPasteboard() : nil
+                    if held == .fileDrag, carry == nil { DFLog.info("filedrag", "carry unavailable (pasteboard unreadable or selection cannot travel)"); continue }
                     self.boundaryCooldown = NativePairingClock.milliseconds + 1_000
-                    await self.beginInputControl(session: target, entry: crossing.entry, crossing: crossing)
+                    await self.beginInputControl(session: target, entry: crossing.entry, crossing: crossing, fileDrag: carry)
                     if !self.inputControlling { self.activeLayoutDisplay = nil }
                     continue
                 }
@@ -1272,10 +1525,15 @@ extension DevicesModel {
                         ?? session.inputRemoteDisplays.first else { continue }
                 let boundary = ScreenBoundary(local: local.bounds, remote: remote.bounds, side: session.remoteScreenSide)
                 let others = self.inputLocalDisplays.filter { $0.id != local.id }.map(\.bounds)
-                guard let previous, boundary.shouldEnter(previous: previous, current: current, otherLocalDisplays: others),
-                      !MacInputCapture.hasBlockingHeldControls(forwardsFn: session.inputAppleFnAvailable) else { continue }
+                guard let previous, boundary.shouldEnter(previous: previous, current: current, otherLocalDisplays: others) else { continue }
+                let held = self.fileDragDecision(for: session)
+                guard held != .blocked, let edge = ScreenLayoutEdge(rawValue: boundary.side.rawValue),
+                      held == .fileDrag || self.pointerControls.permit(edge, bounds: local.bounds, point: current,
+                                                                      dx: current.x - previous.x, dy: current.y - previous.y, local: true) else { continue }
+                let carry = held == .fileDrag ? FileDragSourceCoordinator.carryFromPasteboard() : nil
+                if held == .fileDrag, carry == nil { DFLog.info("filedrag", "carry unavailable (pasteboard unreadable or selection cannot travel)"); continue }
                 self.boundaryCooldown = NativePairingClock.milliseconds + 1_000
-                await self.beginInputControl(session: session, entry: boundary.remoteEntry(from: current), boundary: boundary, displayID: remote.id)
+                await self.beginInputControl(session: session, entry: boundary.remoteEntry(from: current), boundary: boundary, displayID: remote.id, fileDrag: carry)
             }
             guard let self, self.screenCrossing, !self.stopping, !Task.isCancelled else { return }
             try? await Task.sleep(for: .milliseconds(250))
@@ -1372,6 +1630,7 @@ extension DevicesModel {
         mouseHardware.stopInputDiversion()
         inputGeneration += 1
         boundaryMonitor?.cancel(); boundaryMonitor = nil
+        fileDragSource.controlEnded()
         screenCrossing = false; boundaryPoint = nil
         layoutLoad?.cancel(); layoutLoad = nil
         layoutController?.close(); layoutController = nil

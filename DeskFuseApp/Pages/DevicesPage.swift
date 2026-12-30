@@ -907,12 +907,21 @@ private struct PeerDetailView: View {
         )
 
         return VStack(alignment: .leading, spacing: 0) {
-            // Clipboard always syncs; only a legacy per-peer pause gets a resume row.
-            if session.clipboardSyncPaused, session.canChangeClipboardSync {
+            if session.canChangeClipboardSync {
                 infoAndSyncSection
                     .padding(DFMetrics.cardPadding)
                 DFGlassDivider()
             }
+
+            VStack(alignment: .leading, spacing: DFSpace.m) {
+                LinkTrendView(history: session.linkTrend, available: session.canShareRTT, sessions: model.sessions)
+                DFGlassDivider()
+                PeerSystemSoundControls(sound: session.systemSound, available: session.soundAvailable)
+                DFGlassDivider()
+                PeerScreenLinkControls(session: session)
+            }
+            .padding(DFMetrics.cardPadding)
+            DFGlassDivider()
 
             if let updates, showUpdates {
                 PeerUpdateSection(
@@ -1369,18 +1378,22 @@ private struct PeerDetailView: View {
     // MARK: - 设备信息与同步
 
     private var infoAndSyncSection: some View {
-        HStack(spacing: DFSpace.m) {
-            ZStack {
-                RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
-                    .fill(DFPalette.warning.opacity(scheme == .dark ? 0.22 : 0.12))
-                DFIcon(.clipboard, size: 14).foregroundStyle(DFPalette.warning)
+        VStack(alignment: .leading, spacing: DFSpace.xs) {
+            DFSectionLabel("剪贴板同步", icon: .clipboard)
+            Picker("剪贴板同步", selection: Binding(
+                get: { session.clipboardDirection },
+                set: { session.setClipboardDirection($0) }
+            )) {
+                Text("双向").tag(ClipboardSyncDirection.both)
+                Text("仅发送").tag(ClipboardSyncDirection.sendOnly)
+                Text("仅接收").tag(ClipboardSyncDirection.receiveOnly)
+                Text("关闭").tag(ClipboardSyncDirection.paused)
             }
-            .frame(width: 28, height: 28)
-            Text("剪贴板同步已暂停")
-                .font(DFType.body)
-            Spacer()
-            Button("恢复") { session.setClipboardSyncPaused(false) }
-                .buttonStyle(.df(.secondary, compact: true))
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            Text("以本机为准，收藏列表仅在双向模式下同步。")
+                .font(DFType.caption)
+                .foregroundStyle(.secondary)
         }
     }
 }
@@ -1661,7 +1674,9 @@ struct AddDeviceSheet: View {
             HStack {
                 VStack(alignment: .leading, spacing: DFSpace.xs) {
                     Text("添加电脑").font(DFType.pageTitle)
-                    Text("在另一台 Mac 上打开 DeskFuse 即可发现。加入同一网络后，已配对的电脑会自动互联，无需逐一配对。")
+                    Text(model.newPairingPaused
+                         ? "请前往「设置 → 通用」关闭「暂停新配对」后再添加电脑。"
+                         : "在另一台 Mac 上打开 DeskFuse 即可发现。加入同一网络后，已配对的电脑会自动互联，无需逐一配对。")
                         .font(DFType.detail).dfSecondaryText()
                 }
                 Spacer()
@@ -1790,6 +1805,7 @@ struct AddDeviceSheet: View {
             confirmedRepair = nil
         }
         .task {
+            guard !model.newPairingPaused else { return }
             await model.startDiscovery(restart: true)
             if model.snapshot?.phase == .closed {
                 await model.stopPairing()
@@ -1812,6 +1828,7 @@ struct AddDeviceSheet: View {
     }
 
     private var pairingStatusText: String {
+        if model.newPairingPaused { return "已暂停新配对" }
         if model.awaitingPeer {
             return "本机「\(DevicesModel.localDeviceName())」已可被附近设备发现"
         }

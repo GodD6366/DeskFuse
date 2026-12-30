@@ -9,8 +9,10 @@ public final class MacPointerMonitor: Sendable {
         public let location: CGPoint
         public let deltaX: Double
         public let deltaY: Double
+        public let buttonChanged: Bool
 
-        public init(location: CGPoint, deltaX: Double, deltaY: Double) {
+        public init(location: CGPoint, deltaX: Double, deltaY: Double, buttonChanged: Bool = false) {
+            self.buttonChanged = buttonChanged
             self.location = location
             self.deltaX = deltaX
             self.deltaY = deltaY
@@ -38,7 +40,10 @@ public final class MacPointerMonitor: Sendable {
         }
     }
 
-    public init() {
+    /// `includeLeftDrag`: also report motion while the left button is down. A Finder file drag moves the pointer as
+    /// `leftMouseDragged` events, so edge crossing for a carried drag can only be seen with this on. Callers still
+    /// gate the crossing itself (`FileDragGate`), so ordinary window drags and selections never cross.
+    public init(includeLeftDrag: Bool = false) {
         let (stream, continuation) = AsyncStream.makeStream(of: CGPoint.self, bufferingPolicy: .bufferingNewest(1))
         let (sampleStream, sampleContinuation) = AsyncStream.makeStream(of: PointerSample.self, bufferingPolicy: .bufferingNewest(1))
         locations = stream
@@ -51,7 +56,10 @@ public final class MacPointerMonitor: Sendable {
             }
             let context = Context(continuation, sampleContinuation)
             guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
-                                              eventsOfInterest: CGEventMask(1) << CGEventType.mouseMoved.rawValue,
+                                              eventsOfInterest: CGEventMask(1) << CGEventType.mouseMoved.rawValue
+                                                | (includeLeftDrag ? (CGEventMask(1) << CGEventType.leftMouseDragged.rawValue)
+                                                    | (CGEventMask(1) << CGEventType.leftMouseDown.rawValue)
+                                                    | (CGEventMask(1) << CGEventType.leftMouseUp.rawValue) : 0),
                                               callback: { _, type, event, info in
                 guard let info else { return Unmanaged.passUnretained(event) }
                 let context = Unmanaged<Context>.fromOpaque(info).takeUnretainedValue()
@@ -65,7 +73,8 @@ public final class MacPointerMonitor: Sendable {
                     let dx = event.getDoubleValueField(.mouseEventDeltaX)
                     let dy = event.getDoubleValueField(.mouseEventDeltaY)
                     context.continuation.yield(location)
-                    context.sampleContinuation.yield(PointerSample(location: location, deltaX: dx, deltaY: dy))
+                    context.sampleContinuation.yield(PointerSample(location: location, deltaX: dx, deltaY: dy,
+                        buttonChanged: type == .leftMouseDown || type == .leftMouseUp))
                 }
                 return Unmanaged.passUnretained(event)
             }, userInfo: Unmanaged.passUnretained(context).toOpaque()),

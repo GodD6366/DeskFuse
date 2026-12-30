@@ -32,6 +32,8 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
     private string _portDraft = "";
     private string _draftForPeerKey = "";
     private bool _addressDialogOpen;
+    private bool _longTrend;
+    private readonly Dictionary<string, (DateTimeOffset At, long Rtt)> _trendMarks = new();
 
     // macOS DFType sizes (DFTokens.swift) so both platforms share one type scale.
     private const double FontTiny = 10;
@@ -106,6 +108,8 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
     {
         _state = state;
         var peers = AllPeers();
+        foreach (var key in _trendMarks.Keys.ToArray())
+            if (!peers.Any(p => p.Connected && p.DeviceKey == key)) _trendMarks.Remove(key);
         if (peers.Count == 0)
         {
             _selectPeer = false;
@@ -1472,6 +1476,33 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         };
     }
 
+    private async System.Threading.Tasks.Task ExportLatencyAsync()
+    {
+        var minutes = _longTrend ? 5 : 1;
+        var now = DateTimeOffset.Now;
+        var text = new System.Text.StringBuilder();
+        text.AppendLine($"DeskFuse · 连接延迟 · 最近 {minutes} 分钟").AppendLine(now.ToString("O"));
+        text.AppendLine("按设备页顺序匿名编号，统计当前连接内的往返时间。对方数据需对方开启共享。");
+        int index = 0;
+        foreach (var peer in AllPeers())
+        {
+            text.AppendLine().AppendLine($"设备 {++index} · {(peer.Connected ? "在线" : "离线")}");
+            var summary = _longTrend ? peer.LongTrend : peer.ShortTrend;
+            text.AppendLine(string.IsNullOrEmpty(summary) ? "本机 · 暂无样本" : summary);
+            if (!summary.Contains("对方", StringComparison.Ordinal)) text.AppendLine("对方 · 暂无样本");
+            if (_trendMarks.TryGetValue(peer.DeviceKey, out var mark) && (now - mark.At).TotalMinutes <= minutes)
+                text.AppendLine($"标记卡顿 {mark.At:O} · 本机 {(mark.Rtt >= 0 ? mark.Rtt + " ms" : "暂无样本")}");
+        }
+        try
+        {
+            var path = await _shell.PickSaveFileAsync("DeskFuse-连接延迟.txt");
+            if (string.IsNullOrWhiteSpace(path)) return;
+            await System.IO.File.WriteAllTextAsync(path, text.ToString(), System.Text.Encoding.UTF8);
+            _shell.ShowToast("已保存匿名摘要");
+        }
+        catch (Exception) { _shell.ShowToast("保存失败，请检查文件夹权限"); }
+    }
+
     private UIElement BuildPeerDetail(PeerStateInfo peer)
     {
         var grid = new Grid { ColumnSpacing = 12 };
@@ -1733,11 +1764,29 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         var enabled = _state.ClipboardEnabled;
         sync.Children.Add(new TextBlock
         {
-            Text = !current ? "切换到此设备后查看同步状态" :
-                !enabled ? "同步已暂停" : peer.Connected ? "已开启同步" : "已开启，等待连接",
+            Text = !enabled ? "跨设备同步已暂停" : !peer.ClipboardSend && !peer.ClipboardReceive ? "已关闭此设备同步" :
+                peer.Connected ? "已开启同步" : "已开启，等待连接",
             FontSize = FontBody, FontWeight = FontWeights.SemiBold,
             Foreground = DFTheme.Brush(current && !enabled ? "DFWarningBrush" : "DFPrimaryTextBrush"),
             TextWrapping = TextWrapping.Wrap,
+        });
+        var direction = new ComboBox
+        {
+            ItemsSource = new[] { "双向", "仅发送", "仅接收", "关闭" },
+            SelectedIndex = peer.ClipboardSend ? (peer.ClipboardReceive ? 0 : 1) : (peer.ClipboardReceive ? 2 : 3),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+        };
+        direction.SelectionChanged += (_, _) =>
+        {
+            if (direction.SelectedIndex < 0 || SelectedPeer()?.DeviceKey != peer.DeviceKey) return;
+            _shell.Engine.SetClipboardDirection(peer.DeviceKey, direction.SelectedIndex is 0 or 1, direction.SelectedIndex is 0 or 2);
+            _shell.RefreshNow();
+        };
+        sync.Children.Add(direction);
+        sync.Children.Add(new TextBlock
+        {
+            Text = "以本机为准，收藏列表仅在双向模式下同步。", FontSize = FontCaption,
+            Foreground = DFTheme.Brush("DFSecondaryTextBrush"), TextWrapping = TextWrapping.Wrap,
         });
         if (current)
         {
@@ -1753,6 +1802,110 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             });
             action.HorizontalAlignment = HorizontalAlignment.Left;
             sync.Children.Add(action);
+        }
+
+        if (peer.Connected)
+        {
+            var interval = ActionButton(_longTrend ? "最近 5 分钟 · 切换到 1 分钟" : "最近 1 分钟 · 切换到 5 分钟",
+                false, () => { _longTrend = !_longTrend; Rebuild(); });
+            sync.Children.Add(interval);
+            sync.Children.Add(new TextBlock
+            {
+                Text = _longTrend ? peer.LongTrend : peer.ShortTrend,
+                FontSize = FontCaption, TextWrapping = TextWrapping.Wrap,
+                Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+            });
+            var shareTrend = new CheckBox
+            {
+                IsChecked = peer.ShareTrend, IsEnabled = peer.TrendAvailable,
+                Content = "共享本次连接的往返延迟（仅毫秒数）",
+            };
+            shareTrend.Click += (_, _) => _shell.Engine.SetShareTrend(peer.DeviceKey, shareTrend.IsChecked == true);
+            var diagnostics = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+            diagnostics.Children.Add(ActionButton("标记卡顿", false, () =>
+            {
+                _trendMarks[peer.DeviceKey] = (DateTimeOffset.Now, peer.PingRttMs);
+                _shell.ShowToast("已标记当前时刻和最近延迟");
+            }));
+            diagnostics.Children.Add(ActionButton("导出全部设备摘要", false, () => { _ = ExportLatencyAsync(); }));
+            sync.Children.Add(diagnostics);
+            sync.Children.Add(shareTrend);
+        }
+        sync.Children.Add(Divider(new Thickness(0, 4, 0, 4)));
+        var audio = new ComboBox
+        {
+            Header = "系统声音",
+            ItemsSource = new[] { "关闭", "发送本机系统声音", "播放对方系统声音" },
+            SelectedIndex = peer.SystemAudioMode,
+            IsEnabled = peer.SystemAudioAvailable,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+        };
+        audio.SelectionChanged += (_, _) =>
+        {
+            if (audio.SelectedIndex < 0 || SelectedPeer()?.DeviceKey != peer.DeviceKey) return;
+            _shell.Engine.SetSystemAudio(peer.DeviceKey, audio.SelectedIndex);
+        };
+        sync.Children.Add(audio);
+        if (peer.SystemAudioMode == 2)
+        {
+            var volume = new ComboBox
+            {
+                Header = "播放音量", ItemsSource = new[] { "静音", "25%", "50%", "75%", "100%" },
+                SelectedIndex = peer.PlaybackVolume / 25, HorizontalAlignment = HorizontalAlignment.Stretch,
+            };
+            volume.SelectionChanged += (_, _) =>
+            {
+                if (volume.SelectedIndex >= 0 && SelectedPeer()?.DeviceKey == peer.DeviceKey)
+                    _shell.Engine.SetPlaybackVolume(peer.DeviceKey, volume.SelectedIndex * 25);
+            };
+            sync.Children.Add(volume);
+        }
+        sync.Children.Add(new TextBlock
+        {
+            Text = !peer.SystemAudioAvailable ? "请连接支持共享系统声音的设备。"
+                : !string.IsNullOrWhiteSpace(peer.SystemAudioStatus) ? peer.SystemAudioStatus
+                : "双方分别选择发送和播放。共享所有应用的输出声音，锁屏或断开后关闭。",
+            FontSize = FontCaption, Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+            TextWrapping = TextWrapping.Wrap,
+        });
+
+        sync.Children.Add(Divider(new Thickness(0, 4, 0, 4)));
+        var screenLink = new CheckBox
+        {
+            Content = "与此设备联动锁屏和唤醒",
+            IsChecked = peer.ScreenLinkEnabled,
+            IsEnabled = peer.ScreenLinkAvailable || peer.ScreenLinkEnabled,
+            FontSize = FontBody,
+        };
+        screenLink.Click += (_, _) => _shell.Engine.SetScreenLink(peer.DeviceKey, screenLink.IsChecked == true);
+        sync.Children.Add(screenLink);
+        sync.Children.Add(new TextBlock
+        {
+            Text = peer.ScreenLinkAvailable || peer.ScreenLinkEnabled
+                ? "本次运行有效。双方开启后，锁定本机也会请求锁定对方。移入指针或解锁时唤醒对方，由其系统验证身份。"
+                : "请连接支持联动的设备。",
+            FontSize = FontCaption, Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        if (peer.ScreenLinkEnabled)
+        {
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+            var requestLock = ActionButton("锁定对方", false, () => _shell.Engine.RequestScreenAction(peer.DeviceKey, true));
+            var wake = ActionButton("唤醒验证", false, () => _shell.Engine.RequestScreenAction(peer.DeviceKey, false));
+            requestLock.IsEnabled = wake.IsEnabled = peer.ScreenLinkAvailable;
+            actions.Children.Add(requestLock);
+            actions.Children.Add(wake);
+            sync.Children.Add(actions);
+            if (!string.IsNullOrWhiteSpace(peer.ScreenLinkStatus))
+                sync.Children.Add(new TextBlock
+                {
+                    Text = peer.ScreenLinkStatus, FontSize = FontCaption, TextWrapping = TextWrapping.Wrap,
+                    Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+                });
+            sync.Children.Add(new HyperlinkButton
+            {
+                Content = "设置 Windows Hello", NavigateUri = new Uri("ms-settings:signinoptions"),
+            });
         }
 
         var footer = new Grid { ColumnSpacing = 8, Margin = new Thickness(14, 12, 14, 14) };

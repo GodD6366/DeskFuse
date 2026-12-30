@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
 #include <vector>
 
@@ -60,7 +61,8 @@ class FileTransfer {
     bool accept(std::filesystem::path destination);
     bool acceptToDownloads(std::filesystem::path directory);
     bool decline();
-    void onControl(Bytes payload, bool singleRootOnly = false);
+    void onControl(Bytes payload, bool singleRootOnly = false,
+                   const std::map<std::string, bool>* expectedRoots = nullptr);
     void onBulk(const Bytes& payload);
     // Bulk 连接已断开：接收端按已落盘进度自动续传，发送端等待对端重新拉取。
     void onBulkClosed();

@@ -9,6 +9,8 @@ public typealias InputSinkFactory = @Sendable () throws -> any InputBatchSink
 
 @MainActor
 public final class NativeInputTarget {
+    public var onInputLeasePrepared: @MainActor () -> Void = {}
+    public var onLeftDragEntry: @MainActor (InputAnchor, String) -> Void = { _, _ in }
     public var onChanged: @MainActor () -> Void = {}
     /// Called after the executor has released held input and the revocation send was attempted.
     public var onLeaseReleased: @MainActor (UUID) -> Void = { _ in }
@@ -19,6 +21,11 @@ public final class NativeInputTarget {
     public private(set) var lease: InputLease?
     public private(set) var isStopped = false
     public private(set) var failure: String?
+    /// A physical gesture on this computer must not split a remote drag or chord.
+    public var canYieldToLocalInput: Bool {
+        guard lease != nil else { return !hasPendingRelease }
+        return executor?.activeLeaseSnapshot?.hasHeldInput == false
+    }
     public var hasPendingRelease: Bool { retired.contains { !$0.isStopped } }
 
     /// Drains retired execution threads without destroying the target owner.
@@ -236,6 +243,7 @@ public final class NativeInputTarget {
                     // A controller can also enter after the screen was locked.
                     if main.isInputOnly, !executor.submit(.screenLockChanged) { throw InputTargetError.threadRejected }
                     startMonitor()
+                    onInputLeasePrepared()
                     // Recheck local authorization AFTER main trust IO and before
                     // enqueue, so withdrawal cannot send a stale Grant.
                     try await main.sendInputLease(.grant(requestID: request, leaseID: fresh.id, displayID: display, topologyGeneration: topologyGeneration, ttl: ttl)) {
@@ -315,6 +323,12 @@ public final class NativeInputTarget {
             }
             if observation.leaseID == lease?.id, let sequence = observation.reliableSequence {
                 appliedSequence = max(appliedSequence, sequence)
+                if sequence == 1, observation.result.disposition == .accepted,
+                   let lease, executor.activeLeaseSnapshot?.lease == lease,
+                   case let .anchor(anchor)? = observation.result.injections.first,
+                   observation.result.injections.dropFirst().first == .semantic(.press(.button(0))) {
+                    onLeftDragEntry(anchor, lease.displayID)
+                }
             }
         }
         if let lease, executor.activeLeaseSnapshot?.lease != lease { revokeLocally(.expired) }

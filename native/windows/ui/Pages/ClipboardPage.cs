@@ -343,6 +343,24 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
                 _shell.RefreshNow();
             };
             menu.Items.Add(toggle);
+            foreach (var peer in _state.Peers)
+            {
+                var device = new MenuFlyoutSubItem { Text = peer.DisplayName };
+                foreach (var (label, send, receive) in new[] { ("双向", true, true), ("仅发送", true, false), ("仅接收", false, true), ("关闭", false, false) })
+                {
+                    var choice = new ToggleMenuFlyoutItem
+                    {
+                        Text = label, IsChecked = peer.ClipboardSend == send && peer.ClipboardReceive == receive,
+                    };
+                    choice.Click += (_, _) =>
+                    {
+                        _shell.Engine.SetClipboardDirection(peer.DeviceKey, send, receive);
+                        _shell.RefreshNow();
+                    };
+                    device.Items.Add(choice);
+                }
+                menu.Items.Add(device);
+            }
             menu.ShowAt(_syncToggleBtn);
         };
         midHeader.Children.Add(_syncToggleBtn);
@@ -1831,6 +1849,11 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
             _shell.ShowToast("已复制到本机剪贴板");
         };
         flyout.Items.Add(copyItem);
+
+        var saveItem = new MenuFlyoutItem { Text = itemCopy.Kind == "image" ? "图片另存为…" : "文本另存为…" };
+        saveItem.Click += async (_, _) => await ClipboardHistoryWindow.SaveClipboardFileAsync(
+            itemCopy, _shell.PickSaveFileAsync, _shell.ShowToast);
+        flyout.Items.Add(saveItem);
 
         var favItem = new MenuFlyoutItem { Text = itemCopy.Favorite ? "取消收藏" : "收藏" };
         favItem.Click += (_, _) =>

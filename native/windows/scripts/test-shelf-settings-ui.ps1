@@ -18,7 +18,7 @@ function Find-Control($window, $id) {
     throw "UI control not found: $id"
 }
 try {
-    foreach ($expected in 'On','Off') {
+    foreach ($expected in 'Off','On') {
         $app = Start-Process -FilePath $Exe -ArgumentList '--allow-multiple',("--data-dir=" + $dir) -PassThru
         try {
             $deadline = [DateTime]::UtcNow.AddSeconds(15)
@@ -45,5 +45,5 @@ try {
             if ($config.fileShelfEnabled -isnot [bool] -or $config.fileShelfEnabled -ne ($expected -eq 'Off')) { throw 'UI setting was not persisted' }
         } finally { if (!$app.HasExited) { $app.Kill(); $app.WaitForExit() }; $app.Dispose() }
     }
-    'PASS: WinUI shelf setting (legacy default on, toggle off, restart off, toggle on)'
+    'PASS: WinUI shelf setting (default off, toggle on, restart on, toggle off)'
 } finally { Remove-Item -Recurse -Force -LiteralPath $dir }

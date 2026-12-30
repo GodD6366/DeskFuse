@@ -52,7 +52,10 @@ public sealed class InputPage : Grid, IRefreshablePage
         var previous = _state;
         _state = state;
         // Keep open popovers, keyboard focus and the wallpaper canvas intact on each ping.
-        if (previous.InputRoleState == state.InputRoleState && previous.ActivePeerKey == state.ActivePeerKey &&
+        if (previous.FreeHandoff == state.FreeHandoff && previous.GroupPauseEnabled == state.GroupPauseEnabled &&
+            previous.InputEmergencyPaused == state.InputEmergencyPaused &&
+            previous.ShareLocalKeyboard == state.ShareLocalKeyboard && previous.ShareLocalMouse == state.ShareLocalMouse &&
+            previous.InputRoleState == state.InputRoleState && previous.ActivePeerKey == state.ActivePeerKey &&
             previous.InputControllerName == state.InputControllerName && previous.DisplayPeerName == state.DisplayPeerName &&
             previous.LocalDeviceName == state.LocalDeviceName && previous.Trusted == state.Trusted &&
             previous.Connected == state.Connected && previous.Controlling == state.Controlling &&
@@ -91,7 +94,26 @@ public sealed class InputPage : Grid, IRefreshablePage
         _sessionBadge = null;
         _dragStatus = null;
 
-        if (_state.InputRoleState == "activeController")
+        if (_state.InputEmergencyPaused)
+        {
+            var pause = new StackPanel
+            {
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                Spacing = 12,
+            };
+            pause.Children.Add(new TextBlock { Text = "键鼠共享已紧急暂停", FontSize = 18, FontWeight = FontWeights.SemiBold });
+            pause.Children.Add(new TextBlock { Text = "所有键鼠操作留在本机。其他设备需要分别恢复。", TextWrapping = TextWrapping.Wrap });
+            var resume = new Button { Content = "恢复本机共享" };
+            resume.Click += (_, _) =>
+            {
+                _shell.Engine.ResumeInputLocally();
+                _shell.RefreshNow();
+            };
+            pause.Children.Add(resume);
+            Children.Add(pause);
+        }
+        else if (_state.InputRoleState == "activeController")
         {
             Children.Add(BuildControllerView());
         }
@@ -219,7 +241,12 @@ public sealed class InputPage : Grid, IRefreshablePage
         bool receiving = !paused && _state.ControlledByMac;
         var status = paused ? "已暂停接收" : receiving ? "正在接收键鼠" : "等待鼠标移入";
         var tint = DFTheme.Brush(paused ? "DFWarningBrush" : receiving ? "DFSuccessBrush" : "DFAccentBrush");
+        var handoff = _state.FreeHandoff && (_state.ShareLocalKeyboard || _state.ShareLocalMouse);
+        var handoffHint = _state.ShareLocalMouse
+            ? (_state.ShareLocalKeyboard ? "本机点击、滚动或按键可接管。" : "本机点击或滚动可接管。")
+            : "本机按键可接管，随后可在共享菜单中切换键盘。";
         var hint = paused ? "可恢复接收，或改用本机的键鼠控制其他电脑。"
+            : handoff ? handoffHint + "对方正在按键或拖动时请先松开。"
             : receiving ? "沿原路移回鼠标即可返回主控端。要切换主控，请先暂停接收。"
             : "从主控端将鼠标移过相接的屏幕边缘，即可操作这台电脑。";
 
@@ -398,6 +425,74 @@ public sealed class InputPage : Grid, IRefreshablePage
         return (device, icon);
     }
 
+    private Button BuildSharingMenu()
+    {
+        var menu = new MenuFlyout();
+        var handoff = new ToggleMenuFlyoutItem { Text = "自由接管", IsChecked = _state.FreeHandoff };
+        handoff.Click += (_, _) =>
+        {
+            _shell.Engine.SetFreeHandoff(handoff.IsChecked);
+            _shell.RefreshNow();
+        };
+        menu.Items.Add(handoff);
+        var groupPause = new ToggleMenuFlyoutItem
+        {
+            Text = "长按 Esc 5 秒暂停同组键鼠（允许接收）",
+            IsChecked = _state.GroupPauseEnabled,
+        };
+        groupPause.Click += (_, _) =>
+        {
+            _shell.Engine.SetGroupPauseEnabled(groupPause.IsChecked);
+            _shell.RefreshNow();
+        };
+        menu.Items.Add(groupPause);
+        menu.Items.Add(new MenuFlyoutSeparator());
+        foreach (var keyboard in new[] { true, false })
+        {
+            var toggle = new ToggleMenuFlyoutItem
+            {
+                Text = keyboard ? "共享本机键盘" : "共享本机鼠标和触控板",
+                IsChecked = keyboard ? _state.ShareLocalKeyboard : _state.ShareLocalMouse,
+            };
+            toggle.Click += (_, _) =>
+            {
+                _shell.Engine.SetLocalInputSharing(keyboard, toggle.IsChecked);
+                _shell.RefreshNow();
+            };
+            menu.Items.Add(toggle);
+        }
+        if (_state.InputRoleState == "activeController")
+        {
+            menu.Items.Add(new MenuFlyoutSeparator());
+            foreach (var redo in new[] { false, true })
+            {
+                var edit = new MenuFlyoutItem
+                {
+                    Text = redo ? "重做屏幕移动" : "撤销屏幕移动",
+                    IsEnabled = !_state.Controlling && (redo ? _state.CanRedoLayout : _state.CanUndoLayout),
+                };
+                edit.Click += (_, _) => _shell.Engine.SetPointerOption(NativeBridge.PointerOption.RestoreLayout, redo ? 1 : 0);
+                menu.Items.Add(edit);
+            }
+        }
+        if (_state.InputRoleState == "activeController" && _state.ShareLocalKeyboard && !_state.ShareLocalMouse && !_state.Controlling)
+        {
+            menu.Items.Add(new MenuFlyoutSeparator());
+            var target = new MenuFlyoutItem
+            {
+                Text = "将键盘切换到 " + _state.DisplayPeerName,
+                IsEnabled = _state.CanControl && _state.PeerIncludedInLayout && !_state.PeerReceiverPaused,
+            };
+            target.Click += (_, _) => _shell.Engine.ToggleControlMac();
+            menu.Items.Add(target);
+        }
+        return new Button
+        {
+            Content = _state.FreeHandoff ? "自由接管 ⌄" : "键鼠共享 ⌄",
+            MinHeight = 32, FontSize = 12.5, Flyout = menu,
+        };
+    }
+
     private StackPanel BuildReceiverActionButtons(string role)
     {
         var row = new StackPanel
@@ -407,6 +502,7 @@ public sealed class InputPage : Grid, IRefreshablePage
             HorizontalAlignment = HorizontalAlignment.Center,
         };
 
+        row.Children.Add(BuildSharingMenu());
         switch (role)
         {
             case "controlled":
@@ -544,8 +640,9 @@ public sealed class InputPage : Grid, IRefreshablePage
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var subtitle = _state.Controlling
-            ? "沿相接边缘移回，或按 Ctrl+Alt+Esc 返回"
-            : "拖动屏幕匹配实际位置，从相接边缘跨屏";
+            ? (_state.ShareLocalMouse ? "沿相接边缘移回，或按 Ctrl+Alt+Esc 返回" : "正在共享键盘，按 Ctrl+Alt+Esc 返回")
+            : _state.ShareLocalMouse ? "拖动屏幕匹配实际位置，从相接边缘跨屏"
+            : _state.ShareLocalKeyboard ? "仅共享键盘，从共享菜单选择目标设备" : "本机键盘和鼠标均已停止共享";
 
         var left = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
         left.Children.Add(new TextBlock
@@ -588,6 +685,7 @@ public sealed class InputPage : Grid, IRefreshablePage
             _shell.ShowToast("已结束本机主控");
             _shell.RefreshNow();
         };
+        actions.Children.Add(BuildSharingMenu());
         actions.Children.Add(stopBtn);
         actions.Children.Add(BuildNetworkPill());
 

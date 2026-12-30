@@ -21,6 +21,14 @@ public final class NativeControlPeer {
     public var onWorkflowRemote: @MainActor (WorkflowRemoteMessage) throws -> Void = { _ in }
     public var onUpdate: @MainActor (UpdateWireMessage) -> Void = { _ in }
     public var onRouteEndpoints: @MainActor (PeerRouteAdvertisement) -> Void = { _ in }
+    var onPeerRTT: @MainActor (UInt16) -> Void = { _ in }
+    var rttAvailable: Bool { isActive && session?.rttNegotiated == true }
+    var onSystemSound: @MainActor (Data) -> Void = { _ in }
+    var soundAvailable: Bool { isActive && session?.soundNegotiated == true }
+    var onGroupPause: @MainActor () -> Void = {}
+    var groupPauseAvailable: Bool { isActive && session?.groupPauseNegotiated == true }
+    var onScreenAction: @MainActor (PeerScreenAction) -> Void = { _ in }
+    var screenActionsAvailable: Bool { isActive && session?.screenActionsNegotiated == true }
     public var onNetworkMembership: @MainActor (NetworkMembershipMessage) -> Void = { _ in }
     public var onClipboardCollections: @MainActor (ClipboardCollectionSyncMessage) -> Void = { _ in }
     /// Independent bounded main `.data` stream events. A stream failure is
@@ -107,6 +115,9 @@ public final class NativeControlPeer {
     }
     public var largeTransferChunksAvailable: Bool {
         dataStreamsAvailable && session?.negotiated.contains(.largeTransferChunks) == true
+    }
+    public var fileDragAvailable: Bool {
+        isActive && session?.negotiated.contains(ControlCapabilities.fileDragRequirements) == true
     }
     /// QUIC/TCP stream creation is pinned to the connection initiator. The
     /// file layer uses this to choose which role opens a per-file stream.
@@ -314,6 +325,35 @@ public final class NativeControlPeer {
         try enqueue(session.routeEndpoints(ad))
         do { try pump() } catch { close(reason: String(describing: error)); throw error }
     }
+    func sendRTT(_ value: UInt16) {
+        guard !isStopped, let session, pending.isEmpty, priorityPending.isEmpty else { return }
+        try? enqueue(session.rttSample(value))
+    }
+
+    func sendSystemSound(_ payload: Data) throws {
+        guard !isStopped, let session else { throw ControlProtocolError.notReady }
+        // Keep one lossy frame at most. Never displace keyboard, control or transfer traffic.
+        if payload.count > 1 {
+            guard pending.isEmpty, priorityPending.isEmpty, inputPendingBytes == 0 else { throw ControlProtocolError.backpressure }
+            try enqueue(session.systemSound(payload))
+        } else {
+            try enqueuePriority(session.systemSound(payload))
+        }
+        try pump()
+    }
+
+    func sendGroupPause() throws {
+        guard !isStopped, let session else { throw ControlProtocolError.notReady }
+        try enqueuePriority(session.groupPause())
+        do { try pump() } catch { close(reason: String(describing: error)); throw error }
+    }
+
+    func sendScreenAction(_ action: PeerScreenAction) throws {
+        guard !isStopped, let session else { throw ControlProtocolError.notReady }
+        try enqueuePriority(session.screenAction(action))
+        do { try pump() } catch { close(reason: String(describing: error)); throw error }
+    }
+
     public func sendNetworkMembership(_ message: NetworkMembershipMessage) throws {
         guard !isStopped, let session else { throw ControlProtocolError.notReady }
         try enqueue(session.networkMembership(message))
@@ -749,6 +789,10 @@ public final class NativeControlPeer {
         }
         if let message = effects.update { onUpdate(message) }
         if let ad = effects.routeEndpoints { onRouteEndpoints(ad) }
+        if let value = effects.peerRTT { onPeerRTT(value) }
+        if let sound = effects.systemSound { onSystemSound(sound) }
+        if effects.groupPause { onGroupPause() }
+        if let action = effects.screenAction { onScreenAction(action) }
         if let message = effects.networkMembership { onNetworkMembership(message) }
         if let message = effects.clipboardCollections { onClipboardCollections(message) }
         if let message = effects.audio {

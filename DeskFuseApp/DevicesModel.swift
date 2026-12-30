@@ -56,6 +56,9 @@ final class DevicesModel: ObservableObject {
     let interfaceInventory = NativeNetworkInterfaces()
     var connectionEnvironment: NativeConnectionEnvironmentObserver?
     var environmentCleanup: Task<Void, Never>?
+    // Discard the OS lock echo when a paired machine initiated this lock.
+    var suppressScreenLockBroadcastUntil: UInt64 = 0
+    var suppressNextWakeBroadcast = false
     private var displayActivityID: IOPMAssertionID = 0
     var connectionBlocks: Set<NativeConnectionEnvironmentObserver.Block> = []
     @Published var snapshot: PairingSnapshot?
@@ -121,12 +124,20 @@ final class DevicesModel: ObservableObject {
         didSet { DFLog.change("devices", "inputError", from: oldValue, to: inputError, level: .warning) }
     }
     var inputRetryDisplay: ScreenLayoutDisplayKey?
-    @Published var screenCrossing = false
+    let pointerControls = PointerControls()
+    @Published var screenCrossing = false {
+        didSet {
+            guard oldValue != screenCrossing else { return }
+            if screenCrossing { pointerControls.register(for: self) } else { pointerControls.stop() }
+        }
+    }
     @Published var usesArbitraryScreenLayout = false
     @Published var inputEnvironment: InputEnvironmentSnapshot?
     @Published var wifiPermissionState: NativeWifiPermissionState = NativeWifiEnvironmentObserver.currentPermissionState()
     var inputEnvironmentEngine: InputEnvironmentEngine?
     var wifiEnvironmentObserver: NativeWifiEnvironmentObserver?
+    let groupPauseKey = GroupPauseKey()
+    var freeHandoffMonitor: Any?
     var inputEnvironmentTickTask: Task<Void, Never>?
     var lastInputEnvironmentBroadcastMs: UInt64 = 0
     var inputTopology: UInt64 = 1
@@ -134,12 +145,20 @@ final class DevicesModel: ObservableObject {
     var boundaryMonitor: Task<Void, Never>?
     var inputEnvironmentMonitor: AnyCancellable?
     var boundaryPoint: InputAnchor?
+    /// Cross-screen file drag: the drag-pasteboard baseline and the source-side session.
+    var fileDragBaseline = FileDragBaseline()
+    let fileDragSource = FileDragSourceCoordinator()
     var activeBoundary: ScreenBoundary?
     var boundaryReturn: InputAnchor?
     var boundaryCooldown: UInt64 = 0
     var boundaryEnteredAt: UInt64 = 0
     @Published var routingLayout: ScreenLayout?
     var lastSyncedLayoutRevision: UInt64 = 0
+    var layoutUndo: [ScreenLayout] = []
+    var layoutRedo: [ScreenLayout] = []
+    var layoutHistoryScene: InputSceneKey?
+    var layoutHistoryRevision: UInt64?
+    var savingLayoutMove = false
     var activeLayoutDisplay: ScreenLayoutDisplayKey?
     var layoutCaptureScale = InputAnchor(x: 1, y: 1)
     var layoutController: ScreenLayoutWindowController?
@@ -263,7 +282,7 @@ final class DevicesModel: ObservableObject {
         controlSession != nil && [.requesting, .granted, .controlling, .releasing].contains(inputPhase)
     }
     var inputCanDeliverMouseIntent: Bool {
-        guard let session = controlSession, session.mainActive, let source = session.inputSource else { return false }
+        guard sharesLocalMouse, let session = controlSession, session.mainActive, let source = session.inputSource else { return false }
         return source.canCapture
     }
     var inputReceiving: Bool { receiveOwner?.inputReceiving == true }
@@ -503,7 +522,21 @@ final class DevicesModel: ObservableObject {
     func connectionEnvironmentChanged(_ blocks: Set<NativeConnectionEnvironmentObserver.Block>) {
         guard !stopping else { return }
         let wasBlocked = !connectionBlocks.isEmpty
+        let locking = !wasBlocked && blocks == [.lockedScreen]
+        let unlocking = connectionBlocks == [.lockedScreen] && blocks.isEmpty
         connectionBlocks = blocks
+        if locking {
+            if NativePairingClock.milliseconds >= suppressScreenLockBroadcastUntil {
+                for session in sessions where session.screenLinkEnabled { session.requestScreenAction(.lock) }
+            }
+            suppressScreenLockBroadcastUntil = 0
+        } else if unlocking {
+            for session in sessions where session.screenLinkEnabled {
+                session.notifyAuthenticated()
+                if !suppressNextWakeBroadcast { session.requestScreenAction(.wakeForAuthentication) }
+            }
+        }
+        if blocks != [.lockedScreen] { suppressNextWakeBroadcast = false }
         if !blocks.isEmpty {
             generation += 1
             stopPresenceAdvertising()
@@ -516,7 +549,9 @@ final class DevicesModel: ObservableObject {
             if receiver?.prepareForScreenLockChange() != true { stopInput() }
             for session in sessions {
                 if session === receiver { session.retainLockScreenInput() }
-                else { session.suspend() }
+                else if blocks == [.lockedScreen], session.screenLinkEnabled, session.screenLinkAvailable {
+                    session.retainScreenWakeOnly()
+                } else { session.suspend() }
             }
             let pairing = node
             pairing?.stop(reason: "environment:suspended")
@@ -589,6 +624,31 @@ final class DevicesModel: ObservableObject {
         discovery?.stop(); discovery = nil; discovering = false; discoveryReady = false; discoveredDevices = []
     }
 
+    var newPairingPaused: Bool { runtime?.preferences.newPairingPaused == true }
+
+    func newPairingPreferenceChanged() {
+        objectWillChange.send()
+        if newPairingPaused {
+            bonjourPresence?.stop()
+            bonjourPresence = nil
+            syncLanBeaconAdvertisements()
+            if !localTrustCommitted, let current = node {
+                current.stop(reason: "local-window-closed")
+                Task { @MainActor [weak self] in
+                    guard let self, self.node === current else { return }
+                    await self.stopPairing()
+                }
+            }
+        } else {
+            startPresenceAdvertising()
+            for session in sessions where session.mainActive {
+                guard let message = session.deferredNetworkMembership else { continue }
+                session.deferredNetworkMembership = nil
+                receiveNetworkMembership(message, from: session)
+            }
+        }
+    }
+
     func startPresenceAdvertising() {
         guard !ephemeral, !stopping, connectionBlocks.isEmpty, let identity else { return }
         if lanBeacon == nil {
@@ -607,7 +667,7 @@ final class DevicesModel: ObservableObject {
                 DFLog.warning("devices", "局域网发现信标未能绑定 UDP 端口 \(NativeLanBeacon.defaultPort)")
             }
         }
-        if bonjourPresence == nil {
+        if !newPairingPaused, bonjourPresence == nil {
             let presence = NativeBonjourPresence(
                 identity: identity.deviceID,
                 name: Self.localDeviceName(),
@@ -646,9 +706,9 @@ final class DevicesModel: ObservableObject {
         guard let lanBeacon, lanBeacon.isRunning, !stopping, connectionBlocks.isEmpty else { return }
         let localName = Self.localDeviceName()
         var ads: [LanDiscoveryAdvertisement] = []
-        if awaitingPeer, let pairingPort = port, pairingPort > 0 {
+        if !newPairingPaused, awaitingPeer, let pairingPort = port, pairingPort > 0 {
             ads.append(LanDiscoveryAdvertisement(purpose: .pairing, tcpPort: pairingPort, name: localName))
-        } else {
+        } else if !newPairingPaused {
             ads.append(LanDiscoveryAdvertisement(purpose: .presence, tcpPort: 0, name: localName))
         }
         for session in sessions {
@@ -667,7 +727,7 @@ final class DevicesModel: ObservableObject {
     }
 
     private func handleRemotePairRequest(sender: DeviceID, remoteHost: String, remotePort: UInt16) {
-        guard !ephemeral, !stopping, connectionBlocks.isEmpty else { return }
+        guard !newPairingPaused, !ephemeral, !stopping, connectionBlocks.isEmpty else { return }
         if awaitingPeer, let pairingPort = port, pairingPort > 0 {
             lanBeacon?.sendAnnounce(
                 LanDiscoveryAdvertisement(purpose: .pairing, tcpPort: pairingPort, name: Self.localDeviceName()),
@@ -690,7 +750,7 @@ final class DevicesModel: ObservableObject {
             if self.snapshot?.phase == .closed { await self.stopPairing() }
             guard !self.busy, !self.hasAttempt else { return }
             await self.beginAccepting(duration: 60_000)
-            if let pairingPort = self.port, pairingPort > 0 {
+            if !self.newPairingPaused, let pairingPort = self.port, pairingPort > 0 {
                 self.lanBeacon?.sendAnnounce(
                     LanDiscoveryAdvertisement(purpose: .pairing, tcpPort: pairingPort, name: Self.localDeviceName()),
                     toHost: remoteHost,
@@ -797,7 +857,7 @@ final class DevicesModel: ObservableObject {
     }
 
     var canInitiatePairing: Bool {
-        !busy && !stopping && (!hasAttempt || snapshot?.phase == .closed
+        !newPairingPaused && !busy && !stopping && (!hasAttempt || snapshot?.phase == .closed
             || (awaitingPeer && snapshot?.peer == nil))
     }
 
@@ -885,6 +945,7 @@ final class DevicesModel: ObservableObject {
 
     func begin(role: PairingRole, bindHost: NWEndpoint.Host?, duration: UInt64, endpoint: NWEndpoint? = nil) async {
         await environmentCleanup?.value
+        guard !newPairingPaused else { return }
         guard connectionBlocks.isEmpty else { error = "请解锁并恢复当前用户会话后再配对。"; return }
         guard !Task.isCancelled, !busy, !stopping, node == nil, let identity else { return }
         let address = host.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -912,7 +973,7 @@ final class DevicesModel: ObservableObject {
             }
             preparing = preparation
             let opened = try await preparation.value
-            guard operation == generation, !stopping, !Task.isCancelled else { await opened.close(); return }
+            guard operation == generation, !newPairingPaused, !stopping, !Task.isCancelled else { await opened.close(); return }
             node = opened; snapshot = opened.snapshot
             DFLog.info("devices", "pairing opened accepting=\(role == .acceptor) phase=\(opened.snapshot.phase.rawValue)")
             status = role == .acceptor ? "正在开启配对窗口…" : "正在连接对端…"
@@ -1312,7 +1373,11 @@ final class DevicesModel: ObservableObject {
             sender: sender
         )
         var addedPeers: [TrustedPeer] = []
-        if !candidates.isEmpty {
+        if newPairingPaused {
+            // Keep only the latest roster on its live binding. Address hints
+            // for trusted peers below continue to drive normal reconnection.
+            pool.session(for: sender)?.deferredNetworkMembership = message
+        } else if !candidates.isEmpty {
             do {
                 let result = try await admitNetworkMembersToStore(candidates)
                 guard !stopping else { return }
@@ -1477,7 +1542,7 @@ final class DevicesModel: ObservableObject {
             if let runtime {
                 var next = runtime.preferences
                 next.peerConnections.removeValue(forKey: peer.deviceID.fingerprint)
-                next.setClipboardSyncPaused(false, for: peer.deviceID)
+                next.setClipboardDirection(.both, for: peer.deviceID)
                 next.removePeerFromScreenLayoutPreferences(peer.deviceID.fingerprint)
                 next.inputWifiControllerRules = next.inputWifiControllerRules.filter { $0.value != peer.deviceID.fingerprint }
                 runtime.updatePreferences(next)
@@ -1514,7 +1579,7 @@ final class DevicesModel: ObservableObject {
                 var next = runtime.preferences
                 for peer in currentPeers {
                     next.peerConnections.removeValue(forKey: peer.deviceID.fingerprint)
-                    next.setClipboardSyncPaused(false, for: peer.deviceID)
+                    next.setClipboardDirection(.both, for: peer.deviceID)
                     next.removePeerFromScreenLayoutPreferences(peer.deviceID.fingerprint)
                 }
                 next.inputWifiControllerRules.removeAll()
@@ -1531,6 +1596,7 @@ final class DevicesModel: ObservableObject {
 
     func close() async {
         stopping = true; generation += 1
+        pointerControls.stop()
         inputGeneration += 1
         pendingClipboardCapture = nil
         clipboardCaptureTask?.cancel()
@@ -1540,6 +1606,8 @@ final class DevicesModel: ObservableObject {
         connectionEnvironment?.stop(); connectionEnvironment = nil
         connectionBlocks.removeAll()
         inputEnvironmentMonitor?.cancel(); inputEnvironmentMonitor = nil
+        groupPauseKey.stop()
+        stopFreeHandoffMonitor()
         inputEnvironmentTickTask?.cancel(); inputEnvironmentTickTask = nil
         wifiEnvironmentObserver?.stop(); wifiEnvironmentObserver = nil
         ScreenWallpaper.shared.stopMonitoring()

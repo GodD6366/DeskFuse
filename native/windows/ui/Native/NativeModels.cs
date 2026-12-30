@@ -92,6 +92,17 @@ public sealed class PendingPairRequestInfo
 
 public sealed class PeerStateInfo
 {
+    [JsonPropertyName("systemAudioAvailable")] public bool SystemAudioAvailable { get; set; }
+    [JsonPropertyName("playbackVolume")] public int PlaybackVolume { get; set; } = 75;
+    [JsonPropertyName("systemAudioMode")] public int SystemAudioMode { get; set; }
+    [JsonPropertyName("systemAudioStatus")] public string SystemAudioStatus { get; set; } = "";
+    [JsonPropertyName("screenLinkAvailable")] public bool ScreenLinkAvailable { get; set; }
+    [JsonPropertyName("trendAvailable")] public bool TrendAvailable { get; set; }
+    [JsonPropertyName("shareTrend")] public bool ShareTrend { get; set; }
+    [JsonPropertyName("shortTrend")] public string ShortTrend { get; set; } = "";
+    [JsonPropertyName("longTrend")] public string LongTrend { get; set; } = "";
+    [JsonPropertyName("screenLinkEnabled")] public bool ScreenLinkEnabled { get; set; }
+    [JsonPropertyName("screenLinkStatus")] public string ScreenLinkStatus { get; set; } = "";
     [JsonPropertyName("deviceKey")] public string DeviceKey { get; set; } = "";
     [JsonPropertyName("name")] public string Name { get; set; } = "";
     [JsonPropertyName("connected")] public bool Connected { get; set; }
@@ -108,6 +119,8 @@ public sealed class PeerStateInfo
     [JsonPropertyName("mainPort")] public int MainPort { get; set; }
     [JsonPropertyName("listenPort")] public int ListenPort { get; set; }
     [JsonPropertyName("clipboardEnabled")] public bool ClipboardEnabled { get; set; } = true;
+    [JsonPropertyName("clipboardSend")] public bool ClipboardSend { get; set; } = true;
+    [JsonPropertyName("clipboardReceive")] public bool ClipboardReceive { get; set; } = true;
     [JsonPropertyName("inputAllowed")] public bool InputAllowed { get; set; }
     [JsonPropertyName("status")] public string Status { get; set; } = "";
 
@@ -194,7 +207,8 @@ public sealed class EngineState
     public bool ClipboardFilesEnabled { get; set; }
     public long ClipboardNoticeRevision { get; set; }
     public string ClipboardNotice { get; set; } = "";
-    public bool FileShelfEnabled { get; set; } = true;
+    [JsonPropertyName("newPairingPaused")] public bool NewPairingPaused { get; set; }
+    public bool FileShelfEnabled { get; set; }
     [JsonPropertyName("phase")] public string Phase { get; set; } = "idle";
     [JsonPropertyName("status")] public string Status { get; set; } = "";
     [JsonPropertyName("localDeviceName")] public string LocalDeviceName { get; set; } = "Windows PC";
@@ -219,7 +233,22 @@ public sealed class EngineState
     [JsonPropertyName("controlledByMac")] public bool ControlledByMac { get; set; }
     [JsonPropertyName("inputRoleState")] public string InputRoleState { get; set; } = "waitingForController";
     [JsonPropertyName("inputControllerName")] public string InputControllerName { get; set; } = "";
+    [JsonPropertyName("groupPauseEnabled")] public bool GroupPauseEnabled { get; set; }
+    [JsonPropertyName("inputEmergencyPaused")] public bool InputEmergencyPaused { get; set; }
+    [JsonPropertyName("freeHandoff")] public bool FreeHandoff { get; set; } = true;
+    [JsonPropertyName("shareLocalKeyboard")] public bool ShareLocalKeyboard { get; set; } = true;
+    [JsonPropertyName("shareLocalMouse")] public bool ShareLocalMouse { get; set; } = true;
     [JsonPropertyName("localControllerEnabled")] public bool LocalControllerEnabled { get; set; }
+    [JsonPropertyName("pointerResistance")] public int PointerResistance { get; set; }
+    [JsonPropertyName("pointerCorners")] public int PointerCorners { get; set; }
+    [JsonPropertyName("pointerGain")] public int PointerGain { get; set; } = 100;
+    [JsonPropertyName("pointerPollLimit")] public int PointerPollLimit { get; set; }
+    [JsonPropertyName("pointerFullScreenGuard")] public bool PointerFullScreenGuard { get; set; }
+    [JsonPropertyName("pointerShortcuts")] public bool PointerShortcuts { get; set; }
+    [JsonPropertyName("pointerSwapModifiers")] public bool PointerSwapModifiers { get; set; }
+    [JsonPropertyName("canUndoLayout")] public bool CanUndoLayout { get; set; }
+    [JsonPropertyName("canRedoLayout")] public bool CanRedoLayout { get; set; }
+    [JsonPropertyName("pointerLocked")] public bool PointerLocked { get; set; }
     [JsonPropertyName("screenCrossingEnabled")] public bool ScreenCrossingEnabled { get; set; } = true;
     [JsonPropertyName("peerIncludedInLayout")] public bool PeerIncludedInLayout { get; set; } = true;
     [JsonPropertyName("peerReceiverPaused")] public bool PeerReceiverPaused { get; set; }
@@ -292,6 +321,7 @@ public sealed class ClipboardItem
     [JsonPropertyName("imageHeight")] public int ImageHeight { get; set; }
     [JsonIgnore] public string OcrText { get; set; } = "";
     [JsonPropertyName("textPath")] public string TextPath { get; set; } = "";
+    [JsonPropertyName("richPath")] public string RichPath { get; set; } = "";
     [JsonPropertyName("imagePath")] public string ImagePath { get; set; } = "";
     [JsonPropertyName("listIds")] public List<string> ListIds { get; set; } = new();
 }
