@@ -149,6 +149,7 @@ Bytes screenActionFrame(const Binding& binding, ScreenAction kind, const Uuid& r
 }
 
 const ControlHelloExtension fileDragHello{0x4644, {2}};
+constexpr std::uint64_t fileDragEntryTimeoutMs = 3000;
 const ControlHelloExtension concealedHello{0x4343, {1}};
 
 bool supportsFileDrag(const ControlHello& hello) {
@@ -2253,6 +2254,7 @@ void Engine::disconnect(bool keepTrust) {
                   "INFO", "input");
         lease_.reset();
         held_.clear();
+        dragButton_ = false;
         motionGate_ = false;
     }
     roleMachine_.setPeerDisconnected();
@@ -4294,7 +4296,7 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
             }
             break;
         case LeaseKind::grant:
-            if (controllerRequesting_ && message.requestId == controllerRequestId_)
+            if (mainLink_.get() == &link && !controllerCapturing_ && message.requestId == controllerRequestId_)
                 beginControllerGrant(message);
             break;
         case LeaseKind::denied:
@@ -4409,6 +4411,11 @@ void Engine::handleInputBody(Link& link, Channel channel, const Bytes& body) {
 }
 
 void Engine::handleIncomingPacket(const InputPacket& packet) {
+    // A cancelled OLE operation must not leave a live stream of cursor moves
+    // or a trailing button-up aimed at the window underneath it.
+    if (dragButton_ && (!fileDrag_ || fileDrag_->job->done || platform_.leftButtonHeld()))
+        return revokeLease(10);
+
     auto settle = [&](const MotionSample& sample, InjectionBatch& batch, bool anchored = false) {
         // The final sample and absolute anchor describe one endpoint. Position
         // once before any pending scroll or button, even if motion was lost.
@@ -4492,6 +4499,21 @@ void Engine::handleIncomingPacket(const InputPacket& packet) {
     }
     switch (packet.reliableKind) {
         case ReliableKind::enter: {
+            // Both senders reserve a held left button at entry for a file drag.
+            // Reject an unmatched entry before its anchor or buffered motion
+            // reaches the desktop. Ordinary clicks arrive later as transitions.
+            const auto left = InputControl::mouseButton(0);
+            const bool carriesLeft = std::find(packet.held.begin(), packet.held.end(), left) != packet.held.end();
+            const bool dragEntry = carriesLeft && packet.held.size() == 1 && !motionGate_ &&
+                packet.controlSequence == 1 && packet.epoch == 1 &&
+                fileDrag_ && fileDrag_->role == FileDrag::Role::target && !fileDrag_->entered &&
+                nowMs() - fileDrag_->activity <= fileDragEntryTimeoutMs && mainLink_ && lease_ &&
+                lease_->peer == mainLink_->peerId && lease_->binding == mainBinding_ &&
+                fileDragAllowed() && !platform_.leftButtonHeld();
+            if (dragButton_ || (carriesLeft && !dragEntry)) {
+                appendLog("文件拖拽未就绪，已取消跨屏", "WARN", "input");
+                return revokeLease(10);
+            }
             controlSequence_ = packet.controlSequence;
             epoch_ = packet.epoch;
             motionGate_ = true;
@@ -4503,10 +4525,6 @@ void Engine::handleIncomingPacket(const InputPacket& packet) {
             anchor.x = packet.anchorX;
             anchor.y = packet.anchorY;
             batch.events.push_back(anchor);
-            const bool dragEntry = fileDrag_ && fileDrag_->role == FileDrag::Role::target &&
-                !fileDrag_->entered && mainLink_ && lease_ && lease_->peer == mainLink_->peerId &&
-                lease_->binding == mainBinding_ && packet.held.size() == 1 &&
-                packet.held.front() == InputControl::mouseButton(0) && fileDragAllowed();
             std::vector<InputControl> held = packet.held;
             std::sort(held.begin(), held.end(), [](const auto& a, const auto& b) {
                 if (a.modifier() != b.modifier()) return a.modifier();
@@ -4529,7 +4547,10 @@ void Engine::handleIncomingPacket(const InputPacket& packet) {
             if (dragEntry && lease_ && fileDrag_) {
                 dragButton_ = true;
                 fileDrag_->entered = true;
-                if (!platform_.startFileDrag(fileDrag_->job, false)) endFileDrag(3);
+                if (!platform_.startFileDrag(fileDrag_->job, false)) {
+                    endFileDrag(3);
+                    revokeLease(4);
+                }
             }
             break;
         }
@@ -4562,10 +4583,11 @@ void Engine::handleIncomingPacket(const InputPacket& packet) {
                 default:
                     break;
             }
-            const bool dragRelease = dragButton_ && packet.semantic.kind == SemanticKind::release &&
-                semantic.control == InputControl::mouseButton(0);
-            if (dragRelease) {
-                dragButton_ = false;
+            const bool dragControl = dragButton_ && semantic.control == InputControl::mouseButton(0);
+            const bool dragRelease = dragControl && packet.semantic.kind == SemanticKind::release;
+            if (dragControl) {
+                // OLE owns this button, including duplicate presses.
+                if (dragRelease) dragButton_ = false;
             } else if (packet.semantic.kind == SemanticKind::trackpad) {
                 for (const auto& event : trackpadInjections(packet.semantic.trackpad, held_, trackpadZoom_))
                     batch.events.push_back(event);
@@ -4777,7 +4799,7 @@ bool Engine::handleFileDrag(const Bytes& payload) {
     const auto id = reader.uuid();
     if (tag == 12) {
         if (fileDragActive() || lease_ || controllerCapturing_ || controllerRequesting_ ||
-            !roleMachine_.peerIsController() || roleMachine_.receiverPausedByUser()) {
+            !roleMachine_.shouldAllowIncomingControl(mainActive_, (mainCapabilities_ & capInputEnvironment) != 0)) {
             sendDragEnd(id, 1);
             return true;
         }
@@ -4840,7 +4862,7 @@ void Engine::tickFileDrag(std::uint64_t now) {
         return;
     }
     if (!drag.entered) {
-        if (now - drag.activity > 3000 ||
+        if (now - drag.activity > fileDragEntryTimeoutMs ||
             (drag.role == FileDrag::Role::source && (!controllerRequesting_ || !platform_.leftButtonHeld())))
             endFileDrag(1);
         return;
@@ -5863,14 +5885,21 @@ void Engine::startControlMac(const std::string& displayId,
 }
 
 void Engine::beginControllerGrant(const InputLeaseMessage& grant) {
-    controllerRequesting_ = false;
-    if (grant.topologyGeneration != peerTopology_) {
-        pendingCrossEntry_.reset();
-        appendLog("Mac 的显示器布局已变化，请重新跨屏", "WARN", "input");
+    // Before Enter there is no input epoch for a Leave, even if capture has started.
+    const auto releaseGrant = [&] {
         InputLeaseMessage release;
         release.kind = LeaseKind::release;
         release.leaseId = grant.leaseId;
         sendLease(release);
+    };
+    if (!controllerRequesting_) return releaseGrant();  // cancelled while the grant was in flight
+    controllerRequesting_ = false;
+    const bool carrying = fileDrag_ && fileDrag_->role == FileDrag::Role::source;
+    const bool dragChanged = pendingCrossEntry_ && platform_.leftButtonHeld() != carrying;
+    if (grant.topologyGeneration != peerTopology_ || dragChanged) {
+        pendingCrossEntry_.reset();
+        appendLog(dragChanged ? "本机拖动状态已变化，已取消跨屏" : "Mac 的显示器布局已变化，请重新跨屏", "WARN", "input");
+        releaseGrant();
         syncEdgeMonitor();
         return;
     }
@@ -5881,6 +5910,7 @@ void Engine::beginControllerGrant(const InputLeaseMessage& grant) {
     if (display == peerTargets_.end()) {
         pendingCrossEntry_.reset();
         appendLog("Mac 授予了未知显示器的控制权", "WARN", "input");
+        releaseGrant();
         syncEdgeMonitor();
         return;
     }
@@ -5921,10 +5951,7 @@ void Engine::beginControllerGrant(const InputLeaseMessage& grant) {
             post(std::move(command));
         })) {
         appendLog("本机键鼠捕获不可用", "WARN", "input");
-        InputLeaseMessage release;
-        release.kind = LeaseKind::release;
-        release.leaseId = grant.leaseId;
-        sendLease(release);
+        releaseGrant();
         controllerLeaseId_ = Uuid{};
         syncEdgeMonitor();
         return;
@@ -5932,7 +5959,8 @@ void Engine::beginControllerGrant(const InputLeaseMessage& grant) {
     controllerCapturing_ = true;
     if (fileDrag_ && fileDrag_->role == FileDrag::Role::source && !fileDrag_->entered) {
         if (!fileDragAllowed() || !platform_.cancelLocalFileDrag() || !dragFiles_.sendMany(fileDrag_->job->paths)) {
-            stopControlMac(true, "drag-cancelled");
+            stopControlMac(false, "drag-cancelled");
+            releaseGrant();
             return;
         }
         fileDrag_->entered = true;

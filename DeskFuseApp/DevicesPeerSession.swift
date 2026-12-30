@@ -1509,6 +1509,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             }
             let dragTarget = FileDragTargetCoordinator()
             dragTarget.attach(files)
+            dragTarget.onDismiss = { [weak self] leaseID in self?.inputTarget?.cancelUnreleasedDrag(leaseID: leaseID) }
             dragTarget.isAllowed = { [weak self] in
                 guard let self else { return false }
                 return self.coordinator?.inputEmergencyPaused == false && self.fileDragAvailable && self.inputReceiving && self.receiveFiles
@@ -2859,18 +2860,18 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             guard let target else { throw InputTargetError.unavailable }
             try target.receive($0)
         }
-        target.onInputLeasePrepared = { [weak self, weak target] in
+        target.onInputLeasePrepared = { [weak self, weak target] lease in
             guard let self, self.inputTarget === target else { return }
-            self.fileDragTarget?.leaseChanged(active: true)
+            self.fileDragTarget?.prepare(for: lease)
         }
-        target.onLeftDragEntry = { [weak self, weak target] anchor, display in
-            guard let self, self.inputTarget === target else { return }
-            self.fileDragTarget?.enter(at: anchor, displayID: display)
+        target.admitInputEntry = { [weak self, weak target] lease, dragAnchor in
+            guard let self, self.inputTarget === target else { return false }
+            return self.fileDragTarget?.admitEntry(lease: lease, dragAnchor: dragAnchor) ?? (dragAnchor == nil)
         }
         target.onChanged = { [weak self, weak target] in
             guard let self, let target, self.inputTarget === target else { return }
             self.inputReceiving = target.allowed
-            self.fileDragTarget?.leaseChanged(active: target.lease != nil)
+            if target.lease == nil { self.fileDragTarget?.leaseEnded() }
             if let failure = target.failure {
                 self.coordinator?.recordDiagnostic(failure)
                 self.inputError = "本机输入执行未能完成，连接已关闭。请检查辅助功能权限后重试。"

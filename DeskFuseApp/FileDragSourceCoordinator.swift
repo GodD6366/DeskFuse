@@ -11,28 +11,41 @@ final class FileDragSourceCoordinator {
     final class Carry {
         let summary: FileDragSummary
         let urls: [URL]
+        private let press: UInt32
+        private let generation: Int
         private let temporary: URL?
-        init(urls: [URL], temporary: URL? = nil) throws {
+        init(urls: [URL], press: UInt32, generation: Int, temporary: URL? = nil) throws {
             self.summary = try FileDragPasteboard.summary(for: urls)
             self.urls = urls
+            self.press = press
+            self.generation = generation
             self.temporary = temporary
+        }
+        /// A later press can be a window drag with the previous file still on the drag pasteboard.
+        func isCurrent(forwardsFn: Bool) -> Bool {
+            FileDragPasteboard.board.changeCount == generation &&
+                CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) == press &&
+                CGEventSource.buttonState(.hidSystemState, button: .left) &&
+                !MacInputCapture.hasBlockingHeldControls(forwardsFn: forwardsFn, allowingButtons: [FileDragGate.leftButton])
         }
         deinit { if let temporary { FileDragStaging.remove(temporary) } }
     }
     private var machine = FileDragSourceMachine()
     private weak var session: DevicesPeerSession?
     private var carry: Carry?
+    private weak var heldCapture: MacInputCapture?
     private var ticker: Task<Void, Never>?
 
     var isActive: Bool { machine.isActive }
     var hasReleased: Bool { machine.hasReleased }
 
     /// Reads the drag pasteboard. Nil when the selection cannot travel (too many items, links, odd names).
-    static func carryFromPasteboard() -> Carry? {
+    static func carryFromPasteboard(press: UInt32?) -> Carry? {
+        guard let press else { return nil }
         let board = FileDragPasteboard.board
         let generation = board.changeCount
         let urls = FileDragPasteboard.fileURLs()
-        if !urls.isEmpty { return try? Carry(urls: urls) }
+        if !urls.isEmpty { return try? Carry(urls: urls, press: press, generation: generation) }
         // No general clipboard reads or writes. A pure content drag travels
         // through the same verified, copy-only path as an ordinary file.
         guard board.pasteboardItems?.count == 1,
@@ -52,7 +65,7 @@ final class FileDragSourceCoordinator {
         do {
             let file = directory.appendingPathComponent(name)
             try data.write(to: file, options: .withoutOverwriting)
-            return try Carry(urls: [file], temporary: directory)
+            return try Carry(urls: [file], press: press, generation: generation, temporary: directory)
         } catch {
             FileDragStaging.remove(directory)
             return nil
@@ -79,20 +92,34 @@ final class FileDragSourceCoordinator {
     }
 
     /// Capture of the pointer is running: end the local OS drag session so nothing is dropped at the edge.
-    func captureStarted() { run(.captureStarted) }
+    func captureStarted(_ capture: MacInputCapture, for expected: Carry) -> Bool {
+        guard carry === expected, capture.buffer.claimDragHandoff() else { return false }
+        heldCapture = capture
+        run(.captureStarted)
+        return machine.isActive
+    }
     /// Entering the peer failed after the announce.
     func aborted() { run(.returnedLocal) }
-    func buttonReleased() { run(.buttonReleased(now: NativePairingClock.milliseconds)) }
+    func buttonReleased() {
+        heldCapture = nil
+        run(.buttonReleased(now: NativePairingClock.milliseconds))
+    }
     /// Control of the peer ended (return, Esc chord, capture stop). A drag already released at the target keeps going.
     func controlEnded() {
         guard machine.isActive, !machine.hasReleased else { return }
+        heldCapture = nil
         run(.returnedLocal)
     }
     func disconnected() { run(.disconnected) }
 
     private func run(_ event: FileDragSourceMachine.Event) {
         for effect in machine.handle(event) { execute(effect) }
-        if !machine.isActive { ticker?.cancel(); ticker = nil; carry = nil }
+        if !machine.isActive {
+            // Refusal, timeout or a failed snapshot must not leave ordinary remote
+            // mouse motion running with the carried left button still held.
+            heldCapture?.stop(); heldCapture = nil
+            ticker?.cancel(); ticker = nil; carry = nil
+        }
     }
 
     private func execute(_ effect: FileDragSourceMachine.Effect) {
@@ -103,6 +130,7 @@ final class FileDragSourceCoordinator {
         case let .prepareSnapshot(dragID):
             guard let carry else { return }
             Task { [weak self] in
+                guard self?.carry === carry else { return }
                 do {
                     defer { withExtendedLifetime(carry) {} }
                     try await session.offerFileDragSnapshot(dragID: dragID, urls: carry.urls)
@@ -115,7 +143,7 @@ final class FileDragSourceCoordinator {
         case let .sendEnd(dragID, reason):
             Task { await session.endFileDrag(dragID: dragID, reason: reason, release: false) }
         case .cancelLocalDrag:
-            MacDragCancel.postEscape()
+            if !MacDragCancel.postEscape() { aborted() }
         case let .releaseSnapshot(dragID):
             Task { await session.endFileDrag(dragID: dragID, reason: nil, release: true) }
         }

@@ -56,11 +56,12 @@ private final class MacParkedCursor: @unchecked Sendable {
     private var lastCheck: UInt64 = 0
     private var wasVisible = false
 
-    init(near origin: CGPoint) throws {
-        let point = MacInputCapture.parkingPoint(near: origin)
+    init(near origin: CGPoint, carryingDrag: Bool) throws {
+        // Until the lease is granted the original drag still belongs to Finder.
+        // Do not warp its possible drop location away from the user's pointer.
         try MacBackgroundCursor.parkAndHide(
             disassociate: { CGAssociateMouseAndMouseCursorPosition(0) == .success },
-            park: { CGWarpMouseCursorPosition(point) == .success },
+            park: { carryingDrag || CGWarpMouseCursorPosition(MacInputCapture.parkingPoint(near: origin)) == .success },
             hide: { try MacBackgroundCursor.hideForCapture() }
         )
         hidden = true
@@ -114,8 +115,10 @@ public final class MacCaptureBuffer: Sendable {
     /// The consumer is the main actor, so tolerate a UI/transport stall the
     /// same way the v1 512-slot capture queue did instead of aborting control.
     public static let maximumEvents = 512
+    private enum DragHandoff { case inactive, pending, cancelled }
     private struct State {
         var deadline: UInt64
+        var dragHandoff: DragHandoff
         var events: [CapturedInput] = []
         var stop: MacCaptureStop?
         var notificationPending = false
@@ -151,10 +154,31 @@ public final class MacCaptureBuffer: Sendable {
     }
 
     private let onReady: @Sendable () -> Void
-    public init(deadline: UInt64, onReady: @escaping @Sendable () -> Void) {
-        state = Mutex(State(deadline: deadline)); self.onReady = onReady
+    public init(deadline: UInt64, awaitingDragHandoff: Bool = false, onReady: @escaping @Sendable () -> Void) {
+        state = Mutex(State(deadline: deadline, dragHandoff: awaitingDragHandoff ? .pending : .inactive)); self.onReady = onReady
     }
     public var isActive: Bool { state.withLock { $0.stop == nil } }
+    public var dragCancelledLocally: Bool { state.withLock { $0.dragHandoff == .cancelled } }
+    /// Commit the handoff atomically with respect to a physical release in the tap.
+    public func claimDragHandoff() -> Bool {
+        state.withLock { state in
+            guard state.stop == nil, state.dragHandoff == .pending else { return false }
+            state.dragHandoff = .inactive
+            return true
+        }
+    }
+    /// Before handoff, the original app owns the release or cancellation.
+    fileprivate func cancelPendingDrag() -> Bool {
+        var cancelled = false
+        mutate { state in
+            guard state.dragHandoff == .pending, state.stop == nil else { return }
+            state.dragHandoff = .cancelled
+            state.stop = .localStop
+            state.events.removeAll()
+            cancelled = true
+        }
+        return cancelled
+    }
     public func updateDeadline(_ deadline: UInt64, now: UInt64) {
         mutate { state in
             if state.stop == nil, now >= state.deadline { state.stop = .expired; state.events.removeAll() }
@@ -531,6 +555,9 @@ private final class MacTapContext {
                 buffer.stop(.emergency)
                 return nil
             }
+            if !synthetic, type == .keyDown, key == kVK_Escape, buffer.cancelPendingDrag() {
+                return Unmanaged.passUnretained(event)
+            }
             guard sharesKeyboard else { return Unmanaged.passUnretained(event) }
             if !synthetic, type == .keyDown, key == kVK_F1 || key == kVK_F2 {
                 brightnessKeys.observeFunctionKey(key, now: Self.now)
@@ -557,6 +584,7 @@ private final class MacTapContext {
             // acceleration curve, so preserve the source pointer movement.
             input = .motion(.init(dx: event.getDoubleValueField(.mouseEventDeltaX), dy: event.getDoubleValueField(.mouseEventDeltaY)))
         case .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp:
+            if !synthetic, buffer.cancelPendingDrag() { return Unmanaged.passUnretained(event) }
             if type == .leftMouseDown && !synthetic { buffer.stopWheel() }
             let button = UInt8(clamping: event.getIntegerValueField(.mouseEventButtonNumber))
             input = .button(button, down: type == .leftMouseDown || type == .rightMouseDown || type == .otherMouseDown)
@@ -678,7 +706,7 @@ public final class MacInputCapture: Sendable {
                 initiallyHeldButtons: Set<UInt8> = [],
                 sharesKeyboard: Bool = true, sharesMouse: Bool = true,
                 onReady: @escaping @Sendable () -> Void) {
-        buffer = MacCaptureBuffer(deadline: deadline, onReady: onReady)
+        buffer = MacCaptureBuffer(deadline: deadline, awaitingDragHandoff: initiallyHeldButtons.contains(0), onReady: onReady)
         self.initiallyHeldButtons = initiallyHeldButtons
         self.sharesKeyboard = sharesKeyboard
         self.sharesMouse = sharesMouse
@@ -801,7 +829,7 @@ public final class MacInputCapture: Sendable {
                 do {
                     if sharesMouse {
                         guard let origin else { throw MacCaptureError.cursorUnavailable }
-                        cursor = try MacParkedCursor(near: origin)
+                        cursor = try MacParkedCursor(near: origin, carryingDrag: heldButtons.contains(0))
                         DFLog.info("input", "跨屏捕获已隐藏本机光标")
                     } else {
                         cursor = nil

@@ -9,8 +9,9 @@ public typealias InputSinkFactory = @Sendable () throws -> any InputBatchSink
 
 @MainActor
 public final class NativeInputTarget {
-    public var onInputLeasePrepared: @MainActor () -> Void = {}
-    public var onLeftDragEntry: @MainActor (InputAnchor, String) -> Void = { _, _ in }
+    public var onInputLeasePrepared: @MainActor (InputLease) -> Void = { _ in }
+    /// A held left button on Enter is reserved for file drags. A nil anchor means ordinary entry.
+    public var admitInputEntry: @MainActor (InputLease, InputAnchor?) -> Bool = { _, dragAnchor in dragAnchor == nil }
     public var onChanged: @MainActor () -> Void = {}
     /// Called after the executor has released held input and the revocation send was attempted.
     public var onLeaseReleased: @MainActor (UUID) -> Void = { _ in }
@@ -53,6 +54,7 @@ public final class NativeInputTarget {
     private var requestIDs: Set<UUID> = []
     private var retiredLeaseIDs: Set<UUID> = []
     private var announcedLeaseID: UUID?
+    private var heldDragLeaseID: UUID?
     private var generation = 0
     private var appliedSequence: UInt64 = 0
     private var acknowledgedSequence: UInt64 = 0
@@ -135,6 +137,11 @@ public final class NativeInputTarget {
         pending.append(message)
         if processing == nil { processing = Task { await self.run() } }
     }
+    /// A cancelled native drag must not continue moving the pointer with the button held.
+    public func cancelUnreleasedDrag(leaseID: UUID) {
+        guard heldDragLeaseID == leaseID, lease?.id == leaseID else { return }
+        revokeLocally(.reset)
+    }
     /// Local active lease and permission checked before payload decode. The
     /// bounded thread queue performs model validation and every release batch.
     public func receive(_ envelope: InputWireEnvelope) throws {
@@ -156,6 +163,20 @@ public final class NativeInputTarget {
         }
         do {
             let packet = try envelope.decode(authorized: lease)
+            if case let .reliable(.enter(epoch, anchor, held), sequence) = packet.payload {
+                let left = InputControl.button(UInt8(FileDragGate.leftButton))
+                let dragging = held.contains(left)
+                // Check before the executor can post a button-down or flush buffered motion.
+                guard !dragging || (sequence == 1 && epoch == 1 && anchor.isValid && held == [left] && announcedLeaseID == lease.id),
+                      admitInputEntry(lease, dragging ? anchor : nil) else {
+                    DFLog.warning("filedrag", "rejecting unprepared input entry")
+                    revokeLocally(.leave)
+                    return
+                }
+                if dragging { heldDragLeaseID = lease.id }
+            } else if case .reliable(.transition(_, _, _, .release(.button(0))), _) = packet.payload {
+                heldDragLeaseID = nil
+            }
             if case let .reliable(.transition(_, _, _, .mouseIntent(event)), _) = packet.payload {
                 guard main.mouseProfilesNegotiated else { throw ControlProtocolError.unsupportedCapability }
                 if !main.isInputOnly { try onMouseIntent(event) }
@@ -243,7 +264,7 @@ public final class NativeInputTarget {
                     // A controller can also enter after the screen was locked.
                     if main.isInputOnly, !executor.submit(.screenLockChanged) { throw InputTargetError.threadRejected }
                     startMonitor()
-                    onInputLeasePrepared()
+                    onInputLeasePrepared(fresh)
                     // Recheck local authorization AFTER main trust IO and before
                     // enqueue, so withdrawal cannot send a stale Grant.
                     try await main.sendInputLease(.grant(requestID: request, leaseID: fresh.id, displayID: display, topologyGeneration: topologyGeneration, ttl: ttl)) {
@@ -323,12 +344,6 @@ public final class NativeInputTarget {
             }
             if observation.leaseID == lease?.id, let sequence = observation.reliableSequence {
                 appliedSequence = max(appliedSequence, sequence)
-                if sequence == 1, observation.result.disposition == .accepted,
-                   let lease, executor.activeLeaseSnapshot?.lease == lease,
-                   case let .anchor(anchor)? = observation.result.injections.first,
-                   observation.result.injections.dropFirst().first == .semantic(.press(.button(0))) {
-                    onLeftDragEntry(anchor, lease.displayID)
-                }
             }
         }
         if let lease, executor.activeLeaseSnapshot?.lease != lease { revokeLocally(.expired) }
@@ -388,6 +403,7 @@ public final class NativeInputTarget {
         }
     }
     private func retireExecutor() {
+        heldDragLeaseID = nil
         if let executor { executor.stop(); retired.append(executor); self.executor = nil }
     }
     private func isSecureInputFailure(_ detail: String) -> Bool {

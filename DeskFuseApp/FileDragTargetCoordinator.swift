@@ -5,12 +5,12 @@ import Foundation
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// 接收端先准备文件承诺，输入执行器投递进入事件后，在对应屏幕的窗口发起系统拖拽。
+/// 只让目标屏上的接收窗口用实际收到的左键事件发起系统文件拖拽。
 @MainActor
 final class FileDragTargetCoordinator: NSObject {
     private var machine = FileDragTargetMachine()
     private weak var files: TransferConnection?
-    private var panels: [FileDragPanel] = []
+    private var panel: FileDragPanel?
     private var ticker: Task<Void, Never>?
     private var downloadTask: Task<Void, Never>?
     private var graceTask: Task<Void, Never>?
@@ -24,6 +24,7 @@ final class FileDragTargetCoordinator: NSObject {
     private var delivered: Set<Int> = []
     /// Local consent: the user enabled receiving keyboard/mouse from this peer.
     var isAllowed: () -> Bool = { false }
+    var onDismiss: (UUID) -> Void = { _ in }
 
     // MARK: Wiring from the transfer connection
 
@@ -73,30 +74,51 @@ final class FileDragTargetCoordinator: NSObject {
         run(.offer(dragID: dragID, transferID: transferID, now: NativePairingClock.milliseconds))
     }
 
-    func leaseChanged(active: Bool) {
-        guard machine.isActive else { return }
-        if active {
-            if case .armed = machine.phase, panels.isEmpty, isAllowed() { showPanels() }
-        } else if !panels.isEmpty {
-            switch machine.phase {
-            case .armed, .dragging: run(.disconnected)
-            default: break // an accepted drop may finish after leaving the screen
-            }
+    /// Show the host before Grant, giving WindowServer the round trip to register it.
+    func prepare(for lease: InputLease) {
+        guard case .armed = machine.phase, panel == nil, isAllowed(),
+              let display = UInt32(lease.displayID), let screen = NSScreen.screens.first(where: {
+                  ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display
+              }) else { return }
+        let host = FileDragPanel(screen: screen, leaseID: lease.id, coordinator: self)
+        panel = host
+        host.orderFrontRegardless()
+        DFLog.info("filedrag", "target drag host prepared")
+    }
+
+    func leaseEnded() {
+        guard panel != nil else { return }
+        switch machine.phase {
+        case .armed, .dragging: run(.disconnected)
+        default: break // an accepted drop may finish after leaving the screen
         }
     }
 
-    func enter(at anchor: InputAnchor, displayID: String) {
-        guard case let .armed(summary) = machine.phase, isAllowed() else { return }
-        guard let display = UInt32(displayID), let panel = panels.first(where: {
-            ($0.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display
-        }), let view = panel.contentView as? FileDragHostView else { run(.sessionFailedToBegin); return }
-        // 输入锚点使用 Quartz 全局坐标，AppKit 事件使用窗口坐标。
-        let screenPoint = NSPoint(x: anchor.x, y: CGDisplayBounds(CGMainDisplayID()).maxY - anchor.y)
-        let location = panel.convertPoint(fromScreen: screenPoint)
-        guard let event = NSEvent.mouseEvent(with: .leftMouseDown, location: location, modifierFlags: [],
-            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: panel.windowNumber, context: nil,
-            eventNumber: 0, clickCount: 1, pressure: 1) else { run(.sessionFailedToBegin); return }
-        let point = view.convert(location, from: nil)
+    func admitEntry(lease: InputLease, dragAnchor: InputAnchor?) -> Bool {
+        guard case .armed = machine.phase else { return dragAnchor == nil }
+        let now = NativePairingClock.milliseconds
+        guard let dragAnchor else {
+            // A cancelled preflight must not intercept an ordinary crossing.
+            run(.sessionEnded(accepted: false, now: now))
+            return true
+        }
+        run(.tick(now: now, pullProgressed: false))
+        guard case .armed = machine.phase, isAllowed(), let panel, panel.leaseID == lease.id,
+              !panel.expectsPress, !CGEventSource.buttonState(.hidSystemState, button: .left),
+              let display = UInt32(lease.displayID), panel.willReceivePress(at: dragAnchor, display: display) else {
+            run(.sessionFailedToBegin)
+            return false
+        }
+        panel.expectsPress = true
+        return true
+    }
+
+    fileprivate func startDrag(in view: FileDragHostView, event: NSEvent) {
+        guard let panel, panel.expectsPress, view.window === panel, event.window === panel,
+              event.cgEvent?.getIntegerValueField(.eventSourceUserData) == MacSyntheticInput.marker else { return }
+        panel.expectsPress = false
+        guard case let .armed(summary) = machine.phase, isAllowed() else { run(.sessionFailedToBegin); return }
+        let point = view.convert(event.locationInWindow, from: nil)
         let items = summary.items.enumerated().map { index, item -> NSDraggingItem in
             let type = item.isDirectory ? UTType.folder : (UTType(filenameExtension: (item.name as NSString).pathExtension) ?? .data)
             let delegate = FileDragPromise(name: item.name) { [weak self] url, completion in
@@ -114,20 +136,22 @@ final class FileDragTargetCoordinator: NSObject {
             return dragItem
         }
         let session = view.beginDraggingSession(with: items, event: event, source: view)
-        DFLog.info("filedrag", "target drag session started items=\(items.count)")
         session.animatesToStartingPositionsOnCancelOrFail = false
         session.draggingFormation = .pile
-        // From here on the session is driven by the injected moves. Our panels must stop being drop targets/hit targets.
+    }
 
-        for panel in panels {
-            panel.ignoresMouseEvents = true
-            panel.setFrame(NSRect(x: screenPoint.x, y: screenPoint.y, width: 1, height: 1), display: false)
-        }
+    fileprivate func sessionBegan(in view: FileDragHostView, at screenPoint: NSPoint) {
+        guard let panel, view.window === panel, case .armed = machine.phase else { return }
+        // Only expose the destination once AppKit owns this exact drag.
+        panel.ignoresMouseEvents = true
+        panel.setFrame(NSRect(x: screenPoint.x, y: screenPoint.y, width: 1, height: 1), display: false)
         sessionActive = true
+        DFLog.info("filedrag", "target native drag session began")
         run(.sessionBegan(now: NativePairingClock.milliseconds))
     }
 
-    fileprivate func sessionEnded(operation: NSDragOperation) {
+    fileprivate func sessionEnded(in view: FileDragHostView, operation: NSDragOperation) {
+        guard let panel, view.window === panel else { return }
         DFLog.info("filedrag", "target session ended operation=\(operation.rawValue)")
         sessionActive = false
         run(.sessionEnded(accepted: operation.contains(.copy), now: NativePairingClock.milliseconds))
@@ -155,7 +179,11 @@ final class FileDragTargetCoordinator: NSObject {
     private func execute(_ effect: FileDragTargetMachine.Effect) {
         switch effect {
         case .dismissDragWindow:
-            dismissPanels()
+            if let panel {
+                self.panel = nil
+                onDismiss(panel.leaseID)
+                panel.orderOut(nil)
+            }
         case .cancelSession:
             if sessionActive { MacDragCancel.postEscape() }
         case let .startPull(transfer):
@@ -168,21 +196,6 @@ final class FileDragTargetCoordinator: NSObject {
         case let .sendEnd(dragID, reason):
             finishCleanup(dragID: dragID, reason: reason)
         }
-    }
-
-    private func showPanels() {
-        dismissPanels()
-        DFLog.info("filedrag", "target panels shown screens=\(NSScreen.screens.count)")
-        for screen in NSScreen.screens {
-            let panel = FileDragPanel(screen: screen, coordinator: self)
-            panel.orderFrontRegardless()
-            panels.append(panel)
-        }
-    }
-
-    private func dismissPanels() {
-        for panel in panels { panel.orderOut(nil) }
-        panels.removeAll()
     }
 
     private func startTicker() {
@@ -311,11 +324,21 @@ private enum FileDragError: LocalizedError {
 
 /// 会话建立前挡住远端左键，避免落到下方应用；建立后由系统处理落点。
 private final class FileDragPanel: NSPanel {
-    init(screen: NSScreen, coordinator: FileDragTargetCoordinator) {
+    let leaseID: UUID
+    var expectsPress = false
+
+    init(screen: NSScreen, leaseID: UUID, coordinator: FileDragTargetCoordinator) {
+        self.leaseID = leaseID
         super.init(contentRect: screen.frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         level = .screenSaver
+        animationBehavior = .none
         isOpaque = false
-        backgroundColor = NSColor.black.withAlphaComponent(0.001)
+        // A nearly transparent pixel can round to alpha zero and let clicks through.
+        backgroundColor = NSColor.black.withAlphaComponent(0.01)
+        isMovable = false
+        isMovableByWindowBackground = false
+        hidesOnDeactivate = false
+        canHide = false
         hasShadow = false
         ignoresMouseEvents = false
         isReleasedWhenClosed = false
@@ -324,6 +347,17 @@ private final class FileDragPanel: NSPanel {
         host.autoresizingMask = [.width, .height]
         contentView = host
     }
+
+    func willReceivePress(at anchor: InputAnchor, display: CGDirectDisplayID) -> Bool {
+        let rect = CGDisplayBounds(display)
+        guard isVisible, !ignoresMouseEvents, windowNumber > 0,
+              let bounds = try? InputDisplayBounds(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height) else { return false }
+        // Match the injector's clamp. Floor in Quartz space before flipping on stacked displays.
+        let point = bounds.clamped(anchor)
+        let hit = NSPoint(x: floor(point.x), y: CGDisplayBounds(CGMainDisplayID()).maxY - floor(point.y))
+        return NSWindow.windowNumber(at: hit, belowWindowWithWindowNumber: 0) == windowNumber
+    }
+
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 }
@@ -336,12 +370,21 @@ private final class FileDragHostView: NSView, NSDraggingSource {
     }
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
+    override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) { coordinator?.startDrag(in: self, event: event) }
+
     // NSDraggingSource
     func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation { .copy }
     func ignoreModifierKeys(for session: NSDraggingSession) -> Bool { true }
+    func draggingSession(_ session: NSDraggingSession, willBeginAt screenPoint: NSPoint) {
+        coordinator?.sessionBegan(in: self, at: screenPoint)
+    }
     func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
-        Task { @MainActor [weak self] in self?.coordinator?.sessionEnded(operation: operation) }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.coordinator?.sessionEnded(in: self, operation: operation)
+        }
     }
 
 }

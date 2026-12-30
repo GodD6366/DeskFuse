@@ -10,9 +10,12 @@ public final class MacPointerMonitor: Sendable {
         public let deltaX: Double
         public let deltaY: Double
         public let buttonChanged: Bool
+        /// Shared by a physical left-down and its subsequent drag samples.
+        public let leftDragPress: UInt32?
 
-        public init(location: CGPoint, deltaX: Double, deltaY: Double, buttonChanged: Bool = false) {
+        public init(location: CGPoint, deltaX: Double, deltaY: Double, buttonChanged: Bool = false, leftDragPress: UInt32? = nil) {
             self.buttonChanged = buttonChanged
+            self.leftDragPress = leftDragPress
             self.location = location
             self.deltaX = deltaX
             self.deltaY = deltaY
@@ -31,6 +34,7 @@ public final class MacPointerMonitor: Sendable {
         let continuation: AsyncStream<CGPoint>.Continuation
         let sampleContinuation: AsyncStream<PointerSample>.Continuation
         var tap: CFMachPort?
+        var leftPress = CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown)
         init(
             _ continuation: AsyncStream<CGPoint>.Continuation,
             _ sampleContinuation: AsyncStream<PointerSample>.Continuation
@@ -72,9 +76,13 @@ public final class MacPointerMonitor: Sendable {
                     let location = event.location
                     let dx = event.getDoubleValueField(.mouseEventDeltaX)
                     let dy = event.getDoubleValueField(.mouseEventDeltaY)
+                    if type == .leftMouseDown {
+                        context.leftPress = CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown)
+                    }
                     context.continuation.yield(location)
                     context.sampleContinuation.yield(PointerSample(location: location, deltaX: dx, deltaY: dy,
-                        buttonChanged: type == .leftMouseDown || type == .leftMouseUp))
+                        buttonChanged: type == .leftMouseDown || type == .leftMouseUp,
+                        leftDragPress: type == .leftMouseDown || type == .leftMouseDragged ? context.leftPress : nil))
                 }
                 return Unmanaged.passUnretained(event)
             }, userInfo: Unmanaged.passUnretained(context).toOpaque()),
