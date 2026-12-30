@@ -7,9 +7,16 @@ extension ScreenLayout {
         previous: InputAnchor?,
         current: InputAnchor,
         deltaX: Double,
-        deltaY: Double
+        deltaY: Double,
+        preserveClampedAxes: Bool = false
     ) -> InputAnchor? {
         if let previous, previous != current {
+            // During a drag the cursor may slide along the edge while the
+            // outward axis alone is clamped. Don't lose that axis's raw push.
+            if preserveClampedAxes {
+                return InputAnchor(x: previous.x == current.x && deltaX.isFinite ? current.x - deltaX : previous.x,
+                                   y: previous.y == current.y && deltaY.isFinite ? current.y - deltaY : previous.y)
+            }
             return previous
         }
         guard deltaX.isFinite, deltaY.isFinite, deltaX != 0 || deltaY != 0 else {

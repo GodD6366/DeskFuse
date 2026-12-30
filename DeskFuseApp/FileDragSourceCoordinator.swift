@@ -53,8 +53,15 @@ final class FileDragSourceCoordinator {
     var isActive: Bool { machine.isActive }
     var hasReleased: Bool { machine.hasReleased }
 
-    private var lastProbe: (press: UInt32, time: UInt64)?
+    private var lastProbe: UInt32?
+    private var lastUnavailablePress: UInt32?
     private var failedPress: UInt32?
+
+    func reportUnavailable(at edge: FileDragEdge, press: UInt32) {
+        guard lastUnavailablePress != press, edge.containsPointer(inset: 2) else { return }
+        lastUnavailablePress = press
+        DFLog.info("filedrag", "source edge reached but peer file drag unavailable")
+    }
 
     private func readable(_ selection: Carry?, forwardsFn: Bool) async throws -> Carry? {
         guard let selection, selection.isCurrent(forwardsFn: forwardsFn), !Task.isCancelled else { return nil }
@@ -71,8 +78,16 @@ final class FileDragSourceCoordinator {
 
     /// A coalesced button transition or an already populated named pasteboard
     /// is inconclusive. Only AppKit can then identify this particular drag.
-    func carryAtEdge(_ location: CGPoint, press: UInt32, baseline: FileDragBaseline?, forwardsFn: Bool) async throws -> Carry? {
-        guard failedPress != press, CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) == press else { return nil }
+    func carryAtEdge(_ edge: FileDragEdge, press: UInt32, baseline: FileDragBaseline?, forwardsFn: Bool) async throws -> Carry? {
+        guard failedPress != press, CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) == press,
+              edge.containsPointer(inset: FileDragEdge.approachInset) else { return nil }
+        let view = FileDragEdgeProbe(edge: edge, press: press)
+        let panel = view.show()
+        defer { panel.orderOut(nil) }
+        guard await view.waitForEdge() else { return nil }
+        let firstProbe = lastProbe != press
+        lastProbe = press
+        if firstProbe { DFLog.info("filedrag", "source edge reached baseline=\(baseline != nil)") }
         var boardError: (any Error)?
         if let baseline {
             let probe = FileDragPasteboard.probe(heldButtons: [FileDragGate.leftButton], modifierHeld: false, baseline: baseline)
@@ -86,14 +101,9 @@ final class FileDragSourceCoordinator {
                 }
             }
         }
-        // Avoid opening a new probe on every clamped move of a window or selection.
-        let now = NativePairingClock.milliseconds
-        if let lastProbe, lastProbe.press == press, now < lastProbe.time + 500 { return nil }
-        let firstProbe = lastProbe?.press != press
-        lastProbe = (press, now)
         do {
             try Task.checkCancellation()
-            let native = try await FileDragEdgeProbe.read(at: location, press: press, reportFailure: firstProbe)
+            let native = try await view.read(reportFailure: firstProbe)
             if native == nil, let boardError { throw boardError }
             return try await readable(native, forwardsFn: forwardsFn)
         } catch {
