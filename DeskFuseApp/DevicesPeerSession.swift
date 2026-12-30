@@ -1510,6 +1510,11 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             let dragTarget = FileDragTargetCoordinator()
             dragTarget.attach(files)
             dragTarget.onDismiss = { [weak self] leaseID in self?.inputTarget?.cancelUnreleasedDrag(leaseID: leaseID) }
+            dragTarget.onDestinationAccess = { [weak self, weak files] granted in
+                guard let self, self.transfer === files, let coordinator = self.coordinator else { return }
+                if !granted { coordinator.fileDragAccessIssue = .write }
+                else if coordinator.fileDragAccessIssue == .write { coordinator.fileDragAccessIssue = nil }
+            }
             dragTarget.isAllowed = { [weak self, weak files, weak dragTarget] in
                 guard let self, self.transfer === files, let coordinator = self.coordinator,
                       !coordinator.inputEmergencyPaused, coordinator.connectionBlocks.isEmpty,
@@ -2867,8 +2872,10 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             try target.receive($0)
         }
         target.onInputLeasePrepared = { [weak self, weak target] lease in
-            guard let self, self.inputTarget === target else { return }
-            self.fileDragTarget?.prepare(for: lease)
+            guard let self, let target, self.inputTarget === target else { return false }
+            guard let drag = self.fileDragTarget else { return true }
+            let ready = await drag.prepare(for: lease)
+            return ready && self.inputTarget === target && self.fileDragTarget === drag
         }
         target.admitInputEntry = { [weak self, weak target] lease, dragAnchor in
             guard let self, self.inputTarget === target else { return false }

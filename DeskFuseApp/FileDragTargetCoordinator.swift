@@ -27,6 +27,7 @@ final class FileDragTargetCoordinator: NSObject {
     /// Local consent: the user enabled receiving keyboard/mouse from this peer.
     var isAllowed: () -> Bool = { false }
     var onDismiss: (UUID) -> Void = { _ in }
+    var onDestinationAccess: (Bool) -> Void = { _ in }
 
     // MARK: Wiring from the transfer connection
 
@@ -83,16 +84,32 @@ final class FileDragTargetCoordinator: NSObject {
         run(.offer(dragID: dragID, transferID: transferID, now: NativePairingClock.milliseconds))
     }
 
-    /// Show the host before Grant, giving WindowServer the round trip to register it.
-    func prepare(for lease: InputLease) {
-        guard case .armed = machine.phase, panel == nil, isAllowed(),
+    /// Only a pending drag needs a host. Enter supplies the exact press point later.
+    func prepare(for lease: InputLease) async -> Bool {
+        guard case let .armed(summary) = machine.phase else { return true }
+        guard panel == nil, isAllowed(),
               let display = UInt32(lease.displayID), let screen = NSScreen.screens.first(where: {
                   ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display
-              }) else { return }
+              }) else { return rejectEntry("host-unavailable") }
         let host = FileDragPanel(screen: screen, leaseID: lease.id, coordinator: self)
         panel = host
         host.orderFrontRegardless()
-        DFLog.info("filedrag", "target drag host prepared")
+        // orderFrontRegardless can return while clicks still go to the app below.
+        // Probe the full-screen panel without moving the pointer or posting input.
+        let rect = CGDisplayBounds(display)
+        let probe = InputAnchor(x: rect.midX, y: rect.midY)
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(120))
+        while !Task.isCancelled {
+            guard panel === host, case let .armed(current) = machine.phase, current.dragID == summary.dragID else { return false }
+            guard isAllowed() else { return rejectEntry("not-allowed") }
+            guard ContinuousClock.now < deadline else { return rejectEntry("host-timeout") }
+            if host.pressPoint(at: probe, display: display) != nil {
+                DFLog.info("filedrag", "target drag host prepared")
+                return true
+            }
+            do { try await Task.sleep(for: .milliseconds(5)) } catch { return false }
+        }
+        return false
     }
 
     func leaseEnded() {
@@ -312,11 +329,17 @@ final class FileDragTargetCoordinator: NSObject {
                 promises.removeValue(forKey: index)
                 promise.completion(error)
                 delivered.remove(index)
-                run(.pullFailed(FinderPasteFailure.message(error)))
+                if FileDragPasteboard.isAccessDenied(error) {
+                    onDestinationAccess(false)
+                    run(.pullFailed("写入被拒绝。请在「键鼠共享」中检查文件访问权限，或换一个可写的文件夹。"))
+                } else {
+                    run(.pullFailed(FinderPasteFailure.message(error)))
+                }
                 return
             }
         }
         if delivered.count == summary.items.count {
+            onDestinationAccess(true)
             graceTask?.cancel()
             run(.pullFinished)
         }
@@ -392,10 +415,10 @@ private final class FileDragPanel: NSPanel {
         let rect = CGDisplayBounds(display)
         guard isVisible, !ignoresMouseEvents, windowNumber > 0,
               let bounds = try? InputDisplayBounds(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height) else { return nil }
-        // Sample inside the clamped Quartz point. Its top edge in AppKit can
-        // belong to the next display when two screens are stacked.
+        // Use integer Quartz coordinates before flipping. A fractional negative
+        // coordinate can be truncated toward zero onto the adjacent display.
         let point = bounds.clamped(anchor)
-        let hit = NSPoint(x: floor(point.x) + 0.5, y: CGDisplayBounds(CGMainDisplayID()).maxY - floor(point.y) - 0.5)
+        let hit = NSPoint(x: floor(point.x), y: CGDisplayBounds(CGMainDisplayID()).maxY - floor(point.y))
         return NSWindow.windowNumber(at: hit, belowWindowWithWindowNumber: 0) == windowNumber ? point : nil
     }
 

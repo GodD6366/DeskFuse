@@ -147,6 +147,8 @@ final class DevicesModel: ObservableObject {
     var boundaryPoint: InputAnchor?
     /// Source-side session for a cross-screen file drag.
     let fileDragSource = FileDragSourceCoordinator()
+    enum FileDragAccessIssue: String { case read, write }
+    @Published var fileDragAccessIssue: FileDragAccessIssue?
     var activeBoundary: ScreenBoundary?
     var boundaryReturn: InputAnchor?
     var boundaryCooldown: UInt64 = 0
@@ -1998,6 +2000,7 @@ final class DevicesModel: ObservableObject {
             "sessions=\(sessions.count)/\(NativePeerSessionPool.maximumSessions)",
             "control_peer_active=\(controlSession != nil)",
             "input_lease_phase=\(inputPhase.rawValue)",
+            "file_drag_access_issue=\(fileDragAccessIssue?.rawValue ?? "none")",
             "receive_peer_active=\(receiveOwner != nil)",
             "clipboard_receive=\(receiveClipboard)",
             "local_wallpapers=\(ScreenWallpaper.shared.previews.count)",
@@ -2012,6 +2015,7 @@ final class DevicesModel: ObservableObject {
             lines.append("peer_\(index)_main=\(session.mainSnapshot?.phase.rawValue ?? "idle")")
             lines.append("peer_\(index)_transport=\(session.mainSnapshot?.transport.rawValue ?? "none")")
             lines.append("peer_\(index)_input_receiving=\(session.inputReceiving)")
+            lines.append("peer_\(index)_file_drag=\(session.fileDragAvailable) receiving_files=\(session.receiveFiles)")
             lines.append("peer_\(index)_clipboard_receive=\(session.receiveClipboard)")
             lines.append("peer_\(index)_control_phase=\(session.controlPhase.rawValue)")
             lines.append("peer_\(index)_receive_lease=\(session.inputLeaseActive)")

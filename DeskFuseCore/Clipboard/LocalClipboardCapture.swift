@@ -402,7 +402,7 @@ public enum ClipboardCaptureWire {
         return false
     }
 
-    private static func resolvedLocalFileURL(_ url: URL) -> URL? {
+    package static func resolvedLocalFileURL(_ url: URL) -> URL? {
         guard url.isFileURL else { return nil }
         guard url.host == nil || url.host == "" || url.host == "localhost" else { return nil }
         let resolved: URL

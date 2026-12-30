@@ -55,6 +55,7 @@ struct InputPageView: View {
                         onAddScreen: { showAddScreenPopover = true }
                     )
                     // Below the canvas so a transient error never shifts the layout above it.
+                    fileAccessNotice
                     if let error = model.inputError ?? model.onlineIncludedScreenSessions.compactMap(\.inputError).first {
                         inputErrorBanner(error)
                             .transition(.opacity.combined(with: .move(edge: .top)))
@@ -153,6 +154,7 @@ struct InputPageView: View {
                         .frame(maxHeight: .infinity)
                     }
 
+                    fileAccessNotice
                     if let error = model.inputError ?? model.sessions.compactMap(\.inputError).first {
                         inputErrorBanner(error)
                             .transition(.opacity.combined(with: .move(edge: .top)))
@@ -399,6 +401,22 @@ struct InputPageView: View {
             return session.peer.name
         }
         return "其他设备"
+    }
+
+    @ViewBuilder private var fileAccessNotice: some View {
+        if let issue = model.fileDragAccessIssue {
+            DFNotice(
+                tone: .warning, title: issue == .read ? "无法读取拖动的文件" : "无法写入目标文件夹",
+                message: "请检查文件夹的读写权限。如果「文件与文件夹」中列出了 DeskFuse，请允许访问对应位置，然后重新拖动。",
+                actionTitle: "打开文件与文件夹",
+                action: {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_FilesAndFolders") {
+                        NSWorkspace.shared.open(url)
+                    }
+                },
+                onDismiss: { model.fileDragAccessIssue = nil }
+            )
+        }
     }
 
     private func inputErrorBanner(_ error: String) -> some View {

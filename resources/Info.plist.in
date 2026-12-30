@@ -34,6 +34,16 @@
 	<string>仅在您开启共享且允许的设备使用虚拟麦克风时采集此 Mac 的麦克风。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>仅在您于麦克风共享页点击语音输入测试时，把 DeskFuse 麦克风的声音转写为文字，用于验证远端麦克风链路。</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>DeskFuse 需要访问桌面，以读取你选择拖动或发送的文件，并保存你接收的文件。</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>DeskFuse 需要访问文稿，以读取你选择拖动或发送的文件，并保存你接收的文件。</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>DeskFuse 需要访问下载，以读取你选择拖动或发送的文件，并保存你接收的文件。</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>DeskFuse 需要访问可移除宗卷，以读取你选择拖动或发送的文件，并保存你接收的文件。</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>DeskFuse 需要访问网络宗卷，以读取你选择拖动或发送的文件，并保存你接收的文件。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>DeskFuse 需要访问本地网络，用来发现并连接你添加的 Mac、同步剪贴板和传输文件。</string>
 	<key>NSLocationWhenInUseUsageDescription</key>

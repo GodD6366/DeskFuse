@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import DeskFuseCore
 import Foundation
 
@@ -8,22 +9,28 @@ public enum FileDragPasteboard {
     nonisolated(unsafe) public static let board = NSPasteboard(name: .drag)
 
     public static func hasFileURLs(_ pasteboard: NSPasteboard = board) -> Bool {
-        pasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        pasteboard.availableType(from: [.fileURL]) != nil ||
+            pasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
     }
 
     public static func fileURLs(_ pasteboard: NSPasteboard = board) -> [URL] {
+        // Finder can publish a file reference (file:///.file/id=...) instead
+        // of a path. Resolve it before deriving either the name or the snapshot.
         let objects = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [NSURL] ?? []
-        let items = pasteboard.pasteboardItems ?? []
-        let files = items.filter { $0.types.contains(.fileURL) }
+        let files = pasteboard.pasteboardItems?.filter { $0.types.contains(.fileURL) } ?? []
+        let candidates: [URL]
         if files.count > objects.count {
-            // Never silently transfer only part of a multi-selection.
-            let urls = files.compactMap { item -> URL? in
-                guard let raw = item.string(forType: .fileURL), let url = URL(string: raw), url.isFileURL else { return nil }
-                return url.standardizedFileURL
+            candidates = files.compactMap { item in
+                guard let raw = item.string(forType: .fileURL) else { return nil }
+                return URL(string: raw)
             }
-            return urls.count == files.count ? urls : []
+            guard candidates.count == files.count else { return [] }
+        } else {
+            candidates = objects.map { $0 as URL }
         }
-        return objects.map { ($0 as URL).standardizedFileURL }
+        let resolved = candidates.compactMap(ClipboardCaptureWire.resolvedLocalFileURL)
+        guard resolved.count == candidates.count else { return [] }
+        return resolved
     }
 
     public static func probe(heldButtons: Set<UInt32>, modifierHeld: Bool, baseline: FileDragBaseline,
@@ -33,15 +40,27 @@ public enum FileDragPasteboard {
                           || pasteboard.availableType(from: [.png, .tiff, .string]) != nil)
     }
 
+    public static func isAccessDenied(_ error: any Error) -> Bool {
+        let failure = error as NSError
+        let causes: [NSError?] = [failure, failure.userInfo[NSUnderlyingErrorKey] as? NSError]
+        return causes.compactMap { $0 }.contains { cause in
+            (cause.domain == NSPOSIXErrorDomain && [Int(EACCES), Int(EPERM)].contains(cause.code)) ||
+                (cause.domain == NSCocoaErrorDomain &&
+                    [CocoaError.fileReadNoPermission.rawValue, CocoaError.fileWriteNoPermission.rawValue].contains(cause.code))
+        }
+    }
+
     /// Names and sizes only; the snapshot itself is built separately. Throws when the selection cannot travel
     /// (more than 16 top-level items, an invalid name, a symbolic link at the top level).
     public static func summary(for urls: [URL], dragID: UUID = UUID()) throws -> FileDragSummary {
         guard (1...FileDragSummary.maximumItems).contains(urls.count) else { throw TransferError.tooLarge }
         var items: [FileDragItem] = []
         for url in urls {
-            let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
+            let keys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
             let values = try url.resourceValues(forKeys: keys)
-            guard values.isSymbolicLink != true else { throw TransferError.unsafeFile }
+            guard values.isSymbolicLink != true, values.isDirectory == true || values.isRegularFile == true else {
+                throw TransferError.unsafeFile
+            }
             let isDirectory = values.isDirectory == true
             // Never enumerate a directory on the edge-crossing path.
             let bytes = isDirectory ? UInt64(0) : UInt64(values.fileSize ?? 0)

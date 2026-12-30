@@ -15,8 +15,17 @@ final class FileDragSourceCoordinator {
         private let board: NSPasteboard
         private let generation: Int
         private let temporary: URL?
+        private let scopedURLs: [URL]
         init(urls: [URL], press: UInt32, board: NSPasteboard, generation: Int, temporary: URL? = nil) throws {
-            self.summary = try FileDragPasteboard.summary(for: urls)
+            // A drag may carry a temporary sandbox grant. Keep that grant
+            // alive through the asynchronous snapshot, even after local Esc.
+            let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
+            do { self.summary = try FileDragPasteboard.summary(for: urls) }
+            catch {
+                scoped.forEach { $0.stopAccessingSecurityScopedResource() }
+                throw error
+            }
+            self.scopedURLs = scoped
             self.urls = urls
             self.press = press
             self.board = board
@@ -30,7 +39,10 @@ final class FileDragSourceCoordinator {
                 CGEventSource.buttonState(.hidSystemState, button: .left) &&
                 !MacInputCapture.hasBlockingHeldControls(forwardsFn: forwardsFn, allowingButtons: [FileDragGate.leftButton])
         }
-        deinit { if let temporary { FileDragStaging.remove(temporary) } }
+        deinit {
+            scopedURLs.forEach { $0.stopAccessingSecurityScopedResource() }
+            if let temporary { FileDragStaging.remove(temporary) }
+        }
     }
     private var machine = FileDragSourceMachine()
     private weak var session: DevicesPeerSession?
@@ -42,31 +54,62 @@ final class FileDragSourceCoordinator {
     var hasReleased: Bool { machine.hasReleased }
 
     private var lastProbe: (press: UInt32, time: UInt64)?
+    private var failedPress: UInt32?
+
+    private func readable(_ selection: Carry?, forwardsFn: Bool) async throws -> Carry? {
+        guard let selection, selection.isCurrent(forwardsFn: forwardsFn), !Task.isCancelled else { return nil }
+        let check = Task.detached(priority: .userInitiated) { [urls = selection.urls] in
+            try TransferSourceStore.checkDragAccess(urls)
+        }
+        try await withTaskCancellationHandler {
+            try await check.value
+        } onCancel: {
+            check.cancel()
+        }
+        return selection
+    }
 
     /// A coalesced button transition or an already populated named pasteboard
     /// is inconclusive. Only AppKit can then identify this particular drag.
-    func carryAtEdge(_ location: CGPoint, press: UInt32, baseline: FileDragBaseline?) async -> Carry? {
-        guard CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) == press else { return nil }
+    func carryAtEdge(_ location: CGPoint, press: UInt32, baseline: FileDragBaseline?, forwardsFn: Bool) async throws -> Carry? {
+        guard failedPress != press, CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) == press else { return nil }
+        var boardError: (any Error)?
         if let baseline {
             let probe = FileDragPasteboard.probe(heldButtons: [FileDragGate.leftButton], modifierHeld: false, baseline: baseline)
-            if FileDragGate.decide(probe, peerSupportsFileDrag: true) == .fileDrag,
-               let carry = Self.carryFromPasteboard(press: press) { return carry }
+            if FileDragGate.decide(probe, peerSupportsFileDrag: true) == .fileDrag {
+                do {
+                    let named = try Self.carryFromPasteboard(press: press)
+                    if let carry = try await readable(named, forwardsFn: forwardsFn) { return carry }
+                } catch {
+                    // The active AppKit session may grant access that the named board lacks.
+                    boardError = error
+                }
+            }
         }
         // Avoid opening a new probe on every clamped move of a window or selection.
         let now = NativePairingClock.milliseconds
         if let lastProbe, lastProbe.press == press, now < lastProbe.time + 500 { return nil }
         let firstProbe = lastProbe?.press != press
         lastProbe = (press, now)
-        return await FileDragEdgeProbe.read(at: location, press: press, reportFailure: firstProbe)
+        do {
+            try Task.checkCancellation()
+            let native = try await FileDragEdgeProbe.read(at: location, press: press, reportFailure: firstProbe)
+            if native == nil, let boardError { throw boardError }
+            return try await readable(native, forwardsFn: forwardsFn)
+        } catch {
+            // A denied press can produce hundreds of further clamped moves.
+            if !Task.isCancelled { failedPress = press }
+            throw error
+        }
     }
 
-    /// Reads the drag pasteboard. Nil when the selection cannot travel (too many items, links, odd names).
-    static func carryFromPasteboard(press: UInt32, board: NSPasteboard = FileDragPasteboard.board) -> Carry? {
+    /// Nil when no usable payload is present. Preserve errors for an identified file selection.
+    static func carryFromPasteboard(press: UInt32, board: NSPasteboard = FileDragPasteboard.board) throws -> Carry? {
         let generation = board.changeCount
         let urls = FileDragPasteboard.fileURLs(board)
-        if !urls.isEmpty { return try? Carry(urls: urls, press: press, board: board, generation: generation) }
+        if !urls.isEmpty { return try Carry(urls: urls, press: press, board: board, generation: generation) }
         // A file's alternate representation may be its path or a thumbnail.
-        guard board.availableType(from: [.fileURL]) == nil, !FileDragPasteboard.hasFileURLs(board) else { return nil }
+        guard !FileDragPasteboard.hasFileURLs(board) else { return nil }
         // No general clipboard reads or writes. A pure content drag travels
         // through the same verified, copy-only path as an ordinary file.
         guard board.pasteboardItems?.count == 1,
@@ -168,11 +211,13 @@ final class FileDragSourceCoordinator {
                 do {
                     defer { withExtendedLifetime(carry) {} }
                     try await session.offerFileDragSnapshot(dragID: dragID, urls: carry.urls)
+                    guard self?.machine.phase.dragID == dragID else { return }
+                    if session.coordinator?.fileDragAccessIssue == .read { session.coordinator?.fileDragAccessIssue = nil }
                     self?.run(.snapshotReady(dragID: dragID, now: NativePairingClock.milliseconds))
                 } catch {
                     guard self?.machine.phase.dragID == dragID else { return }
                     DFLog.info("filedrag", "\(session.logTag) snapshot failed: \(type(of: error))")
-                    FileDragToast.show("无法准备拖动的文件，请检查文件是否可读和可用空间。")
+                    session.coordinator?.reportDragReadFailure(error)
                     self?.run(.snapshotFailed(dragID: dragID))
                 }
             }

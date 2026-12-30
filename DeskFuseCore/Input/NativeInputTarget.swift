@@ -9,7 +9,8 @@ public typealias InputSinkFactory = @Sendable () throws -> any InputBatchSink
 
 @MainActor
 public final class NativeInputTarget {
-    public var onInputLeasePrepared: @MainActor (InputLease) -> Void = { _ in }
+    /// A drag host may need a WindowServer turn before it can safely accept a press.
+    public var onInputLeasePrepared: @MainActor (InputLease) async -> Bool = { _ in true }
     /// A held left button on Enter is reserved for file drags. A nil anchor means ordinary entry.
     public var admitInputEntry: @MainActor (InputLease, InputAnchor?) -> Bool = { _, dragAnchor in dragAnchor == nil }
     public var onChanged: @MainActor () -> Void = {}
@@ -264,7 +265,16 @@ public final class NativeInputTarget {
                     // A controller can also enter after the screen was locked.
                     if main.isInputOnly, !executor.submit(.screenLockChanged) { throw InputTargetError.threadRejected }
                     startMonitor()
-                    onInputLeasePrepared(fresh)
+                    let ready = await onInputLeasePrepared(fresh)
+                    try check(operation)
+                    guard lease == fresh, executor.activeLeaseSnapshot?.lease == fresh else { revokeLocally(.expired); continue }
+                    guard ready else {
+                        // The lease has not been announced. Deny this request without
+                        // exposing a held press or sending an unknown lease revocation.
+                        revokeLocally(.reset)
+                        try await main.sendInputLease(.denied(requestID: request, reason: .busy))
+                        continue
+                    }
                     // Recheck local authorization AFTER main trust IO and before
                     // enqueue, so withdrawal cannot send a stale Grant.
                     try await main.sendInputLease(.grant(requestID: request, leaseID: fresh.id, displayID: display, topologyGeneration: topologyGeneration, ttl: ttl)) {

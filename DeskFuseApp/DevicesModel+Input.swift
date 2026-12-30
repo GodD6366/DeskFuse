@@ -1502,26 +1502,50 @@ extension DevicesModel {
         return boundary.shouldEnter(previous: boundary.local.center, current: point, otherLocalDisplays: [])
     }
 
+    func reportDragReadFailure(_ error: any Error) {
+        let denied = FileDragPasteboard.isAccessDenied(error)
+        DFLog.warning("filedrag", "source read failed denied=\(denied) code=\((error as NSError).code)")
+        if denied {
+            fileDragAccessIssue = .read
+            FileDragToast.show("文件读取被拒绝。请在「键鼠共享」中打开「文件与文件夹」设置。")
+        } else if error as? TransferError == .unsafeFile {
+            FileDragToast.show("无法读取所选文件，请检查原文件是否可用，或移除符号链接后重试。")
+        } else {
+            FileDragToast.show("无法准备拖动的文件。请确认文件已下载到本机，一次最多拖动 \(FileDragSummary.maximumItems) 项。")
+        }
+    }
+
     /// A drag sample can never fall back to an ordinary crossing with a held button.
     private func beginBoundaryCrossing(to session: DevicesPeerSession, sample: MacPointerMonitor.PointerSample,
                                        baseline: FileDragBaseline?, entry: InputAnchor, crossing: ScreenLayoutCrossing? = nil,
                                        boundary: ScreenBoundary? = nil, displayID: String? = nil, permitPointer: () -> Bool) async {
         let carry: FileDragSourceCoordinator.Carry?
-        if let press = sample.leftDragPress {
+        if Self.heldMouseButtons() == [FileDragGate.leftButton] {
             let layout = routingLayout
             let scene = currentInputSceneKey
             let forwardsFn = session.inputAppleFnAvailable
+            let press = CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown)
             guard session.fileDragAvailable, !fileDragSource.isActive,
-                  Self.heldMouseButtons() == [FileDragGate.leftButton],
-                  !MacInputCapture.hasBlockingHeldControls(forwardsFn: forwardsFn, allowingButtons: [FileDragGate.leftButton]),
-                  let drag = await fileDragSource.carryAtEdge(sample.location, press: press, baseline: baseline),
-                  !Task.isCancelled, sharesLocalMouse, !inputEmergencyPaused, connectionBlocks.isEmpty,
+                  !MacInputCapture.hasBlockingHeldControls(forwardsFn: forwardsFn, allowingButtons: [FileDragGate.leftButton]) else { return }
+            // A move with the button down can be a Finder drag too. Without
+            // the matching press, only a real AppKit drag may authorize it.
+            let drag: FileDragSourceCoordinator.Carry
+            do {
+                guard let selection = try await fileDragSource.carryAtEdge(
+                    sample.location, press: press, baseline: sample.leftDragPress == press ? baseline : nil, forwardsFn: forwardsFn
+                ) else { return }
+                drag = selection
+            } catch {
+                if !Task.isCancelled { reportDragReadFailure(error) }
+                return
+            }
+            guard !Task.isCancelled, sharesLocalMouse, !inputEmergencyPaused, connectionBlocks.isEmpty,
                   !inputControlling, !startingInput, session.fileDragAvailable, !fileDragSource.isActive,
                   currentInputSceneKey == scene, routingLayout == layout, drag.isCurrent(forwardsFn: forwardsFn),
                   dragStillAtEdge(crossing: crossing, boundary: boundary) else { return }
             carry = drag
         } else {
-            guard !MacInputCapture.hasBlockingHeldControls(forwardsFn: session.inputAppleFnAvailable),
+            guard sample.leftDragPress == nil, !MacInputCapture.hasBlockingHeldControls(forwardsFn: session.inputAppleFnAvailable),
                   permitPointer() else { return }
             carry = nil
         }
