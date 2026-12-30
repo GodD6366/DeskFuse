@@ -26,6 +26,8 @@ public enum ClipboardExchangeEffect: Sendable {
     case send(ClipboardWireMessage)
     case sendBulk(ClipboardBulkMessage)
     case received(historyID: UUID, offerID: UUID, locallyAvailable: Bool)
+    case receivedConcealed(offerID: UUID, clipboard: MaterializedClipboard)
+    case receivedConcealedPending(offerID: UUID, byteCount: Int)
     case receipt(offerID: UUID, status: ClipboardWireStatus)
     case failed(offerID: UUID, status: ClipboardWireStatus)
     case rejected(offerID: UUID, reason: ClipboardItemRejection)
@@ -47,7 +49,7 @@ public actor ClipboardExchange {
     private static let supportedTypes = Set(ClipboardCaptureWire.supportedTypes)
     private struct Incoming {
         let offer: ClipboardOffer
-        let historyID: UUID
+        let historyID: UUID?
         let deadline: UInt64
         var available: Bool
     }
@@ -55,6 +57,7 @@ public actor ClipboardExchange {
         let offer: ClipboardOffer
         let deadline: UInt64
         var requests: Set<UUID> = []
+        var concealedBytes: [String: Data]?
     }
     private struct Serving {
         let offerID: UUID
@@ -129,7 +132,7 @@ public actor ClipboardExchange {
     }
     public func items() -> [IncomingClipboardItem] {
         incomingOrder.reversed().compactMap { id in
-            guard let entry = incoming[id] else { return nil }
+            guard let entry = incoming[id], let historyID = entry.historyID, !entry.offer.concealed else { return nil }
             let text = entry.offer.representations.first { $0.type == "public.utf8-plain-text" }?.inlineBytes.flatMap { String(data: $0, encoding: .utf8) }
             let title = text.map { String($0.prefix(120)) } ?? (entry.offer.representations.contains { $0.type == "public.png" || $0.type == "public.tiff" } ? "图片" : "剪贴板内容")
             let total = totalBytes(entry.offer)
@@ -145,7 +148,7 @@ public actor ClipboardExchange {
             } else {
                 received = entry.offer.representations.reduce(0) { $0 + ($1.inlineBytes?.count ?? 0) }
             }
-            return IncomingClipboardItem(offerID: id, historyID: entry.historyID, title: title, locallyAvailable: entry.available,
+            return IncomingClipboardItem(offerID: id, historyID: historyID, title: title, locallyAvailable: entry.available,
                                          requiresBulk: total > ClipboardWireMessage.maximumMainBlobBytes,
                                          expired: !entry.available && instant() >= entry.deadline,
                                          byteCount: total, receivedBytes: received)
@@ -165,12 +168,43 @@ public actor ClipboardExchange {
         outgoing[offer.entryID] = Outgoing(offer: offer, deadline: deadline(after: offer.retentionMilliseconds))
         return effects + [.send(.offer(offer))]
     }
+    /// Shares a concealed clipboard snapshot directly from memory without storing
+    /// it in the history database or disk blob store.
+    public func shareConcealed(_ snapshot: MaterializedClipboard) async throws -> [ClipboardExchangeEffect] {
+        try beginOperation(); defer { operationInProgress = false }; prune()
+        let offer = snapshot.offer
+        guard offer.concealed, offer.source == local,
+              offer.representations.allSatisfy({ Self.supportedTypes.contains($0.type) }) else {
+            throw ClipboardWireError.invalidRequest
+        }
+        guard totalBytes(offer) <= ClipboardWireMessage.maximumMainBlobBytes else {
+            throw ClipboardWireError.tooLarge
+        }
+        var effects: [ClipboardExchangeEffect] = []
+        if outgoing.count >= Self.maximumOffers {
+            guard let oldest = outgoingOrder.first(where: { id in !serving.values.contains { $0.offerID == id } && !bulkServing.values.contains { $0.offerID == id } }) else { throw ClipboardWireError.tooLarge }
+            outgoing.removeValue(forKey: oldest); outgoingOrder.removeAll { $0 == oldest }
+            effects.append(.send(.withdraw(offerID: oldest)))
+        }
+        outgoingOrder.append(offer.entryID)
+        outgoing[offer.entryID] = Outgoing(
+            offer: offer,
+            deadline: deadline(after: offer.retentionMilliseconds),
+            concealedBytes: snapshot.bytes
+        )
+        return effects + [.send(.offer(offer))]
+    }
     public func prepareIncoming(_ offerID: UUID) throws -> [ClipboardExchangeEffect] {
         try live()
         guard !operationInProgress else { throw ClipboardWireError.invalidRequest }
         guard receiveAllowed else { throw ClipboardWireError.notAllowed }
         guard let entry = incoming[offerID] else { throw ClipboardWireError.missingOffer }
-        if entry.available { return [.received(historyID: entry.historyID, offerID: offerID, locallyAvailable: true)] }
+        if entry.available {
+            if let historyID = entry.historyID {
+                return [.received(historyID: historyID, offerID: offerID, locallyAvailable: true)]
+            }
+            return []
+        }
         guard instant() < entry.deadline else { throw ClipboardWireError.expired }
         guard totalBytes(entry.offer) <= ClipboardWireMessage.maximumMainBlobBytes else { throw ClipboardWireError.requiresBulk }
         guard bulkDownload == nil else { throw ClipboardWireError.invalidRequest }
@@ -260,7 +294,8 @@ public actor ClipboardExchange {
         }
         // A supported wire reference may exceed this client's publication
         // capacity. Reject the object without invalidating the main session.
-        guard totalBytes(offer) <= MaterializedClipboard.maximumBytes else {
+        let maximumOfferBytes = offer.concealed ? ClipboardWireMessage.maximumMainBlobBytes : MaterializedClipboard.maximumBytes
+        guard totalBytes(offer) <= maximumOfferBytes else {
             return [.send(.receipt(offerID: offer.entryID, status: .unavailable))]
         }
         if let existing = incoming[offer.entryID] {
@@ -269,10 +304,26 @@ public actor ClipboardExchange {
         }
         guard incoming.count < Self.maximumOffers else { return [.send(.receipt(offerID: offer.entryID, status: .unavailable))] }
         let prepared = try PreparedClipboard(offer: offer)
+        let expires = deadline(after: offer.retentionMilliseconds)
+        if offer.concealed {
+            let available = prepared.cachedBytes.count == offer.representations.count
+            incoming[offer.entryID] = Incoming(offer: offer, historyID: nil, deadline: expires, available: available)
+            incomingOrder.append(offer.entryID)
+            if available {
+                let materialized = try MaterializedClipboard(offer: offer, bytes: prepared.cachedBytes)
+                return [
+                    .send(.receipt(offerID: offer.entryID, status: .accepted)),
+                    .receivedConcealed(offerID: offer.entryID, clipboard: materialized),
+                ]
+            }
+            return [
+                .send(.receipt(offerID: offer.entryID, status: .accepted)),
+                .receivedConcealedPending(offerID: offer.entryID, byteCount: totalBytes(offer)),
+            ]
+        }
         // Acceptance is admitted before this store transaction. Revocation stops
         // new work/receipts; it cannot retract bytes already accepted into a DB
         // transaction, AppKit or another application's pasteboard cache.
-        let expires = deadline(after: offer.retentionMilliseconds)
         let historyID: UUID
         do { historyID = try await history.store(prepared) }
         catch where Self.isLocalHistoryFailure(error) {
@@ -307,21 +358,28 @@ public actor ClipboardExchange {
             guard offset == 0, !isUsedRequest(requestID),
                   serving.count + bulkServing.count < Self.maximumServing else { throw ClipboardWireError.invalidRequest }
             guard rememberServing(requestID, for: offerID) else { return [.send(.unavailable(requestID: requestID, status: .unavailable))] }
-            let token: UUID
-            do { token = try await history.beginOfferRead(offerID) }
-            catch { return [.send(.unavailable(requestID: requestID, status: .unavailable))] }
             let bytes: Data
-            do {
+            if announcement.offer.concealed {
+                guard let concealedBytes = announcement.concealedBytes?[representation.type] else {
+                    return [.send(.unavailable(requestID: requestID, status: .unavailable))]
+                }
+                bytes = concealedBytes
+            } else {
+                let token: UUID
+                do { token = try await history.beginOfferRead(offerID) }
+                catch { return [.send(.unavailable(requestID: requestID, status: .unavailable))] }
+                do {
+                    try live()
+                    bytes = try await history.read(token, type: representation.type)
+                    try await history.endRead(token)
+                } catch {
+                    try? await history.endRead(token)
+                    if closed { throw ClipboardWireError.notAllowed }
+                    return [.send(.unavailable(requestID: requestID, status: .unavailable))]
+                }
                 try live()
-                bytes = try await history.read(token, type: representation.type)
-                try await history.endRead(token)
-            } catch {
-                try? await history.endRead(token)
-                if closed { throw ClipboardWireError.notAllowed }
-                return [.send(.unavailable(requestID: requestID, status: .unavailable))]
+                guard instant() < announcement.deadline else { return [.send(.unavailable(requestID: requestID, status: .expired))] }
             }
-            try live()
-            guard instant() < announcement.deadline else { return [.send(.unavailable(requestID: requestID, status: .expired))] }
             guard bytes.count == representation.byteCount, bytes.count <= ClipboardWireMessage.maximumMainBlobBytes,
                   serving.count + bulkServing.count < Self.maximumServing else { throw ClipboardWireError.invalidRequest }
             request = Serving(offerID: offerID, blobID: blobID, bytes: bytes, nextOffset: 0, lastActivity: instant())
@@ -360,6 +418,12 @@ public actor ClipboardExchange {
             download = job
             return [.send(.pull(offerID: job.offerID, blobID: missing.blobID, requestID: job.requestID, offset: 0))]
         }
+        if entry.offer.concealed {
+            let materialized = try MaterializedClipboard(offer: entry.offer, bytes: prepared.cachedBytes)
+            download = nil
+            if var updated = incoming[job.offerID] { updated.available = true; incoming[job.offerID] = updated }
+            return [.receivedConcealed(offerID: job.offerID, clipboard: materialized)]
+        }
         let historyID: UUID
         do { historyID = try await history.store(prepared) }
         catch where Self.isLocalHistoryFailure(error) {
@@ -380,8 +444,9 @@ public actor ClipboardExchange {
         try beginOperation(); defer { operationInProgress = false }
         guard receiveAllowed else { throw ClipboardWireError.notAllowed }
         guard let entry = incoming[offerID] else { throw ClipboardWireError.missingOffer }
+        guard !entry.offer.concealed, let historyID = entry.historyID else { throw ClipboardWireError.invalidRequest }
         guard totalBytes(entry.offer) <= MaterializedClipboard.maximumBytes else { throw ClipboardWireError.tooLarge }
-        if entry.available { return [.received(historyID: entry.historyID, offerID: offerID, locallyAvailable: true)] }
+        if entry.available { return [.received(historyID: historyID, offerID: offerID, locallyAvailable: true)] }
         guard instant() < entry.deadline else { throw ClipboardWireError.expired }
         guard download == nil else { throw ClipboardWireError.invalidRequest }
         if let job = bulkDownload {
@@ -465,7 +530,7 @@ public actor ClipboardExchange {
         return effects
     }
     private func serveBulk(offerID: UUID, blobID: UUID, requestID: UUID, offset: Int) async throws -> [ClipboardExchangeEffect] {
-        guard let announcement = outgoing[offerID] else { return [.sendBulk(.unavailable(requestID: requestID, status: .unavailable))] }
+        guard let announcement = outgoing[offerID], !announcement.offer.concealed else { return [.sendBulk(.unavailable(requestID: requestID, status: .unavailable))] }
         guard let representation = announcement.offer.representations.first(where: { $0.blobID == blobID }) else { throw ClipboardWireError.invalidRequest }
         var job: BulkServing
         if let active = bulkServing[requestID] {
@@ -501,7 +566,8 @@ public actor ClipboardExchange {
     private func acceptBulkChunk(requestID: UUID, offset: Int, bytes: Data, final: Bool) async throws -> [ClipboardExchangeEffect] {
         if abandonedRequests.contains(requestID) { return [] }
         guard receiveAllowed, var job = bulkDownload, job.requestID == requestID, let token = job.token,
-              let entry = incoming[job.offerID], let representation = job.remaining.first,
+              let entry = incoming[job.offerID], let historyID = entry.historyID,
+              let representation = job.remaining.first,
               offset == job.offset, bytes.count <= representation.byteCount - offset,
               final == (offset + bytes.count == representation.byteCount) else { throw ClipboardWireError.invalidRequest }
         guard instant() < entry.deadline else {
@@ -538,7 +604,7 @@ public actor ClipboardExchange {
         } else {
             bulkDownload = nil
             if var updated = incoming[job.offerID] { updated.available = true; incoming[job.offerID] = updated }
-            effects.append(.received(historyID: entry.historyID, offerID: job.offerID, locallyAvailable: true))
+            effects.append(.received(historyID: historyID, offerID: job.offerID, locallyAvailable: true))
         }
         return effects
     }
@@ -606,7 +672,10 @@ public actor ClipboardExchange {
     private func prune() {
         let instant = instant()
         serving = serving.filter { instant - $0.value.lastActivity < 10_000 && (outgoing[$0.value.offerID]?.deadline ?? 0) > instant }
-        // Rolling Offer retirement owns the replay window. Expired metadata
-        // does not grant a new retention window or Blob access.
+        // Drop expired concealed payloads from memory while preserving the rolling
+        // Offer retirement window so expired metadata never grants new access.
+        for (id, entry) in outgoing where entry.concealedBytes != nil && entry.deadline <= instant {
+            outgoing[id]?.concealedBytes = nil
+        }
     }
 }

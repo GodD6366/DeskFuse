@@ -14,6 +14,7 @@ struct ObservedClipboard {
     let generation: Int
     let bundleID: String?
     var retryAttempt: Int = 0
+    var isSensitive: Bool = false
 }
 
 @MainActor
@@ -46,10 +47,11 @@ final class AppRuntime: ObservableObject {
         didSet { DFLog.change("runtime", "workflowError", from: oldValue, to: workflowError, level: .warning) }
     }
     let keepAwake = NativeKeepAwake()
-    private let preferencesStore: NativePreferencesStore
+    private var preferencesStore: NativePreferencesStore?
     private var preferencesWriter: Task<Void, Never>?
     private var preferencesDirty = false
     var onLocalClipboardChange: (@MainActor (ObservedClipboard) -> Void)?
+    var onReady: (@MainActor () -> Void)?
     var onPairingRequest: (@MainActor () -> Void)?
     private var observedClipboardGeneration: Int?
     private var localClipboardRetryTask: Task<Void, Never>?
@@ -80,13 +82,10 @@ final class AppRuntime: ObservableObject {
     private var fileReference: FileReference?
     private var fileGeneration: Int?
     private var retiredFiles: Set<FileReference> = []
-    let directory: URL
+    private(set) var directory: URL
     let downloadsDirectory: URL
     let board: NSPasteboard
-    var canResetPreferences: Bool { locationFailure == nil && requiredHistoryCapacity == nil }
-    var legacyInputInUse: Bool { devices?.inputStackLease != nil }
-    private let locationFailure: String?
-    private let requiredHistoryCapacity: NativeRuntimeLocationStore.HistoryCapacity?
+    var canResetPreferences: Bool { preferencesStore != nil }
     let ephemeral: Bool
     private let clipboardReader: ClipboardCaptureWorkerClient
     private var opening = false
@@ -116,6 +115,8 @@ final class AppRuntime: ObservableObject {
     let fileShelf = FileShelfController()
     lazy var lanWeb = LanWebSharingModel(runtime: self)
     lazy var aiIntegration = AIIntegrationModel(runtime: self)
+    // Creating the model also creates a persistent key in the active directory.
+    var readyAIIntegration: AIIntegrationModel? { isReady ? aiIntegration : nil }
     lazy var updates = NativeUpdateModel(runtime: self)
     lazy var remoteClipboardPaste = RemoteClipboardPasteController(
         board: board,
@@ -127,15 +128,12 @@ final class AppRuntime: ObservableObject {
         let pasteTarget: NativeWorkflowPasteTarget?
     }
 
-    init(directory: URL, board: NSPasteboard, ephemeral: Bool, locationFailure: String? = nil,
-         requiredHistoryCapacity: NativeRuntimeLocationStore.HistoryCapacity? = nil, downloadsDirectory: URL = .downloadsDirectory) {
+    init(directory: URL, board: NSPasteboard, ephemeral: Bool,
+         downloadsDirectory: URL = .downloadsDirectory) {
         self.directory = directory
         self.downloadsDirectory = downloadsDirectory
-        self.locationFailure = locationFailure
-        self.requiredHistoryCapacity = requiredHistoryCapacity
         self.board = board
         self.ephemeral = ephemeral
-        preferencesStore = NativePreferencesStore(directory: directory.appendingPathComponent("Settings"))
         clipboardReader = ClipboardCaptureWorkerClient(
             executable: ClipboardCaptureWorkerClient.resolveExecutable(
                 near: OCRWorkerClient.bundledExecutable
@@ -143,17 +141,31 @@ final class AppRuntime: ObservableObject {
         )
     }
     func start() {
-        if let locationFailure { startupError = locationFailure; return }
         guard !opening, !isReady, !stopping else { return }
+        // Retry a failed selection from the original base. Once admitted, keep
+        // all services and settings bound to the same store for this process.
+        if preferencesStore == nil {
+            do {
+                directory = try NativeDataDirectory.active(in: directory)
+            } catch {
+                if error is DecodingError || (error as? CocoaError)?.code == .fileReadCorruptFile {
+                    startupError = "数据目录记录格式不正确或与完成记录不匹配。请检查记录后重试。"
+                } else {
+                    startupError = "无法读取数据目录记录或对应的本机数据。请检查文件是否齐全及访问权限后重试。"
+                }
+                recordFailure(error)
+                return
+            }
+            if !ephemeral { HistoryPanelLayoutPreference.seedDefaultIfNeeded(runtimeDirectory: directory) }
+            preferencesStore = NativePreferencesStore(directory: directory.appendingPathComponent("Settings"))
+        }
+        guard let preferencesStore else { return }
         opening = true
         stopping = false
         startupError = nil
         startupTask = Task {
             do {
-                let loaded = try await preferencesStore.load(requiringPersisted: requiredHistoryCapacity != nil)
-                if let requiredHistoryCapacity, !requiredHistoryCapacity.fits(in: loaded) {
-                    throw MigrationError.phaseConflict("无法确认迁入历史的保留容量，未打开该数据目录")
-                }
+                let loaded = try await preferencesStore.load()
                 preferences = loaded
                 automaticHistory = loaded.automaticHistory && loaded.isFeatureEnabled(.clipboard)
                 preferencesLoaded = true
@@ -195,6 +207,8 @@ final class AppRuntime: ObservableObject {
                 retryWorkflows()
                 await workflowTransition?.value
                 isReady = true
+                onReady?()
+                onReady = nil
                 DFLog.info("runtime", "运行时已就绪：ephemeral=\(ephemeral)，功能=\(NativeFeature.allCases.filter { loaded.isFeatureEnabled($0) }.map { String(describing: $0) }.joined(separator: ","))")
                 updates.start(ephemeral: ephemeral)
                 if !ephemeral, loaded.isFeatureEnabled(.files) {
@@ -402,7 +416,7 @@ final class AppRuntime: ObservableObject {
     }
 
     func updatePreferences(_ next: NativePreferences) {
-        guard preferencesLoaded, !stopping else { return }
+        guard let preferencesStore, preferencesLoaded, !stopping else { return }
         let previous = preferences
         do {
             let validated = try next.validated()
@@ -530,7 +544,7 @@ final class AppRuntime: ObservableObject {
         }
     }
     func resetPreferencesAndRetry() {
-        guard canResetPreferences else { return }
+        guard let preferencesStore else { return }
         guard !opening, !stopping, !preferencesLoaded else { return }
         opening = true; preferencesSaving = true
         startupTask = Task {
@@ -649,6 +663,43 @@ final class AppRuntime: ObservableObject {
             scheduleObservedClipboardRetry(observation)
             throw captureError
         }
+    }
+    func captureConcealed() async throws -> MaterializedClipboard {
+        try await captureConcealedPayload(
+            expectedGeneration: board.changeCount,
+            bundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier,
+            automatic: false
+        )
+    }
+    func captureConcealed(_ observation: ObservedClipboard) async throws -> MaterializedClipboard {
+        do {
+            return try await captureConcealedPayload(
+                expectedGeneration: observation.generation,
+                bundleID: observation.bundleID,
+                automatic: true
+            )
+        } catch let captureError as ClipboardCaptureError where captureError == .empty || captureError == .unsupported {
+            scheduleObservedClipboardRetry(observation)
+            throw captureError
+        }
+    }
+    private func captureConcealedPayload(expectedGeneration: Int, bundleID: String?, automatic: Bool) async throws -> MaterializedClipboard {
+        try Task.checkCancellation()
+        guard !stopping, let session else { throw AppActionError.sessionUnavailable }
+        guard board.changeCount == expectedGeneration else { throw ClipboardCaptureError.changedDuringRead }
+        if let bundleID, preferences.historyExcludedBundleIDs.contains(bundleID) {
+            throw AppHistoryPolicyError.excludedApplication
+        }
+        let name = board.name.rawValue
+        let snapshot = try await session.captureConcealed(
+            pasteboardName: name,
+            expectedChangeCount: expectedGeneration,
+            sourceAppID: bundleID,
+            automaticSync: automatic
+        )
+        try Task.checkCancellation()
+        guard !stopping, board.changeCount == expectedGeneration else { throw ClipboardCaptureError.changedDuringRead }
+        return snapshot
     }
     private func captureHistory(expectedGeneration: Int, bundleID: String?, automatic: Bool = false) async throws -> UUID {
         while let request = historyCaptureRequest {
@@ -898,6 +949,47 @@ final class AppRuntime: ObservableObject {
         }
     }
 
+    func copyConcealed(
+        _ snapshot: MaterializedClipboard,
+        expectedGeneration: Int? = nil,
+        admitted: @MainActor () -> Bool = { true }
+    ) async throws {
+        guard !stopping, let session else { throw AppActionError.sessionUnavailable }
+        let sequence = copySequence
+        if let expectedGeneration {
+            guard board.changeCount == expectedGeneration else { throw AppActionError.clipboardChanged }
+        }
+        guard admitted() else { throw AppActionError.clipboardChanged }
+        await session.noteRemoteApply(snapshot)
+        try Task.checkCancellation()
+        guard !stopping else { throw AppActionError.sessionUnavailable }
+        guard sequence == copySequence, admitted() else { throw AppActionError.clipboardChanged }
+        if let expectedGeneration {
+            guard board.changeCount == expectedGeneration else { throw AppActionError.clipboardChanged }
+        }
+        let next = try NativeClipboardPublication(materialized: snapshot, pasteboard: board)
+        DFLog.info("clipboard", "published concealed formats=\(snapshot.offer.representations.count)")
+        let old = publication
+        let previousProtection = currentProtection
+        publication = next
+        publishedHistoryID = nil
+        currentProtection = nil
+        ownedGeneration = next.generation
+        monitorOwnership()
+        old?.cancel()
+        if let previousProtection {
+            do { try await session.release(previousProtection) }
+            catch { retiredProtections.insert(previousProtection) }
+        }
+        if !retiredProtections.isEmpty {
+            for token in Array(retiredProtections) {
+                if (try? await session.release(token)) != nil {
+                    retiredProtections.remove(token)
+                }
+            }
+        }
+    }
+
     func copyFiles(_ manifest: TransferManifest, source: DeviceID, expectedGeneration: Int? = nil) async throws {
         guard !stopping, let transfers else { throw AppActionError.sessionUnavailable }
         defer { monitorOwnership() }
@@ -1103,7 +1195,7 @@ final class AppRuntime: ObservableObject {
         automaticCaptureTask?.cancel(); await automaticCaptureTask?.value; automaticCaptureTask = nil
             onLocalClipboardChange = nil
             updates.stop()
-            aiIntegration.shutdown()
+            if preferencesStore != nil { aiIntegration.shutdown() }
             await lanWeb.shutdown()
             await devices?.close()
         do {
@@ -1124,7 +1216,7 @@ final class AppRuntime: ObservableObject {
             // File URLs already handed to pasteboard survive quit; their current
             // durable protection is reconciled on the next app startup.
             await transfers?.close(); transfers = nil
-            await preferencesStore.close()
+            await preferencesStore?.close()
             await clipboardReader.close()
             manualWorkflowRunActive = false
             localDeviceFingerprint = nil
@@ -1230,7 +1322,13 @@ final class AppRuntime: ObservableObject {
         guard !ClipboardCaptureWire.isUniversalClipboard(types: types) else { return }
         let bundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         if let bundleID, preferences.historyExcludedBundleIDs.contains(bundleID) { return }
-        dispatchObservedClipboard(ObservedClipboard(generation: generation, bundleID: bundleID, retryAttempt: 0))
+        let isSensitive = ClipboardCaptureWire.isSensitive(types: types)
+        dispatchObservedClipboard(ObservedClipboard(
+            generation: generation,
+            bundleID: bundleID,
+            retryAttempt: 0,
+            isSensitive: isSensitive
+        ))
     }
 
     private func scheduleObservedClipboardRetry(_ observation: ObservedClipboard) {
@@ -1257,7 +1355,8 @@ final class AppRuntime: ObservableObject {
                 ObservedClipboard(
                     generation: observation.generation,
                     bundleID: observation.bundleID,
-                    retryAttempt: nextAttempt
+                    retryAttempt: nextAttempt,
+                    isSensitive: observation.isSensitive
                 )
             )
         }
@@ -1265,7 +1364,7 @@ final class AppRuntime: ObservableObject {
 
     private func dispatchObservedClipboard(_ observation: ObservedClipboard) {
         onLocalClipboardChange?(observation)
-        guard automaticHistory else { return }
+        guard automaticHistory, !observation.isSensitive else { return }
         pendingHistoryInput = observation
         guard automaticCaptureTask == nil else { return }
         automaticCaptureTask = Task { [weak self] in

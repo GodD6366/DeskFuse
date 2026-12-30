@@ -1,5 +1,8 @@
 blank_issues_enabled: true
 contact_links:
+  - name: Questions / 使用帮助
+    url: https://github.com/GodD6366/DeskFuse/discussions
+    about: 安装使用、配置与经验交流。Ask for help or share a setup.
   - name: Security / 安全反馈
-    url: https://github.com/GodD6366/DeskFuse/blob/main/SECURITY.md
-    about: 请先阅读安全反馈方式，不在公开 Issue 中披露敏感信息。
+    url: https://github.com/GodD6366/DeskFuse/security/advisories/new
+    about: 私密报告漏洞，请勿公开敏感信息。Report vulnerabilities privately.

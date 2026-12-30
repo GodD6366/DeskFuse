@@ -319,10 +319,6 @@ std::filesystem::path ClipboardHistoryStore::blobsDir() const {
     return historyDir() / "blobs";
 }
 
-std::filesystem::path ClipboardHistoryStore::indexPath() const {
-    return historyDir() / "index.json";
-}
-
 std::filesystem::path ClipboardHistoryStore::databasePath() const {
     return historyDir() / "history.sqlite";
 }
@@ -735,9 +731,6 @@ bool ClipboardHistoryStore::saveDatabase(const ClipboardHistoryItem* changed,
             return bindInteger(s, 1, collectionRevision_);
         });
     }
-    if (ok) {
-        ok = execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('legacy_imported',1)", [&](sqlite3_stmt*) { return true; });
-    }
     if (!ok || !exec("COMMIT")) {
         sqlite3_exec(database_, "ROLLBACK", nullptr, nullptr, nullptr);
         return false;
@@ -762,194 +755,7 @@ void ClipboardHistoryStore::load() {
     cachedMissingBlobs_.clear();
     cachedMissingBlobsRevision_ = UINT64_MAX;
     blobMetaCache_.clear();
-    std::error_code ec;
-    const auto path = indexPath();
-    const bool hasLegacyIndex = std::filesystem::exists(path, ec);
-    storageUnavailable_ = ec || !openDatabase();
-    if (!storageUnavailable_) {
-        sqlite3_stmt* marker = nullptr;
-        if (sqlite3_prepare_v2(database_, "SELECT value FROM metadata WHERE key='legacy_imported'",
-                               -1, &marker, nullptr) != SQLITE_OK) {
-            storageUnavailable_ = true;
-            return;
-        }
-        const auto markerResult = sqlite3_step(marker);
-        sqlite3_finalize(marker);
-        if (markerResult != SQLITE_ROW && markerResult != SQLITE_DONE) {
-            storageUnavailable_ = true;
-            return;
-        }
-        if (markerResult == SQLITE_ROW || !hasLegacyIndex) {
-            storageUnavailable_ = !loadDatabase();
-            return;
-        }
-    }
-    if (!hasLegacyIndex) return;
-
-    // Keep the legacy index and its files readable when a one-time import fails.
-    // An imported SQLite database never falls back to the old index.
-    const bool canImport = !storageUnavailable_;
-    storageUnavailable_ = true;
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return;
-    std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    auto parsed = Json::parse(raw);
-    if (!parsed || !parsed->isObject()) return;
-
-    int schema = 1;
-    if (const auto* s = parsed->find("schema"); s && s->isNumber()) {
-        schema = static_cast<int>(s->asInt());
-    }
-
-    if (const auto* lists = parsed->find("lists"); lists && lists->isArray()) {
-        std::int64_t pos = 0;
-        for (const auto& entry : lists->asArray()) {
-            if (!entry.isObject()) continue;
-            const auto* id = entry.find("id");
-            const auto* name = entry.find("name");
-            if (!id || !id->isString() || !name || !name->isString()) continue;
-            ClipboardList list;
-            list.id = id->asString();
-            list.name = name->asString();
-            if (const auto* created = entry.find("createdAtMs"); created && created->isNumber()) {
-                list.createdAtMs = static_cast<std::uint64_t>(std::max<std::int64_t>(0, created->asInt()));
-            }
-            if (const auto* position = entry.find("position"); position && position->isNumber()) {
-                list.position = std::max<std::int64_t>(0, position->asInt());
-            } else {
-                list.position = pos;
-            }
-            if (const auto* updated = entry.find("updatedAtMs"); updated && updated->isNumber()) {
-                list.updatedAtMs = static_cast<std::uint64_t>(std::max<std::int64_t>(0, updated->asInt()));
-            } else {
-                list.updatedAtMs = list.createdAtMs;
-            }
-            ++pos;
-            lists_.push_back(std::move(list));
-        }
-    }
-
-    if (const auto* items = parsed->find("items"); items && items->isArray()) {
-        for (const auto& entry : items->asArray()) {
-            if (!entry.isObject()) continue;
-            const auto* id = entry.find("id");
-            const auto* kind = entry.find("kind");
-            if (!id || !id->isString() || !kind || !kind->isString()) continue;
-            ClipboardHistoryItem item;
-            item.id = id->asString();
-            item.kind = kind->asString();
-            if (const auto* v = entry.find("title"); v && v->isString()) item.title = v->asString();
-            if (const auto* v = entry.find("customTitle"); v && v->isString()) item.customTitle = v->asString();
-            if (const auto* v = entry.find("preview"); v && v->isString()) item.preview = v->asString();
-            if (const auto* v = entry.find("formatLabel"); v && v->isString()) item.formatLabel = v->asString();
-            if (const auto* v = entry.find("source"); v && v->isString()) item.source = v->asString();
-            if (const auto* v = entry.find("isRemote"); v && v->isBool()) item.isRemote = v->asBool();
-            if (const auto* v = entry.find("byteCount"); v && v->isNumber())
-                item.byteCount = static_cast<std::uint64_t>(std::max<std::int64_t>(0, v->asInt()));
-            if (const auto* v = entry.find("createdAtMs"); v && v->isNumber())
-                item.createdAtMs = static_cast<std::uint64_t>(std::max<std::int64_t>(0, v->asInt()));
-            if (const auto* v = entry.find("favorite"); v && v->isBool()) item.favorite = v->asBool();
-            if (const auto* v = entry.find("contentHashHex"); v && v->isString())
-                item.contentHashHex = v->asString();
-            if (const auto* v = entry.find("textBlobFile"); v && v->isString())
-                item.textBlobFile = v->asString();
-            if (const auto* v = entry.find("imageBlobFile"); v && v->isString())
-                item.imageBlobFile = v->asString();
-            if (const auto* v = entry.find("rtfBlobFile"); v && v->isString())
-                item.rtfBlobFile = v->asString();
-            if (const auto* v = entry.find("htmlBlobFile"); v && v->isString())
-                item.htmlBlobFile = v->asString();
-            if (const auto* v = entry.find("imageWidth"); v && v->isNumber())
-                item.imageWidth = static_cast<std::uint32_t>(std::max<std::int64_t>(0, v->asInt()));
-            if (const auto* v = entry.find("imageHeight"); v && v->isNumber())
-                item.imageHeight = static_cast<std::uint32_t>(std::max<std::int64_t>(0, v->asInt()));
-            if (const auto* listIds = entry.find("listIds"); listIds && listIds->isArray()) {
-                for (const auto& lid : listIds->asArray()) {
-                    if (lid.isString()) item.listIds.push_back(lid.asString());
-                }
-            }
-            if (const auto* expected = entry.find("expectedFormats"); expected && expected->isArray()) {
-                for (const auto& fe : expected->asArray()) {
-                    if (!fe.isObject()) continue;
-                    const auto* ft = fe.find("type");
-                    const auto* fs = fe.find("byteCount");
-                    const auto* fh = fe.find("sha256");
-                    if (ft && ft->isString() && fs && fs->isNumber() && fh && fh->isString()) {
-                        item.expectedFormats.push_back(
-                            SyncedClipboardFormat{ft->asString(), fs->asInt(), fh->asString()});
-                    }
-                }
-            }
-            items_.push_back(std::move(item));
-        }
-    }
-
-    if (const auto* ls = parsed->find("listSyncs"); ls && ls->isArray()) {
-        for (const auto& entry : ls->asArray()) {
-            if (!entry.isObject()) continue;
-            const auto* id = entry.find("id");
-            if (!id || !id->isString()) continue;
-            SyncedClipboardList s;
-            s.id = id->asString();
-            if (const auto* v = entry.find("name"); v && v->isString()) s.name = v->asString();
-            if (const auto* v = entry.find("position"); v && v->isNumber()) s.position = v->asInt();
-            if (const auto* v = entry.find("createdAtMs"); v && v->isNumber()) s.createdAtMs = v->asInt();
-            if (const auto* v = entry.find("updatedAtMs"); v && v->isNumber()) s.updatedAtMs = v->asInt();
-            if (const auto* v = entry.find("updatedBy"); v && v->isString()) s.updatedBy = v->asString();
-            if (const auto* v = entry.find("deleted"); v && v->isBool()) s.deleted = v->asBool();
-            listSyncs_[s.id] = std::move(s);
-        }
-    }
-
-    if (const auto* es = parsed->find("entrySyncs"); es && es->isArray()) {
-        for (const auto& entry : es->asArray()) {
-            if (!entry.isObject()) continue;
-            const auto* hash = entry.find("contentHash");
-            if (!hash || !hash->isString() || !isHex64(hash->asString())) continue;
-            SyncedClipboardEntry s;
-            s.contentHash = hash->asString();
-            if (const auto* v = entry.find("title"); v && v->isString()) s.title = v->asString();
-            if (const auto* v = entry.find("titleUpdatedAtMs"); v && v->isNumber()) s.titleUpdatedAtMs = v->asInt();
-            if (const auto* v = entry.find("titleUpdatedBy"); v && v->isString()) s.titleUpdatedBy = v->asString();
-            if (const auto* v = entry.find("favorite"); v && v->isBool()) s.favorite = v->asBool();
-            if (const auto* v = entry.find("favoriteUpdatedAtMs"); v && v->isNumber()) s.favoriteUpdatedAtMs = v->asInt();
-            if (const auto* v = entry.find("favoriteUpdatedBy"); v && v->isString()) s.favoriteUpdatedBy = v->asString();
-            if (const auto* v = entry.find("deletedAtMs"); v && v->isNumber()) s.deletedAtMs = v->asInt();
-            if (const auto* v = entry.find("deletedBy"); v && v->isString()) s.deletedBy = v->asString();
-            if (const auto* v = entry.find("lastUsedMs"); v && v->isNumber()) s.lastUsedMs = v->asInt();
-            if (const auto* ms = entry.find("memberships"); ms && ms->isArray()) {
-                for (const auto& m : ms->asArray()) {
-                    if (!m.isObject()) continue;
-                    const auto* lid = m.find("listID");
-                    if (!lid || !lid->isString()) continue;
-                    SyncedClipboardMembership mem;
-                    mem.listID = lid->asString();
-                    if (const auto* v = m.find("present"); v && v->isBool()) mem.present = v->asBool();
-                    if (const auto* v = m.find("position"); v && v->isNumber()) mem.position = v->asInt();
-                    if (const auto* v = m.find("updatedAtMs"); v && v->isNumber()) mem.updatedAtMs = v->asInt();
-                    if (const auto* v = m.find("updatedBy"); v && v->isString()) mem.updatedBy = v->asString();
-                    s.memberships.push_back(std::move(mem));
-                }
-            }
-            entrySyncs_[s.contentHash] = std::move(s);
-        }
-    }
-
-    // Migrate schema 1 hashes (which lacked the domain prefix) to match macOS canonical contentHash.
-    if (schema < 2) {
-        for (auto& item : items_) {
-            if (auto formats = loadFormats(item.id); formats && !formats->empty()) {
-                const auto updatedHash = toHex(canonicalHash(*formats));
-                if (updatedHash != item.contentHashHex) {
-                    item.contentHashHex = updatedHash;
-                }
-            }
-        }
-    }
-    ensureBackfilledSyncMetadata();
-    ++collectionRevision_;
-    ++revision_;
-    storageUnavailable_ = !canImport || !saveDatabase();
+    storageUnavailable_ = !openDatabase() || !loadDatabase();
 }
 
 void ClipboardHistoryStore::restoreCommittedState() {
@@ -2171,7 +1977,7 @@ void ClipboardHistoryStore::collectUnreferencedBlobs() {
     }
     const auto directory = blobsDir();
     std::erase_if(blobCollectionCandidates_, [&](const std::string& file) {
-        // Legacy indexes can supply filenames. Reclaim only files in our blob directory.
+        // Reclaim only plain filenames in our blob directory.
         if (file == "." || file == ".." || file.find_first_of("/\\:") != std::string::npos) return true;
         std::error_code error;
         std::filesystem::remove(directory / utf8Path(file), error);

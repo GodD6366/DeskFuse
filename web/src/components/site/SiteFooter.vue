@@ -2,6 +2,8 @@
 import { asset } from '../../modules/asset'
 import { REPOSITORY_URL } from '../../config/distribution'
 
+const licenseUrl = import.meta.env.PROD ? asset('LICENSE.txt') : `${REPOSITORY_URL}/blob/main/LICENSE`
+
 const groups = [
   {
     title: '产品',
@@ -19,13 +21,15 @@ const groups = [
       { label: '更新记录', href: `${REPOSITORY_URL}/blob/main/CHANGELOG.md` },
       { label: '第三方声明', href: `${REPOSITORY_URL}/blob/main/THIRD_PARTY_NOTICES.md` },
       { label: '许可说明', href: `${REPOSITORY_URL}/blob/main/LICENSE` },
+      { label: '隐私说明', href: `${REPOSITORY_URL}/blob/main/PRIVACY.md` },
     ],
   },
   {
     title: '社区',
     links: [
       { label: 'GitHub', href: REPOSITORY_URL },
-      { label: '反馈问题', href: `${REPOSITORY_URL}/issues/new` },
+      { label: '使用支持', href: `${REPOSITORY_URL}/blob/main/SUPPORT.md` },
+      { label: '反馈问题', href: `${REPOSITORY_URL}/issues/new/choose` },
       { label: '问题列表', href: `${REPOSITORY_URL}/issues` },
       { label: '安全说明', href: `${REPOSITORY_URL}/blob/main/SECURITY.md` },
     ],
@@ -59,9 +63,9 @@ const groups = [
       <p class="footer__word" aria-hidden="true">DeskFuse</p>
 
       <div class="footer__bottom">
-        <span>© 2026 DeskFuse</span>
-        <span>本地直连 · 不经过云端</span>
-        <span>开源代码与协议见 <a class="link" :href="`${REPOSITORY_URL}/blob/main/LICENSE`" target="_blank" rel="noopener">LICENSE</a></span>
+        <span>© 2026 GodD6366</span>
+        <span>局域网加密直连</span>
+        <span>源码公开 · <a class="link" :href="licenseUrl" target="_blank" rel="noopener">MITNC-1.1</a></span>
       </div>
     </div>
   </footer>

@@ -106,14 +106,27 @@ struct HistoryPreviewTests {
                 return panel.contentView
             }
             try await wait("\(name) preview missing overlay") { overlay(in: layout()) != nil }
-            let overlay = try #require(overlay(in: window()?.contentView))
-            try await wait("\(name) overlay bounds: \(overlay.bounds), content: \(String(describing: window()?.contentView?.bounds))") {
-                _ = layout()
-                return overlay.bounds.height > 0 && abs(overlay.bounds.width - overlay.bounds.height * 4 / 3) < 2
+            // SwiftUI can replace the AppKit view during a display pass. Check
+            // layout and Live Text on the same, currently attached overlay.
+            func fittedOverlay() -> ImageAnalysisOverlayView? {
+                guard let current = overlay(in: layout()), current.window === window(),
+                      current.bounds.height > 0,
+                      abs(current.bounds.width - current.bounds.height * 4 / 3) < 2 else { return nil }
+                return current
             }
+            try await wait("\(name) preview missing fitted overlay") { fittedOverlay() != nil }
             guard ImageAnalyzer.isSupported else { return false }
-            try await wait("\(name) preview missing VisionKit analysis") { overlay.analysis != nil }
-            let transcript = try #require(overlay.analysis?.transcript)
+            // The system OCR service took 21.6 s on a cold Apple Silicon runner.
+            // Keep the 10 s UI deadlines independent of recognition. A detached
+            // or incorrectly sized overlay must fail even while OCR is pending.
+            let recognitionDeadline = ContinuousClock.now.advanced(by: .seconds(60))
+            while ContinuousClock.now < recognitionDeadline {
+                let visible = try #require(fittedOverlay(), "\(name) lost its fitted preview during OCR")
+                if visible.analysis != nil { break }
+                try await Task.sleep(for: .milliseconds(100))
+            }
+            let transcript = try #require(fittedOverlay()?.analysis?.transcript,
+                                          "\(name) VisionKit did not return an analysis within 60 s")
             let environment = ProcessInfo.processInfo.environment
             if transcript.isEmpty, environment["GITHUB_ACTIONS"] == "true",
                environment["RUNNER_ENVIRONMENT"] == "github-hosted" {

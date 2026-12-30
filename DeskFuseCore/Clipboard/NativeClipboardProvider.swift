@@ -72,6 +72,8 @@ public final class NativeClipboardProvider: NSObject, NSPasteboardItemDataProvid
 @MainActor
 public final class NativeClipboardPublication {
     public static let originType = NSPasteboard.PasteboardType("cc.godd.deskfuse.origin")
+    public static let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+    public static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
     public let provider: NativeClipboardProvider
     public let entryID: UUID
     public private(set) var generation = 0
@@ -84,7 +86,8 @@ public final class NativeClipboardPublication {
     public convenience init(materialized: MaterializedClipboard, pasteboard: NSPasteboard) throws {
         // A chat draft can outlive the next copy, which invalidates the old provider.
         // Hand AppKit the verified image bytes even for small screenshots.
-        if !materialized.fitsProviderCache || materialized.bytes["public.png"] != nil || materialized.bytes["public.tiff"] != nil {
+        if materialized.offer.concealed || !materialized.fitsProviderCache ||
+            materialized.bytes["public.png"] != nil || materialized.bytes["public.tiff"] != nil {
             try self.init(eager: materialized, pasteboard: pasteboard)
         } else {
             try self.init(prepared: materialized.providerCache(), pasteboard: pasteboard)
@@ -92,11 +95,19 @@ public final class NativeClipboardPublication {
     }
     private init(eager value: MaterializedClipboard, pasteboard: NSPasteboard) throws {
         provider = NativeClipboardProvider(prepared: try PreparedClipboard(offer: value.offer))
+        if value.offer.concealed {
+            // Never retain concealed bytes in the unused in-memory provider cache.
+            provider.invalidate(.cancelled)
+        }
         entryID = value.offer.entryID; offer = value.offer; board = pasteboard; deadlineStart = .now
         // Explicitly non-promised writing: AppKit consumes all verified values
         // during this one writeObjects operation. No large cache/provider is
         // retained by this publication after the call.
-        let writing = EagerClipboardWriting(bytes: value.bytes, marker: Self.marker(value.offer))
+        let writing = EagerClipboardWriting(
+            bytes: value.bytes,
+            marker: Self.marker(value.offer),
+            concealed: value.offer.concealed
+        )
         pasteboard.prepareLocalContents()
         guard pasteboard.writeObjects([writing]) else { throw ClipboardError.publicationFailed }
         generation = pasteboard.changeCount; eager = true
@@ -113,6 +124,12 @@ public final class NativeClipboardPublication {
         guard item.setDataProvider(provider, forTypes: types) else { throw ClipboardError.publicationFailed }
         let marker = Self.marker(prepared.offer)
         guard item.setData(marker, forType: Self.originType) else { throw ClipboardError.publicationFailed }
+        if prepared.offer.concealed {
+            guard item.setData(Data(), forType: Self.concealedType),
+                  item.setData(Data(), forType: Self.transientType) else {
+                throw ClipboardError.publicationFailed
+            }
+        }
         pasteboard.prepareLocalContents()
         guard pasteboard.writeObjects([item]) else { throw ClipboardError.publicationFailed }
         generation = pasteboard.changeCount
@@ -154,8 +171,14 @@ public final class NativeClipboardPublication {
 /// not a callback that later has to read a disk/remote Blob.
 private final class EagerClipboardWriting: NSObject, NSPasteboardWriting {
     private let values: [String: Data]
-    init(bytes: [String: Data], marker: Data) {
-        var values = bytes; values["cc.godd.deskfuse.origin"] = marker; self.values = values
+    init(bytes: [String: Data], marker: Data, concealed: Bool = false) {
+        var values = bytes
+        values["cc.godd.deskfuse.origin"] = marker
+        if concealed {
+            values["org.nspasteboard.ConcealedType"] = Data()
+            values["org.nspasteboard.TransientType"] = Data()
+        }
+        self.values = values
     }
     func writableTypes(for pasteboard: NSPasteboard) -> [NSPasteboard.PasteboardType] {
         values.keys.sorted().map { NSPasteboard.PasteboardType($0) }

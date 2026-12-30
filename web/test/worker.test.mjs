@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { parseSha256Sums, selectKeysToPrune } from '../scripts/sync-r2-release.mjs'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { stagePublicWithFeed } from '../scripts/update-feed.mjs'
+import { parseSha256Sums, requireInstallerChecksums, selectKeysToPrune } from '../scripts/sync-r2-release.mjs'
 import worker from '../worker/index.ts'
 
 function createMockEnv({ objects = new Map(), releases = [] } = {}) {
@@ -282,6 +286,15 @@ test('records brew_copy event via POST /api/event and rejects oversized or unkno
   assert.equal(huge.status, 413)
 })
 
+test('installer mirrors require one checksum per selected asset', () => {
+  const entry = 'a'.repeat(64) + '  DeskFuse-arm64.dmg'
+  const assets = [{ name: 'DeskFuse-arm64.dmg' }]
+  assert.throws(() => requireInstallerChecksums(assets, new Map()), /Missing/)
+  assert.throws(() => parseSha256Sums(entry + '\n' + entry), /duplicate/)
+  assert.throws(() => parseSha256Sums('bad  DeskFuse-arm64.dmg'), /Invalid/)
+  requireInstallerChecksums(assets, parseSha256Sums(entry))
+})
+
 test('sync-r2-release helpers parse SHA256SUMS and prune only older release prefixes', () => {
   const sums = parseSha256Sums(
     'a'.repeat(64) + '  DeskFuse-0.13.5-arm64.zip\n' + 'b'.repeat(64) + ' *DeskFuse-windows-x64-setup.exe\n',
@@ -295,4 +308,15 @@ test('sync-r2-release helpers parse SHA256SUMS and prune only older release pref
     'releases/v0.13.4/DeskFuse-0.13.4-arm64.zip',
   ]
   assert.deepEqual(selectKeysToPrune(keys, 2), ['releases/v0.13.3/DeskFuse-0.13.3-arm64.zip'])
+})
+
+test('release site includes the complete project license even with an offline feed', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'deskfuse-site-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const staged = await stagePublicWithFeed({
+    publicSourceDir: new URL('../public/api/', import.meta.url),
+    stagedPublicDir: join(root, 'staged'),
+    skipRemote: true,
+  })
+  assert.deepEqual(await readFile(join(staged, 'LICENSE.txt')), await readFile(new URL('../../LICENSE', import.meta.url)))
 })

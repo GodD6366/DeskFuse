@@ -1174,7 +1174,7 @@ final class NativeUpdateModel: ObservableObject {
         while installationBlocked() || runtime?.updateActivityInProgress == true || !pushes.isEmpty || !pullServes.isEmpty {
             phase = .waitingForIdle
             guard ContinuousClock.now < deadline else {
-                throw NativeUpdateError.message("正在传输文件、共享键鼠或音频，或执行迁移。请结束这些操作后重试更新。")
+                throw NativeUpdateError.message("正在传输文件或共享键鼠、音频。请结束这些操作后重试更新。")
             }
             try await Task.sleep(for: .milliseconds(500))
         }

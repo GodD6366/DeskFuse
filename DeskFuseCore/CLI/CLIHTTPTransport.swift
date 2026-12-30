@@ -113,10 +113,10 @@ public enum NativeAIEndpointStore {
         let preferProd = inferPrefersProduction(executableURL: executableURL)
         let ordered = preferProd ? [prodBase, devBase] : [devBase, prodBase]
         for base in ordered {
+            // The installed app publishes its endpoint at the stable base.
             appendUnique(endpointFileURL(forBaseDataDirectory: base))
-            if let migrated = (try? NativeRuntimeLocationStore.loadRuntime(base: base))?.directory {
-                appendUnique(endpointFileURL(forBaseDataDirectory: migrated))
-            }
+            guard let active = try? NativeDataDirectory.active(in: base) else { continue }
+            appendUnique(endpointFileURL(forBaseDataDirectory: active))
         }
         return urls
     }
@@ -153,6 +153,8 @@ public final class NativeAIMCPHTTPServer: @unchecked Sendable {
     private let lock = NSLock()
     private var listener: NWListener?
     private var activePort: UInt16 = 0
+    private var clients: [ObjectIdentifier: NWConnection] = [:]
+    private static let maxClients = 16
 
     public init(
         preferredPort: UInt16 = NativeAIEndpointStore.defaultPort,
@@ -184,8 +186,11 @@ public final class NativeAIMCPHTTPServer: @unchecked Sendable {
         let current = listener
         listener = nil
         activePort = 0
+        let connections = Array(clients.values)
+        clients.removeAll()
         lock.unlock()
         current?.cancel()
+        for connection in connections { connection.cancel() }
     }
 
     private func startListening(on requestedPort: UInt16) async throws -> RunningInfo {
@@ -237,6 +242,23 @@ public final class NativeAIMCPHTTPServer: @unchecked Sendable {
     }
 
     private func handleConnection(_ connection: NWConnection) {
+        let id = ObjectIdentifier(connection)
+        let accepted = lock.withLock {
+            guard listener != nil, clients.count < Self.maxClients else { return false }
+            clients[id] = connection
+            return true
+        }
+        guard accepted else { connection.cancel(); return }
+        connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .failed, .cancelled:
+                self?.lock.withLock { self?.clients[id] = nil }
+            default: break
+            }
+        }
+        // One HTTP request per connection. Bound slow reads and blocked sends,
+        // allowing the same execution window as the CLI client.
+        queue.asyncAfter(deadline: .now() + 35) { [weak connection] in connection?.cancel() }
         connection.start(queue: queue)
         receiveHTTPRequest(on: connection, buffer: Data())
     }
@@ -260,7 +282,14 @@ public final class NativeAIMCPHTTPServer: @unchecked Sendable {
                 return
             }
 
-            if let parsed = Self.parseHTTPRequest(from: nextBuffer) {
+            let request: ParsedHTTPRequest?
+            do {
+                request = try Self.parseHTTPRequest(from: nextBuffer)
+            } catch {
+                self.sendHTTPResponse(on: connection, status: "400 Bad Request", body: Data(#"{"error":"invalid_request"}"#.utf8))
+                return
+            }
+            if let parsed = request {
                 Task { [weak self] in
                     guard let self else {
                         connection.cancel()
@@ -280,7 +309,7 @@ public final class NativeAIMCPHTTPServer: @unchecked Sendable {
         }
     }
 
-    private struct ParsedHTTPRequest: Sendable {
+    struct ParsedHTTPRequest: Sendable {
         let method: String
         let path: String
         let headers: [String: String]
@@ -295,35 +324,44 @@ public final class NativeAIMCPHTTPServer: @unchecked Sendable {
 
     private static let headerDelimiter = Data([13, 10, 13, 10])
 
-    private static func parseHTTPRequest(from data: Data) -> ParsedHTTPRequest? {
-        guard let delimiterRange = data.range(of: headerDelimiter) else {
+    private enum RequestError: Error { case malformed }
+
+    // nil means a partial request only. Reject malformed framing before slicing the body.
+    static func parseHTTPRequest(from data: Data) throws -> ParsedHTTPRequest? {
+        let headerLimit = 65_536
+        guard let delimiterRange = data.prefix(headerLimit).range(of: headerDelimiter) else {
+            guard data.count < headerLimit else { throw RequestError.malformed }
             return nil
         }
         let headerData = data[..<delimiterRange.lowerBound]
         guard let headerString = String(data: headerData, encoding: .utf8) else {
-            return nil
+            throw RequestError.malformed
         }
         let lines = headerString.components(separatedBy: "\r\n")
-        guard let requestLine = lines.first else { return nil }
+        guard let requestLine = lines.first else { throw RequestError.malformed }
         let parts = requestLine.split(separator: " ", omittingEmptySubsequences: true)
-        guard parts.count >= 2 else { return nil }
+        guard parts.count >= 2 else { throw RequestError.malformed }
         let method = String(parts[0]).uppercased()
         let rawTarget = String(parts[1])
         let path = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawTarget
 
         var headers: [String: String] = [:]
         for line in lines.dropFirst() {
-            guard let colon = line.firstIndex(of: ":") else { continue }
+            guard let colon = line.firstIndex(of: ":") else { throw RequestError.malformed }
             let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
             let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+            guard !key.isEmpty, key != "transfer-encoding",
+                  key != "content-length" || headers[key] == nil else { throw RequestError.malformed }
             headers[key] = value
         }
 
-        let contentLength = headers["content-length"].flatMap(Int.init) ?? 0
-        let bodyStart = delimiterRange.upperBound
-        guard data.count - bodyStart >= contentLength else {
-            return nil
+        let length = headers["content-length"] ?? "0"
+        guard length.utf8.allSatisfy({ (48...57).contains($0) }),
+              let contentLength = Int(length), contentLength <= CLIProtocol.maxFrameBytes else {
+            throw RequestError.malformed
         }
+        let bodyStart = delimiterRange.upperBound
+        guard data.endIndex - bodyStart >= contentLength else { return nil }
         let body = Data(data[bodyStart..<(bodyStart + contentLength)])
         return ParsedHTTPRequest(method: method, path: path, headers: headers, body: body)
     }

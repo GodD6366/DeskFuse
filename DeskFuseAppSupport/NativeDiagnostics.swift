@@ -3,9 +3,6 @@ import Foundation
 
 public extension NativeAppIdentity {
     /// `~/Library/Logs/DeskFuse-v2` (or the development variant).
-    ///
-    /// Deliberately not `~/Library/Logs/DeskFuse`: that directory belongs to v1
-    /// and is removed by `NativeLegacyCleanup`.
     static func logsDirectory(home: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
         home.appendingPathComponent("Library/Logs", isDirectory: true)
             .appendingPathComponent(baseDataDirectoryName, isDirectory: true)

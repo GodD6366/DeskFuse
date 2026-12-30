@@ -11,7 +11,7 @@
 | TLS | TLS 1.3、双向证书、仅自签 DeskFuse 证书、完整 pin、ALPN 精确校验 | 对真实 `DeskFuseCore` 的配对/主连接 |
 | 配对 | Windows 发起、Mac 本地允许、PairingContext、pinned 新连接 Complete、主端口交换与持久信任 | 真实 Swift 配对节点，自动允许测试 |
 | TCP 复用 | 12B 外层帧、OPEN/DATA/FIN/RESET/WINDOW_UPDATE、Control/InputControl/Motion 单例、窗口信用 | 单元测试 + 真实 Swift 端点 |
-| 剪贴板 | Offer 不可变哈希、receipt、16KiB 分块、文本/PNG/HTML/RTF、≤1MiB、Windows DIB↔PNG | Swift 端真实 Offer 与 Pull 往返；Win32 转换仅交叉编译 |
+| 剪贴板 | Offer 不可变哈希、receipt、16KiB 分块、文本/PNG/HTML/RTF、大内容协商独立传输链路、Windows DIB↔PNG | Swift 端真实 Offer 与 Pull 往返；Win32 转换仅交叉编译 |
 | 键鼠目标 | 显示器声明、租约/续约/释放、累计 Motion、可靠 Transition、按键释放、SendInput | Swift 控制器真实远端注入到 Windows target 状态机；Win32 注入仅交叉编译 |
 | 键鼠控制 | 低级键盘/鼠标 Hook、本地抑制、累计位移、租约请求、Windows→Mac 输入包、`Ctrl+Alt+Esc` 紧急退出 | 真实 Swift target 校验线格式；Win32 Hook 仅交叉编译 |
 | 远程控制 | Windows 与 Mac 普通桌面双向使用 DeskFuse 原生串流；Windows Host 使用 DXGI/GDI 采集桌面，使用 Windows Graphics Capture 采集单个应用窗口（实验性），共用 Media Foundation H.264 编码 | Windows 交叉构建通过；Windows 实机 View/输入验收待补 |
@@ -46,7 +46,7 @@ Windows 端采用 C++23 原生核心（`dfw_native.dll`）+ WinUI 3 桌面界面
   锁屏、RDP/多用户、防病毒/防火墙与签名安装验收（仓库提供 `DeskFuseSelfTest.exe`
   和人工清单，但尚未取得实机结果）；
 - macOS 真实 App UI 的端到端（当前使用同核心的 headless Swift peer）；
-- QUIC、mDNS、Windows Host 的 WGC 桌面采集替换、远程应用实机验收与虚拟显示器、音频、工作流；
+- MsQuic 主动连接与 TCP 回退、mDNS 的多网卡实机验收，Windows Host 的 WGC 桌面采集替换、远程应用实机验收与虚拟显示器、音频、工作流；
 - Windows 服务 + 用户 Session Agent 的 ADR-006 进程模型；当前是普通用户会话进程；
 - Windows ARM64、自动启动及安装器代码签名。
 

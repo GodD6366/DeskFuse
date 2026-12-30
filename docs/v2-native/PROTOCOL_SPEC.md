@@ -168,6 +168,8 @@ macOS 复用已认证的主连接。启用麦克风共享且双方已协商 Audi
 ### 5.1 不可变 Offer
 
 - ClipboardOffer 含 entry_id、来源、格式版本、各 representation 的 MIME/UTI、长度、SHA-256、blob_id、可用性及 `retention_ms`；小文本 <=16KiB 可内联。
+- 第 31 位仅用于敏感剪贴板。新版在 Hello 扩展 `0x4343` 中以单字节值 1 确认该语义。兼容仅有可选 RDP 端口扩展的正式版。带有其他扩展但缺少此确认的对端可能是曾用第 31 位声明拖放的早期测试版，此时禁用敏感剪贴板同步。
+- 双方协商 `clipboardConcealed`（`1 << 31`）与 `clipboard` 后，密码管理器等敏感剪贴板内容可携带可选字段 `"concealed": true` 跨设备传输（未协商该能力时不得发送，避免旧版对端落盘入历史）。敏感 Offer 仅限主通道内存传输（总大小 <=1 MiB，不走 Bulk 落盘），两端均不写入剪贴板历史数据库，接收端写入系统剪贴板时必须附带对应平台的隐藏/排除历史标记（macOS：`org.nspasteboard.ConcealedType` + `org.nspasteboard.TransientType`；Windows：`CanIncludeInClipboardHistory = 0` + `CanUploadToCloudClipboard = 0` + `ExcludeClipboardContentFromMonitorProcessing = 1`）。
 - `blob_id` 对应不可变格式快照；后续复制不修改旧内容。跨端规范化格式清单和 content_hash 算法在 schema 中固定，不对未物化内容伪造 hash。
 - BlobPull 先返回状态（OK/Expired/Unavailable/Denied/Cancelled）、长度和哈希，再发送字节。按实际请求者和当前会话授权；知道 blob_id 不等于有访问权。
 - 保留、GC、限时渲染、离线 UI、OCR 和本地文件引用转换详见 [ADR-005](ADR-005-clipboard-lazy-fetch-and-local-store.md)。禁止把源机器 file URL 直接发布成目标端可用文件。
@@ -189,7 +191,7 @@ macOS 复用已认证的主连接。启用麦克风共享且双方已协商 Audi
 
 ### 5.4 跨屏直接拖放
 
-仅同桌且已配对的键鼠会话使用 `fileDrag`（`1 << 31`），同时要求 `input`、`transfer`、`bulk`、`transferLink`。该能力独立于默认关闭的暂存抽屉。旧端未协商时保留本地拖放，常规键鼠跨屏和手动传输不变。仅左键按住并检测到系统拖放对象时尝试跨屏。拖动窗口和普通框选留在本机。单项纯文本或图片可转为临时文件，内容只取自本次拖放。
+仅同桌且已配对的键鼠会话使用 `fileDrag`（双方 Hello 扩展 `0x4644`，单字节值 2），同时要求 `input`、`transfer`、`bulk`、`transferLink`。为兼容合并前的测试版，仅在第 31 位和该版完整的 Hello 扩展序列均匹配时承认其直拖能力，此时禁用敏感剪贴板同步。该能力独立于默认关闭的暂存抽屉。旧端未协商时保留本地拖放，常规键鼠跨屏和手动传输不变。仅左键按住并检测到系统拖放对象时尝试跨屏。拖动窗口和普通框选留在本机。单项纯文本或图片可转为临时文件，内容只取自本次拖放。
 
 沿用 `DF2XFER1` 前缀，使用以下子类型。
 

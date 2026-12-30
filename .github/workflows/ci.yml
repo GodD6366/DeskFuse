@@ -53,7 +53,10 @@ jobs:
     needs: static
     # release.py accepts only the complete test job, never the daily build.
     name: ${{ needs.static.outputs.mode == 'full' && 'macOS arm64 checks' || 'macOS arm64 build' }}
-    if: github.event_name != 'pull_request'
+    # The beta bridge dispatches this workflow on the project branch after a push.
+    if: >-
+      (github.event_name != 'pull_request' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_dispatch' && github.repository == 'GodD6366/DeskFuse' && github.ref == 'refs/heads/beta')
     runs-on: [self-hosted, macOS, ARM64, deskfuse-macos, xcode-27]
     timeout-minutes: 90
     steps:
@@ -97,7 +100,9 @@ jobs:
   # Interop tests on macOS use the devhost, which excludes the Win32 host.
   windows-native:
     name: Windows native host build
-    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'interop'
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.mode == 'interop' &&
+      (github.ref == 'refs/heads/main' || (github.repository == 'GodD6366/DeskFuse' && github.ref == 'refs/heads/beta'))
     runs-on: [self-hosted, macOS, ARM64, deskfuse-macos, xcode-27]
     timeout-minutes: 60
     steps:

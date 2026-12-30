@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+ <defs>
+  <linearGradient id="rim" x2=".15" y2="1"><stop stop-color="#657380"/><stop offset=".15" stop-color="#273446"/><stop offset="1" stop-color="#0f1728"/></linearGradient>
+  <linearGradient id="stand"><stop stop-color="#647788"/><stop offset=".55" stop-color="#bccadc"/><stop offset="1" stop-color="#52647b"/></linearGradient>
+  <linearGradient id="sky" x2=".85" y2="1"><stop stop-color="#172763"/><stop offset=".54" stop-color="#4464cd"/><stop offset="1" stop-color="#93e2ef"/></linearGradient>
+ </defs>
+ <rect x="214" y="344" width="84" height="86" rx="8" fill="url(#stand)"/>
+ <rect x="138" y="422" width="236" height="16" rx="8" fill="url(#stand)"/>
+ <rect x="12" y="75" width="488" height="302" rx="21" fill="url(#rim)"/>
+ <rect x="26" y="90" width="460" height="257" rx="8" fill="url(#sky)"/>
+ <circle cx="342" cy="180" r="55" fill="#fff1c6"/>
+ <path d="M26 237L125 170L250 274L359 211L486 267V346H26Z" fill="#8ec9e7"/>
+ <path d="M26 274L156 218L291 305L416 214L486 249V346H26Z" fill="#417dd0"/>
+ <path d="M26 291L126 317L285 236L486 322V347H26Z" fill="#263d83"/>
+ <circle cx="469" cy="362" r="4" fill="#86f2d7"/>
+</svg>

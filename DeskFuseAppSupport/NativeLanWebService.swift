@@ -233,6 +233,15 @@ public enum LanWebNetworkDiscovery {
         ipv4Addresses(advertised: false)
     }
 
+    static func allows(_ address: IPv4Address, advertised: Bool = false) -> Bool {
+        let bytes = address.rawValue
+        switch (bytes[0], bytes[1]) {
+        case (10, _), (172, 16...31), (192, 168): return true
+        case (127, _): return !advertised
+        default: return false
+        }
+    }
+
     private static func ipv4Addresses(advertised: Bool) -> [LanWebInterfaceAddress] {
         var pointer: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&pointer) == 0, let head = pointer else { return [] }
@@ -271,7 +280,7 @@ public enum LanWebNetworkDiscovery {
                 buffer.baseAddress.map { String(cString: $0) } ?? ""
             }
             guard !ip.isEmpty, ip != "0.0.0.0", seenIPs.insert(ip).inserted else { continue }
-            if advertised, ip.hasPrefix("127.") || ip.hasPrefix("169.254.") { continue }
+            guard let address = IPv4Address(ip), allows(address, advertised: advertised) else { continue }
             found.append(LanWebInterfaceAddress(interfaceName: name, ipAddress: ip))
         }
 
@@ -571,6 +580,8 @@ public actor NativeLanWebServer {
 
     private func accept(_ connection: NWConnection, listener: NWListener) {
         guard self.listener === listener, let boundPort,
+              case .hostPort(.ipv4(let address), _) = connection.endpoint,
+              LanWebNetworkDiscovery.allows(address),
               activeConnections.count < Self.maximumConnections else {
             connection.cancel()
             return

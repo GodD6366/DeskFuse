@@ -50,6 +50,7 @@ class DistributionConfigTests(unittest.TestCase):
                     self.assertIn(f"    runs-on: {runs_on}\n", block)
                     self.assertIn('test "${{ runner.environment }}" = self-hosted', block)
                     if workflow == "ci":
+                        self.assertIn("github.ref == 'refs/heads/main'", block.split("runs-on:", 1)[0])
                         self.assertNotIn("github.event_name == 'pull_request'", block)
                         self.assertTrue(
                             "github.event_name != 'pull_request'" in block
@@ -126,17 +127,39 @@ class DistributionConfigTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.load()
 
-    def test_website_fallback_uses_release_descriptor_version(self):
-        (self.root / "release.json").write_text(json.dumps({"version": "0.4.5"}))
+    def write_cask(self, version):
+        casks = self.root / "Casks"
+        casks.mkdir(exist_ok=True)
+        (casks / "deskfuse.rb").write_text(f'cask "deskfuse" do\n  version "{version}"\nend\n')
+
+    def test_offline_feed_contains_only_releases_with_supported_installers(self):
+        root = Path(__file__).resolve().parents[2]
+        config = json.loads((root / "config/distribution.json").read_text())
+        installers = set(config["assets"].values())
+        feed = json.loads((root / "web/public/api/releases.json").read_text())
+        self.assertTrue(feed)
+        for release in feed:
+            with self.subTest(tag=release["tag_name"]):
+                self.assertTrue(any(asset["name"] in installers and asset["state"] == "uploaded"
+                                    for asset in release["assets"]))
+
+    def test_website_fallback_tracks_published_cask_during_release_preparation(self):
+        self.write_cask("0.4.5")
+        (self.root / "release.json").write_text(json.dumps({"version": "1.0.0"}))
+        self.assertEqual(MODULE["release_version"](self.root), "1.0.0")
 
         projection = MODULE["website_projection"](self.active, self.root)
 
         self.assertEqual(projection["fallback_release_tag"], "v0.4.5")
         self.assertFalse(projection["fallback_app_package"])
+        self.write_cask("1.0.0")
+        published = MODULE["website_projection"](self.active, self.root)
+        self.assertEqual(published["fallback_release_tag"], "v1.0.0")
+        self.assertTrue(published["fallback_app_package"])
 
     def test_versioned_app_package_starts_after_v080(self):
         for version, expected in (("0.8.0", False), ("0.8.1", True), ("0.9.0", True)):
-            (self.root / "release.json").write_text(json.dumps({"version": version}))
+            self.write_cask(version)
             with self.subTest(version=version):
                 self.assertEqual(
                     MODULE["website_projection"](self.active, self.root)["fallback_app_package"],
@@ -146,6 +169,9 @@ class DistributionConfigTests(unittest.TestCase):
     def test_website_fallback_rejects_invalid_release_version(self):
         for version in (None, "v0.4.5", "0.4", "0.4.5\noutput=bad"):
             (self.root / "release.json").write_text(json.dumps({"version": version}))
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                MODULE["release_version"](self.root)
+            self.write_cask(version)
             with self.subTest(version=version), self.assertRaises(ValueError):
                 MODULE["website_projection"](self.active, self.root)
 

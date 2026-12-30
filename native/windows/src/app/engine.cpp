@@ -44,7 +44,7 @@ constexpr std::uint32_t localCapabilities = capHeartbeat | capClipboard | capInp
                                             capInputEnvironment | capNetworkMembership |
                                             capClipboardCollections | capInputTrackpad | capInputMacAux |
                                             transferLinkCapabilities | capSharedShelf |
-                                            capSharedShelfSync | capFileDrag;
+                                            capSharedShelfSync | capClipboardConcealed;
 
 std::string sanitizeWallpaperId(const std::string& id) {
     std::string out;
@@ -148,7 +148,36 @@ Bytes screenActionFrame(const Binding& binding, ScreenAction kind, const Uuid& r
     return body;
 }
 
+const ControlHelloExtension fileDragHello{0x4644, {2}};
+const ControlHelloExtension concealedHello{0x4343, {1}};
+
+bool supportsFileDrag(const ControlHello& hello) {
+    const auto& extensions = hello.extensions;
+    if (std::find(extensions.begin(), extensions.end(), fileDragHello) != extensions.end()) return true;
+    // Only these exact pre-merge beta Hellos used bit 31 for the same drag payload.
+    if (!(hello.capabilities & capClipboardConcealed)) return false;
+    if (extensions == std::vector<ControlHelloExtension>{screenLinkHello, systemAudioHello, trendHello, groupPauseHello}) return true;
+    auto count = extensions.size();
+    if (count && extensions.back().type == 0x5244 && extensions.back().value.size() == 2) --count;
+    return (count == 3 || (count == 4 && extensions[3] == systemAudioHello)) &&
+           extensions[0] == trendHello && extensions[1] == screenLinkHello && extensions[2] == groupPauseHello;
+}
+
+std::uint32_t negotiatedCapabilities(const ControlHello& hello) {
+    auto result = localCapabilities & hello.capabilities;
+    // Old beta peers used bit 31 for drag. The original release had only the
+    // optional RDP port. Require explicit confirmation for extended peers.
+    if ((result & capClipboardConcealed) &&
+        std::find(hello.extensions.begin(), hello.extensions.end(), concealedHello) == hello.extensions.end() &&
+        !std::all_of(hello.extensions.begin(), hello.extensions.end(), [](const auto& ext) {
+            return ext.type == 0x5244 && ext.value.size() == 2;
+        })) result &= ~capClipboardConcealed;
+    return result;
+}
+
 void appendPlatformExtensions(ControlHello& hello, Platform& platform) {
+    hello.extensions.push_back(fileDragHello);
+    hello.extensions.push_back(concealedHello);
     hello.extensions.push_back(trendHello);
     hello.extensions.push_back(screenLinkHello);
     hello.extensions.push_back(groupPauseHello);
@@ -388,6 +417,7 @@ struct Engine::Link {
     bool shareTrend = false;
     RoundTripTrend localTrend, peerTrend;
     bool groupPauseAvailable = false;
+    bool fileDragNegotiated = false;
     std::uint64_t lastInputPresenceAt = 0;
     std::optional<std::string> sharedDeskSsid;
     bool screenLinkAvailable = false;
@@ -682,11 +712,13 @@ void Engine::run() {
         if (initialClip.hasSnapshot()) {
             const auto fp = fingerprintClipboard(initialClip.snapshot.formats);
             echoGuard_.recordLocalCommitted(fp, nowMs());
-            const auto serial = initialClip.snapshot.serial != 0
-                ? initialClip.snapshot.serial : clipboardSerialSeen_;
-            currentHistoryId_ = recordLocalHistoryWithDiagnostics(
-                initialClip.snapshot.formats, hex(fp.semanticHash), serial).value_or("");
-            currentHistorySerial_ = serial;
+            if (!initialClip.snapshot.isConcealed) {
+                const auto serial = initialClip.snapshot.serial != 0
+                    ? initialClip.snapshot.serial : clipboardSerialSeen_;
+                currentHistoryId_ = recordLocalHistoryWithDiagnostics(
+                    initialClip.snapshot.formats, hex(fp.semanticHash), serial).value_or("");
+                currentHistorySerial_ = serial;
+            }
         } else if (initialClip.status == ClipboardReadStatus::openFailed) {
             clipboardRetrySerial_ = clipboardSerialSeen_;
             clipboardRetryAttempts_ = 1;
@@ -3831,6 +3863,8 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
 #endif
         link.trendAvailable = (hello.capabilities & capInput) &&
             std::find(hello.extensions.begin(), hello.extensions.end(), trendHello) != hello.extensions.end();
+        const auto capabilities = negotiatedCapabilities(hello);
+        link.fileDragNegotiated = supportsFileDrag(hello);
         link.groupPauseAvailable = (hello.capabilities & capInput) && (hello.capabilities & capInputEnvironment) &&
             std::find(hello.extensions.begin(), hello.extensions.end(), groupPauseHello) != hello.extensions.end();
         link.screenLinkAvailable = (hello.capabilities & capInput) &&
@@ -3838,14 +3872,14 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
         if (link.mux.isInitiator()) {
             if (hello.initiator || hello.device != config_.peer || hello.version != 2 ||
                 hello.binding != mainBinding_ || (hello.required & ~hello.capabilities) != 0 ||
-                (hello.required & capHeartbeat) == 0 || (hello.required & ~localCapabilities) != 0) {
+                (hello.required & capHeartbeat) == 0 || (hello.required & ~capabilities) != 0) {
                 appendLog("主会话握手不匹配", "WARN", "network");
                 link.failed = true;
                 onLinkFailure(link);
                 return;
             }
             mainHelloReceived_ = true;
-            mainCapabilities_ = localCapabilities & hello.capabilities;
+            mainCapabilities_ = capabilities;
             mainPeerReceiveMaximum_ = hello.receiveMaximum;
             if (!mainReadySent_) {
                 sendControl(encodeControlReady(mainBinding_, true));
@@ -3854,7 +3888,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
         } else {
             if (!hello.initiator || hello.device != config_.peer || hello.version != 2 ||
                 (hello.required & ~hello.capabilities) != 0 ||
-                (hello.required & capHeartbeat) == 0 || (hello.required & ~localCapabilities) != 0) {
+                (hello.required & capHeartbeat) == 0 || (hello.required & ~capabilities) != 0) {
                 appendLog("入站主会话握手不匹配", "WARN", "network");
                 link.failed = true;
                 onLinkFailure(link);
@@ -3862,7 +3896,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
             }
             mainBinding_ = hello.binding;
             mainHelloReceived_ = true;
-            mainCapabilities_ = localCapabilities & hello.capabilities;
+            mainCapabilities_ = capabilities;
             mainPeerReceiveMaximum_ = hello.receiveMaximum;
             ControlHello reply;
             reply.device = identity_->deviceId;
@@ -4681,7 +4715,7 @@ void Engine::announceClipboardFiles() {
 }
 
 bool Engine::fileDragAllowed() const {
-    return !sessionLocked_ && !config_.inputEmergencyPaused && transferLinkNegotiated() && (mainCapabilities_ & capFileDrag) &&
+    return !sessionLocked_ && !config_.inputEmergencyPaused && transferLinkNegotiated() && mainLink_ && mainLink_->fileDragNegotiated &&
            (mainCapabilities_ & capInput) && roleMachine_.peerIsSameDesk() &&
            roleMachine_.peerLocality() != PeerLinkLocality::remoteTunnel;
 }
@@ -5019,27 +5053,36 @@ void Engine::clipboardTick(std::uint64_t now) {
                             appendLog("检测到外部剪贴板工具循环回写，已自动阻断重复同步");
                         } else if (!decision.ignore) {
                             echoGuard_.recordLocalCommitted(fp, now);
-                            const auto recordedId =
-                                recordLocalHistoryWithDiagnostics(readResult.snapshot.formats,
-                                                                  hex(fp.semanticHash),
-                                                                  effectiveSerial);
-                            currentHistorySerial_ = effectiveSerial;
-                            currentHistoryId_ = recordedId.value_or("");
-                            if (recordedId) {
-                                std::string summary = readResult.captureSummary;
-                                if (summary.empty()) {
-                                    std::size_t totalBytes = 0;
-                                    for (const auto& [_, bytes] : readResult.snapshot.formats) {
-                                        totalBytes += bytes.size();
-                                    }
-                                    summary = "格式=" + joinTypes(readResult.snapshot.formats) +
-                                              " (" + std::to_string(totalBytes) + " bytes)";
+                            if (readResult.snapshot.isConcealed) {
+                                currentHistorySerial_ = 0;
+                                currentHistoryId_.clear();
+                                appendLog("检测到敏感剪贴板内容，已跳过历史记录", "INFO", "clipboard");
+                                if (config_.clipboardEnabled && anyClipboardPeerReady()) {
+                                    sendLocalClipboard(readResult.snapshot.formats, fp, false, true);
                                 }
-                                appendLog("剪贴板已入库（serial=" +
-                                          std::to_string(effectiveSerial) + "，" + summary + "）");
-                            }
-                            if (config_.clipboardEnabled && anyClipboardPeerReady()) {
-                                sendLocalClipboard(readResult.snapshot.formats, fp, false);
+                            } else {
+                                const auto recordedId =
+                                    recordLocalHistoryWithDiagnostics(readResult.snapshot.formats,
+                                                                      hex(fp.semanticHash),
+                                                                      effectiveSerial);
+                                currentHistorySerial_ = effectiveSerial;
+                                currentHistoryId_ = recordedId.value_or("");
+                                if (recordedId) {
+                                    std::string summary = readResult.captureSummary;
+                                    if (summary.empty()) {
+                                        std::size_t totalBytes = 0;
+                                        for (const auto& [_, bytes] : readResult.snapshot.formats) {
+                                            totalBytes += bytes.size();
+                                        }
+                                        summary = "格式=" + joinTypes(readResult.snapshot.formats) +
+                                                  " (" + std::to_string(totalBytes) + " bytes)";
+                                    }
+                                    appendLog("剪贴板已入库（serial=" +
+                                              std::to_string(effectiveSerial) + "，" + summary + "）");
+                                }
+                                if (config_.clipboardEnabled && anyClipboardPeerReady()) {
+                                    sendLocalClipboard(readResult.snapshot.formats, fp, false, false);
+                                }
                             }
                             }
                         }
@@ -5083,7 +5126,8 @@ void Engine::clipboardTick(std::uint64_t now) {
 }
 
 void Engine::sendLocalClipboard(const std::map<std::string, Bytes>& formats,
-                                const ClipboardFingerprint& fingerprint, bool force) {
+                                const ClipboardFingerprint& fingerprint, bool force,
+                                bool concealed) {
     if (!config_.clipboardEnabled || !identity_) return;
     // Automatic broadcasts only originate from a genuine local copy. A
     // receiver's clipboard echo must never be forwarded to another peer.
@@ -5092,10 +5136,12 @@ void Engine::sendLocalClipboard(const std::map<std::string, Bytes>& formats,
         return;
     }
     const bool primaryReady =
-        mainActive_ && mainLink_ && (mainCapabilities_ & capClipboard) != 0 && canSendClipboard(config_.peer);
+        mainActive_ && mainLink_ && (mainCapabilities_ & capClipboard) != 0 && canSendClipboard(config_.peer) &&
+        (!concealed || (mainCapabilities_ & capClipboardConcealed) != 0);
     bool meshReady = false;
     for (const auto& [_, s] : meshSessions_) {
-        if (s.active && s.link && (s.capabilities & capClipboard) != 0 && canSendClipboard(s.peerId)) {
+        if (s.active && s.link && (s.capabilities & capClipboard) != 0 && canSendClipboard(s.peerId) &&
+            (!concealed || (s.capabilities & capClipboardConcealed) != 0)) {
             meshReady = true;
             break;
         }
@@ -5121,6 +5167,10 @@ void Engine::sendLocalClipboard(const std::map<std::string, Bytes>& formats,
     }
     if (usable.empty()) return;
     const bool large = total > clipboardMainBlobMaximum;
+    if (concealed && large) {
+        appendLog("敏感剪贴板超过内存同步上限，已跳过同步", "WARN", "clipboard");
+        return;
+    }
     if (total > kClipboardHistoryMaxBlobBytes || (large && (!primaryReady || !transferLinkNegotiated()))) {
         clipboardNotice("剪贴板超过同步上限或当前连接不支持大内容（" + formatByteSizeMiB(total) + "）");
         return;
@@ -5129,7 +5179,8 @@ void Engine::sendLocalClipboard(const std::map<std::string, Bytes>& formats,
         ClipboardOffer offer;
         offer.entryId = randomUuid();
         offer.source = identity_->deviceId;
-        offer.retentionMilliseconds = 600000;
+        offer.retentionMilliseconds = concealed ? 60000 : 600000;
+        offer.concealed = concealed;
         std::map<Uuid, Bytes> blobs;
         for (auto& [type, bytes] : usable) {
             ClipboardRepresentation representation;
@@ -5170,11 +5221,14 @@ void Engine::sendLocalClipboard(const std::map<std::string, Bytes>& formats,
         }
         for (auto& [_, s] : meshSessions_) {
             if (!s.active || !s.link || (s.capabilities & capClipboard) == 0) continue;
+            if (concealed && (s.capabilities & capClipboardConcealed) == 0) continue;
             if (!large && sendMeshClipboardOffer(s, usable, offer, blobs, force)) {
                 sentAny = true;
             }
         }
-        if (sentAny) appendLog("已发送剪贴板: " + joinTypes(usable));
+        if (sentAny) {
+            appendLog(concealed ? "已发送敏感剪贴板" : ("已发送剪贴板: " + joinTypes(usable)));
+        }
     } catch (const std::exception&) {
         appendLog("发送剪贴板失败", "ERROR", "clipboard");
     }
@@ -5304,13 +5358,16 @@ void Engine::receiveClipboard(const ClipboardMessage& message) {
             const bool large = total > clipboardMainBlobMaximum;
             const auto bulkCount = std::count_if(offer.representations.begin(), offer.representations.end(),
                                                  [](const auto& r) { return !r.hasInline; });
-            if (!supported || total > kClipboardHistoryMaxBlobBytes || (large && (!transferLinkNegotiated() || bulkCount > 4))) {
+            const bool concealedDisallowed =
+                offer.concealed && ((mainCapabilities_ & capClipboardConcealed) == 0 || large);
+            if (!supported || concealedDisallowed || total > kClipboardHistoryMaxBlobBytes ||
+                (large && (!transferLinkNegotiated() || bulkCount > 4))) {
                 ClipboardMessage receipt;
                 receipt.kind = ClipboardKind::receipt;
                 receipt.offerId = offer.entryId;
                 receipt.status = ClipboardStatus::unavailable;
                 sendControl(encodeControlClipboard(mainBinding_, encodeClipboardMessage(receipt)));
-                clipboardNotice("对端剪贴板格式或大小不受支持");
+                if (!offer.concealed) clipboardNotice("对端剪贴板格式或大小不受支持");
                 return;
             }
             ClipboardMessage receipt;
@@ -5490,10 +5547,11 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
             }
             return;
         }
-        // Always persist a completed remote transfer into history even if the
-        // local clipboard changed meanwhile (aligned with macOS commit 6cbd3bf).
+        // Always persist a completed non-concealed remote transfer into history
+        // even if the local clipboard changed meanwhile (aligned with macOS commit 6cbd3bf).
+        // Concealed payloads (e.g. password managers) must never enter history.
         std::optional<std::string> recordedId;
-        {
+        if (!job.offer.concealed) {
             std::lock_guard lock(historyMutex_);
             recordedId = history_.record(job.downloaded, sourceName, true, epochMs(),
                                          hex(incomingFp.semanticHash),
@@ -5503,15 +5561,25 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
         const auto currentSerial = platform_.clipboardSerial();
         if (job.baseLocalSerial != 0 && currentSerial != job.baseLocalSerial &&
             currentSerial != clipboardAppliedSerial_) {
-            appendLog(std::string("远端剪贴板传输完成。你刚复制的内容已保留。") +
-                      (recordedId ? "这份内容可在剪贴板历史中取用。"
-                                  : "无法保存到剪贴板历史，请让对方重新复制。"),
-                      recordedId ? "INFO" : "ERROR", "clipboard");
+            if (job.offer.concealed) {
+                appendLog("远端敏感剪贴板传输完成，但本机已有新复制，已保留当前剪贴板且未记录历史",
+                          "INFO", "clipboard");
+            } else {
+                appendLog(std::string("远端剪贴板传输完成。你刚复制的内容已保留。") +
+                          (recordedId ? "这份内容可在剪贴板历史中取用。"
+                                      : "无法保存到剪贴板历史，请让对方重新复制。"),
+                          recordedId ? "INFO" : "ERROR", "clipboard");
+            }
             return;
         }
-        if (platform_.writeClipboard(job.downloaded)) {
-            currentHistorySerial_ = platform_.clipboardSerial();
-            currentHistoryId_ = recordedId.value_or("");
+        if (platform_.writeClipboard(job.downloaded, job.offer.concealed)) {
+            if (job.offer.concealed) {
+                currentHistorySerial_ = 0;
+                currentHistoryId_.clear();
+            } else {
+                currentHistorySerial_ = platform_.clipboardSerial();
+                currentHistoryId_ = recordedId.value_or("");
+            }
             ClipboardFingerprint readBackFp;
             if (auto rb = platform_.readClipboard(); rb.hasSnapshot()) {
                 readBackFp = fingerprintClipboard(rb.snapshot.formats);
@@ -5528,13 +5596,21 @@ void Engine::applyIncomingClipboard(IncomingClip& job) {
             clipboardSerialSeen_ = clipboardAppliedSerial_;
             resetClipboardRetry();
             clipboardSuppressedUntil_ = nowMs() + 1000;
-            appendLog("已应用到本机剪贴板: " + joinTypes(job.downloaded) +
-                      (recordedId ? "" : "（无法保存到剪贴板历史）"),
-                      recordedId ? "INFO" : "ERROR", "clipboard");
+            if (job.offer.concealed) {
+                appendLog("已应用敏感剪贴板到本机（未记录历史）", "INFO", "clipboard");
+            } else {
+                appendLog("已应用到本机剪贴板: " + joinTypes(job.downloaded) +
+                          (recordedId ? "" : "（无法保存到剪贴板历史）"),
+                          recordedId ? "INFO" : "ERROR", "clipboard");
+            }
         } else {
-            appendLog(recordedId ? "写入本机剪贴板失败，内容可在剪贴板历史中取用"
-                                 : "写入本机剪贴板失败，内容也无法保存到历史，请让对方重新复制",
-                      "ERROR", "clipboard");
+            if (job.offer.concealed) {
+                appendLog("写入敏感剪贴板失败", "ERROR", "clipboard");
+            } else {
+                appendLog(recordedId ? "写入本机剪贴板失败，内容可在剪贴板历史中取用"
+                                     : "写入本机剪贴板失败，内容也无法保存到历史，请让对方重新复制",
+                          "ERROR", "clipboard");
+            }
         }
     } catch (const std::exception&) {
         appendLog("应用剪贴板失败", "ERROR", "clipboard");
@@ -7062,6 +7138,7 @@ bool Engine::sendMeshClipboardOffer(MeshPeerSession& session,
                                     const ClipboardOffer& baseOffer,
                                     const std::map<Uuid, Bytes>& blobs, bool force) {
     if (!session.active || !session.link || (session.capabilities & capClipboard) == 0 || !canSendClipboard(session.peerId)) return false;
+    if (baseOffer.concealed && (session.capabilities & capClipboardConcealed) == 0) return false;
     if (!force && !session.lastOfferedHash.empty() &&
         baseOffer.contentHash == session.lastOfferedHash) {
         return false;
@@ -7117,7 +7194,9 @@ void Engine::receiveMeshClipboard(MeshPeerSession& session, const ClipboardMessa
                 if (!supportedClipboardType(r.type)) supported = false;
                 total += r.byteCount;
             }
-            if (!supported || total > clipboardMainBlobMaximum) {
+            const bool concealedDisallowed =
+                offer.concealed && (session.capabilities & capClipboardConcealed) == 0;
+            if (!supported || concealedDisallowed || total > clipboardMainBlobMaximum) {
                 ClipboardMessage receipt;
                 receipt.kind = ClipboardKind::receipt;
                 receipt.offerId = offer.entryId;
@@ -8051,6 +8130,8 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
 #endif
         link.trendAvailable = (hello.capabilities & capInput) &&
             std::find(hello.extensions.begin(), hello.extensions.end(), trendHello) != hello.extensions.end();
+        const auto capabilities = negotiatedCapabilities(hello);
+        link.fileDragNegotiated = supportsFileDrag(hello);
         link.groupPauseAvailable = (hello.capabilities & capInput) && (hello.capabilities & capInputEnvironment) &&
             std::find(hello.extensions.begin(), hello.extensions.end(), groupPauseHello) != hello.extensions.end();
         link.screenLinkAvailable = (hello.capabilities & capInput) &&
@@ -8058,13 +8139,13 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
         if (link.mux.isInitiator()) {
             if (hello.initiator || hello.device != session.peerId || hello.version != 2 ||
                 hello.binding != session.binding || (hello.required & ~hello.capabilities) != 0 ||
-                (hello.required & capHeartbeat) == 0 || (hello.required & ~localCapabilities) != 0) {
+                (hello.required & capHeartbeat) == 0 || (hello.required & ~capabilities) != 0) {
                 link.failed = true;
                 onLinkFailure(link);
                 return;
             }
             session.helloReceived = true;
-            session.capabilities = localCapabilities & hello.capabilities;
+            session.capabilities = capabilities;
             session.peerReceiveMaximum = hello.receiveMaximum;
             if (!session.readySent) {
                 sendControlOnLink(link, encodeControlReady(session.binding, true));
@@ -8073,14 +8154,14 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
         } else {
             if (!hello.initiator || hello.device != session.peerId || hello.version != 2 ||
                 (hello.required & ~hello.capabilities) != 0 ||
-                (hello.required & capHeartbeat) == 0 || (hello.required & ~localCapabilities) != 0) {
+                (hello.required & capHeartbeat) == 0 || (hello.required & ~capabilities) != 0) {
                 link.failed = true;
                 onLinkFailure(link);
                 return;
             }
             session.binding = hello.binding;
             session.helloReceived = true;
-            session.capabilities = localCapabilities & hello.capabilities;
+            session.capabilities = capabilities;
             session.peerReceiveMaximum = hello.receiveMaximum;
             ControlHello reply;
             reply.device = identity_->deviceId;

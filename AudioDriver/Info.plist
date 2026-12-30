@@ -43,7 +43,7 @@
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>NSHumanReadableCopyright</key>
-	<string>Copyright © 2026 DeskFuse. All rights reserved.</string>
+	<string>Copyright © 2026 DeskFuse.</string>
 	<key>NSPrincipalClass</key>
 	<string></string>
 	<key>sandboxSafe</key>

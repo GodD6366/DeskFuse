@@ -162,6 +162,7 @@ public final class NativeMainNode {
     /// This is not a physical input delivery or one-way latency measurement.
     public var controlRoundTripMilliseconds: UInt64? { socket?.roundTripMilliseconds }
     public var clipboardAvailable: Bool { businessActive && socket?.clipboardAvailable == true }
+    public var clipboardConcealedAvailable: Bool { businessActive && socket?.clipboardConcealedAvailable == true }
     public var fileTransferAvailable: Bool { businessActive && socket?.fileTransferAvailable == true }
     public var sharedShelfAvailable: Bool { businessActive && socket?.sharedShelfAvailable == true }
     public var sharedShelfSyncAvailable: Bool { businessActive && socket?.sharedShelfSyncAvailable == true }
@@ -274,8 +275,7 @@ public final class NativeMainNode {
         // bit still falls back to the Bulk socket.
         var normalized = options
         if normalized.capabilities.contains([.transfer, .bulk]) {
-            var capabilities = normalized.capabilities.union([.dataStreams, .largeTransferChunks, .transferLink])
-            if capabilities.contains(.input) { capabilities.insert(.fileDrag) }
+            let capabilities = normalized.capabilities.union([.dataStreams, .largeTransferChunks, .transferLink])
             normalized = ControlSessionOptions(capabilities: capabilities,
                                                required: normalized.required,
                                                receiveMaximum: normalized.receiveMaximum)

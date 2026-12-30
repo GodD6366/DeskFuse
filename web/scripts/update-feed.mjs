@@ -282,6 +282,7 @@ export async function stagePublicWithFeed({
 } = {}) {
   await rm(stagedPublicDir, { recursive: true, force: true })
   await cp(publicSourceDir, stagedPublicDir, { recursive: true })
+  await cp(resolve(webRoot, '..', 'LICENSE'), join(stagedPublicDir, 'LICENSE.txt'))
   if (!skipRemote) {
     await refreshFeedInRoot(stagedPublicDir)
   }

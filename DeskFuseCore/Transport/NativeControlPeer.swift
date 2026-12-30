@@ -79,6 +79,7 @@ public final class NativeControlPeer {
         session?.requestFastProbing(interval: interval, until: now + duration)
     }
     public var clipboardAvailable: Bool { isActive && session?.negotiated.contains(.clipboard) == true }
+    public var clipboardConcealedAvailable: Bool { isActive && session?.negotiated.contains([.clipboard, .clipboardConcealed]) == true }
     public var fileTransferAvailable: Bool { isActive && session?.negotiated.contains([.transfer, .bulk]) == true }
     public var sharedShelfAvailable: Bool { isActive && session?.negotiated.contains([.transfer, .bulk, .sharedShelf]) == true }
     public var sharedShelfSyncAvailable: Bool { isActive && session?.negotiated.contains([.transfer, .bulk, .sharedShelf, .sharedShelfSync]) == true }
@@ -117,7 +118,7 @@ public final class NativeControlPeer {
         dataStreamsAvailable && session?.negotiated.contains(.largeTransferChunks) == true
     }
     public var fileDragAvailable: Bool {
-        isActive && session?.negotiated.contains(ControlCapabilities.fileDragRequirements) == true
+        isActive && session?.fileDragNegotiated == true
     }
     /// QUIC/TCP stream creation is pinned to the connection initiator. The
     /// file layer uses this to choose which role opens a per-file stream.

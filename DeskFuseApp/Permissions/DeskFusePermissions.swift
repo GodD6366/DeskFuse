@@ -628,10 +628,9 @@ enum PermissionOnboardingPolicy {
         completed: Bool,
         snapshot: DeskFusePermissionSnapshot,
         isHeadlessCheck: Bool,
-        migrationBlocking: Bool,
         hasStartupError: Bool
     ) -> Bool {
-        guard !isHeadlessCheck, !migrationBlocking, !hasStartupError else { return false }
+        guard !isHeadlessCheck, !hasStartupError else { return false }
         guard !completed else { return false }
         return !snapshot.missingCorePermissions.isEmpty
     }
@@ -640,10 +639,9 @@ enum PermissionOnboardingPolicy {
         completed: Bool,
         snapshot: DeskFusePermissionSnapshot,
         isHeadlessCheck: Bool,
-        migrationBlocking: Bool,
         hasStartupError: Bool
     ) -> Bool {
-        guard !isHeadlessCheck, !migrationBlocking, !hasStartupError else { return false }
+        guard !isHeadlessCheck, !hasStartupError else { return false }
         guard !completed else { return false }
         return snapshot.missingCorePermissions.isEmpty
     }

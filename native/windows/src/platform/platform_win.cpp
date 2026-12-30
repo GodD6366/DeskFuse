@@ -734,9 +734,11 @@ class Win32Platform final : public Platform {
         rtfFormat_ = RegisterClipboardFormatW(L"Rich Text Format");
         pngFormat_ = RegisterClipboardFormatW(L"PNG");
         deskfuseOriginFormat_ = RegisterClipboardFormatW(L"cc.godd.deskfuse.origin");
+        canIncludeHistoryFormat_ = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
         canUploadCloudFormat_ = RegisterClipboardFormatW(L"CanUploadToCloudClipboard");
         excludeMonitorFormat_ =
             RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");
+        clipboardViewerIgnoreFormat_ = RegisterClipboardFormatW(L"Clipboard Viewer Ignore");
         std::error_code ec;
         std::filesystem::create_directories(std::filesystem::path(utf8ToWide(dataDirectory_)), ec);
         logPath_ = dataDirectory_ + "/deskfuse.log";
@@ -997,8 +999,27 @@ class Win32Platform final : public Platform {
             GlobalUnlock(handle);
             return out;
         };
-        // A regular file copy can also expose text or a preview bitmap.
-        if (includeFiles && IsClipboardFormatAvailable(CF_HDROP)) {
+        // Detect password manager / concealed clipboard markers before reading payloads.
+        auto isZeroDwordFormat = [&](UINT format) -> bool {
+            if (format == 0 || !IsClipboardFormatAvailable(format)) return false;
+            const auto data = readHandle(format, 64);
+            if (data.getDataFailed || data.lockFailed) return true;
+            if (data.bytes.size() >= sizeof(std::uint32_t)) {
+                return loadLE32(data.bytes.data()) == 0;
+            }
+            return true;
+        };
+        const bool excludedByHistory = isZeroDwordFormat(canIncludeHistoryFormat_);
+        const bool excludedByMonitor =
+            !snapshot.isOwnPublication && excludeMonitorFormat_ != 0 &&
+            IsClipboardFormatAvailable(excludeMonitorFormat_) != FALSE;
+        const bool excludedByViewerIgnore =
+            clipboardViewerIgnoreFormat_ != 0 &&
+            IsClipboardFormatAvailable(clipboardViewerIgnoreFormat_) != FALSE;
+        snapshot.isConcealed = excludedByHistory || excludedByMonitor || excludedByViewerIgnore;
+        // A file copy can also expose text or a preview bitmap. Never broadcast those
+        // instead of the original files when file sync is active.
+        if (includeFiles && !snapshot.isConcealed && IsClipboardFormatAvailable(CF_HDROP)) {
             if (snapshot.isOwnPublication) return result;
             const auto effect = readHandle(RegisterClipboardFormatW(L"Preferred DropEffect"), 64);
             if (effect.bytes.size() >= sizeof(DWORD) && (loadLE32(effect.bytes.data()) & DROPEFFECT_MOVE)) return result;
@@ -1262,14 +1283,19 @@ class Win32Platform final : public Platform {
             drop.insert(drop.end(), bytes, bytes + (path.native().size() + 1) * sizeof(wchar_t));
         }
         drop.resize(drop.size() + sizeof(wchar_t));
-        return publishClipboard({}, &drop, serial);
+        return publishClipboard({}, &drop, serial, false);
     }
 
     bool writeClipboard(const std::map<std::string, Bytes>& formats) override {
-        return publishClipboard(formats, nullptr, 0);
+        return publishClipboard(formats, nullptr, 0, false);
     }
 
-    bool publishClipboard(const std::map<std::string, Bytes>& formats, const Bytes* drop, std::uint64_t serial) {
+    bool writeClipboard(const std::map<std::string, Bytes>& formats, bool concealed) override {
+        return publishClipboard(formats, nullptr, 0, concealed);
+    }
+
+    bool publishClipboard(const std::map<std::string, Bytes>& formats, const Bytes* drop,
+                          std::uint64_t serial, bool concealed) {
         if (!openClipboard()) return false;
         if (drop && clipboardSerial() != serial) { CloseClipboard(); return false; }
         if (!EmptyClipboard()) {
@@ -1348,6 +1374,12 @@ class Win32Platform final : public Platform {
         }
         if (wrote) {
             if (!drop && deskfuseOriginFormat_) setBytes(deskfuseOriginFormat_, Bytes{'1'});
+            if (concealed && canIncludeHistoryFormat_) {
+                const std::uint32_t zero = 0;
+                Bytes flag(sizeof(zero));
+                std::memcpy(flag.data(), &zero, sizeof(zero));
+                setBytes(canIncludeHistoryFormat_, flag);
+            }
             if (canUploadCloudFormat_) {
                 const std::uint32_t zero = 0;
                 Bytes flag(sizeof(zero));
@@ -1869,8 +1901,10 @@ class Win32Platform final : public Platform {
     UINT rtfFormat_ = 0;
     UINT pngFormat_ = 0;
     UINT deskfuseOriginFormat_ = 0;
+    UINT canIncludeHistoryFormat_ = 0;
     UINT canUploadCloudFormat_ = 0;
     UINT excludeMonitorFormat_ = 0;
+    UINT clipboardViewerIgnoreFormat_ = 0;
     std::set<std::uint16_t> pressedKeys_;
     std::set<std::uint8_t> pressedButtons_;
     RemotePointerAxis pointerX_;

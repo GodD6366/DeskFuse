@@ -5,7 +5,7 @@ import Foundation
 import Network
 import Testing
 
-@Suite("Native updater: v1 upgrade self-test, GitHub fallback, helper rollback, and LAN peer transfer")
+@Suite("Native updater: upgrade self-test, GitHub fallback, helper rollback, and LAN peer transfer")
 struct NativeUpdaterIntegrationTests {
     private static func makeTempDir(_ label: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
@@ -60,25 +60,25 @@ struct NativeUpdaterIntegrationTests {
 
     private final class BundleAnchor {}
 
-    @Test func v1UpgradeSelfTestAcknowledgesExactRawStatusAndRejectsMismatches() throws {
-        let temp = try Self.makeTempDir("v1-selftest")
+    @Test func upgradeSelfTestAcknowledgesExactRawStatusAndRejectsMismatches() throws {
+        let temp = try Self.makeTempDir("update-selftest")
         defer { try? FileManager.default.removeItem(at: temp) }
 
-        let v1Root = temp.appendingPathComponent("v1-updates", isDirectory: true)
-        let v2Root = temp.appendingPathComponent("v2-updates", isDirectory: true)
+        let updateRoot = temp.appendingPathComponent("updates", isDirectory: true)
+        let otherRoot = temp.appendingPathComponent("other-updates", isDirectory: true)
         let txID = UUID().uuidString.lowercased()
         let releaseID = UUID().uuidString.lowercased()
         let release = ReleaseVersion(version: "0.9.0", buildNumber: 400, releaseID: releaseID)
         let bundle = temp.appendingPathComponent("DeskFuse.app", isDirectory: true)
         try Self.makeMockAppBundle(at: bundle, release: release, channel: .github)
 
-        let stage = v1Root.appendingPathComponent("install-\(txID)", isDirectory: true)
+        let stage = updateRoot.appendingPathComponent("install-\(txID)", isDirectory: true)
         try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: true)
         try Data("designated => identifier \"com.deskfuse.app\"\n".utf8)
             .write(to: stage.appendingPathComponent("requirement.txt"))
 
-        // Exact v1 Rust `InstallJournal` JSON with snake_case `UpdatePhase` ("staged").
-        let v1JournalJSON = """
+        // Exact `InstallJournal` JSON with snake_case `UpdatePhase` ("staged").
+        let journalJSON = """
         {
           "status": {
             "transaction_id": "\(txID)",
@@ -105,26 +105,26 @@ struct NativeUpdaterIntegrationTests {
           "failure": null
         }
         """
-        try Data(v1JournalJSON.utf8).write(to: v1Root.appendingPathComponent("install.json"))
+        try Data(journalJSON.utf8).write(to: updateRoot.appendingPathComponent("install.json"))
 
         // Wrong transaction ID must fail without writing self-test.json.
         let wrongTx = NativeUpdateInstaller.handleSelfTestIfRequested(
             arguments: ["deskfuse-app", "--update-self-test", UUID().uuidString.lowercased()],
             bundleOverride: bundle,
-            rootsOverride: [v1Root, v2Root],
+            rootsOverride: [updateRoot, otherRoot],
             skipCodesignForTesting: true
         )
         if case .failed = wrongTx {} else { Issue.record("Expected failure for mismatched transaction ID") }
         #expect(!FileManager.default.fileExists(atPath: stage.appendingPathComponent("self-test.json").path))
 
-        // Valid self-test acknowledges and preserves v1's exact snake_case phase ("staged").
+        // Valid self-test acknowledges and preserves the exact snake_case phase ("staged").
         let outcome = NativeUpdateInstaller.handleSelfTestIfRequested(
             arguments: ["deskfuse-app", "--update-self-test", txID],
             bundleOverride: bundle,
-            rootsOverride: [v1Root, v2Root],
+            rootsOverride: [updateRoot, otherRoot],
             skipCodesignForTesting: true
         )
-        #expect(outcome == .acknowledged(transactionID: txID, updateRoot: v1Root))
+        #expect(outcome == .acknowledged(transactionID: txID, updateRoot: updateRoot))
 
         let ackData = try Data(contentsOf: stage.appendingPathComponent("self-test.json"))
         let ackStatus = try JSONDecoder().decode(UpdateTransactionStatus.self, from: ackData)

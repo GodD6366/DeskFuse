@@ -38,14 +38,14 @@ vendored. They are not reachable from this bridge.
 
 ## Build contract
 
-`native/macos/COpus/df_opus.c` is compiled by SwiftPM together with the sources
+`COpus/df_opus.c` is compiled by SwiftPM together with the sources
 above, using:
 
 ```text
 -DOPUS_BUILD -DFLOAT -DVAR_ARRAYS -DPACKAGE_VERSION="1.5.2" -DHAVE_LRINT -DHAVE_LRINTF -DHAVE_ALLOCA_H
 ```
 
-`native/macos/COpus/vendor` is a relative symlink to this directory. SwiftPM
+`COpus/vendor` is a relative symlink to `third-party/opus/opus-1.5.2`. SwiftPM
 requires target sources to live inside the package root; the symlink keeps the
 upstream tree at the documented third-party path without copying it twice.
 

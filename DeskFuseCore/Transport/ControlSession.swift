@@ -45,6 +45,19 @@ public struct ControlSession: Sendable {
     public static let pongMilliseconds: UInt64 = 3_000
     public private(set) var binding: ControlBinding?
     public private(set) var windowsRdpPort: UInt16?
+    static let fileDragHello = ControlHelloExtension(type: 0x4644, value: Data([2]))
+    static let concealedHello = ControlHelloExtension(type: 0x4343, value: Data([1]))
+    private(set) var fileDragNegotiated = false
+
+    /// Only these exact pre-merge beta Hellos used bit 31 for the same drag payload.
+    private static func legacyDragHello(_ extensions: [ControlHelloExtension]) -> Bool {
+        if extensions == [PeerScreenAction.hello, soundHello, rttHello, groupPauseHello] { return true }
+        let windows = [rttHello, PeerScreenAction.hello, groupPauseHello]
+        let base = extensions.last.map { $0.type == 0x5244 && $0.value.count == 2 } == true
+            ? extensions.dropLast() : extensions[...]
+        return base.elementsEqual(windows) || base.elementsEqual(windows + [soundHello])
+    }
+
     static let groupPauseHello = ControlHelloExtension(type: 0x4750, value: Data([1]))
     static let groupPauseTag: UInt8 = 0x24
     private(set) var groupPauseNegotiated = false
@@ -130,6 +143,18 @@ public struct ControlSession: Sendable {
                     remote.capabilities.contains(.input) && remote.extensions.contains(PeerScreenAction.hello)
                 binding = remote.binding
                 negotiated = options.capabilities.intersection(remote.capabilities)
+                fileDragNegotiated = negotiated.contains(.fileDragRequirements) &&
+                    (remote.extensions.contains(Self.fileDragHello) ||
+                     (negotiated.contains(.clipboardConcealed) && Self.legacyDragHello(remote.extensions)))
+                // The first beta used bit 31 for drag. The released clipboard protocol
+                // predates these extensions and advertises at most the Windows RDP port.
+                if negotiated.contains(.clipboardConcealed), !remote.extensions.contains(Self.concealedHello),
+                   !remote.extensions.allSatisfy({ $0.type == 0x5244 && $0.value.count == 2 }) {
+                    negotiated.remove(.clipboardConcealed)
+                    guard !options.required.union(remote.required).contains(.clipboardConcealed) else {
+                        throw ControlProtocolError.incompatible
+                    }
+                }
                 sendMaximum = remote.receiveMaximum
                 helloReceived = true
                 readiness = try SessionReadiness(peer: peer, localTrust: trust, sessionID: remote.binding.sessionID, generation: remote.binding.generation)
@@ -163,6 +188,9 @@ public struct ControlSession: Sendable {
             case let .clipboard(remote, message):
                 try requireActive(remote)
                 guard negotiated.contains(.clipboard) else { throw ControlProtocolError.unsupportedCapability }
+                if case let .offer(offer) = message, offer.concealed, !negotiated.contains(.clipboardConcealed) {
+                    throw ControlProtocolError.unsupportedCapability
+                }
                 guard try message.encoded().count <= options.receiveMaximum - 25 else { throw ControlProtocolError.tooLarge }
                 return ControlEffects(clipboard: message)
             case let .inputLease(remote, message):
@@ -176,7 +204,7 @@ public struct ControlSession: Sendable {
                 if message.requiresSharedShelf, !negotiated.contains(.sharedShelf) { throw ControlProtocolError.unsupportedCapability }
                 if message.requiresSharedShelfSync, !negotiated.contains(.sharedShelfSync) { throw ControlProtocolError.unsupportedCapability }
                 if message.requiresClipboardFiles, !negotiated.contains([.clipboard, .clipboardFiles]) { throw ControlProtocolError.unsupportedCapability }
-                if message.requiresFileDrag, !negotiated.contains(ControlCapabilities.fileDragRequirements) { throw ControlProtocolError.unsupportedCapability }
+                if message.requiresFileDrag, !fileDragNegotiated { throw ControlProtocolError.unsupportedCapability }
                 return ControlEffects(transfer: message)
             case let .mouseProfile(remote, message):
                 try validateInputBinding(remote)
@@ -324,6 +352,9 @@ public struct ControlSession: Sendable {
     public func clipboard(_ message: ClipboardWireMessage) throws -> ControlMessage {
         guard isActive, let binding else { throw ControlProtocolError.notReady }
         guard negotiated.contains(.clipboard) else { throw ControlProtocolError.unsupportedCapability }
+        if case let .offer(offer) = message, offer.concealed, !negotiated.contains(.clipboardConcealed) {
+            throw ControlProtocolError.unsupportedCapability
+        }
         guard try message.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
         return .clipboard(binding, message)
     }
@@ -360,7 +391,7 @@ public struct ControlSession: Sendable {
         if message.requiresSharedShelf, !negotiated.contains(.sharedShelf) { throw ControlProtocolError.unsupportedCapability }
         if message.requiresSharedShelfSync, !negotiated.contains(.sharedShelfSync) { throw ControlProtocolError.unsupportedCapability }
         if message.requiresClipboardFiles, !negotiated.contains([.clipboard, .clipboardFiles]) { throw ControlProtocolError.unsupportedCapability }
-        if message.requiresFileDrag, !negotiated.contains(ControlCapabilities.fileDragRequirements) { throw ControlProtocolError.unsupportedCapability }
+        if message.requiresFileDrag, !fileDragNegotiated { throw ControlProtocolError.unsupportedCapability }
         guard try message.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
         return .transfer(binding, message)
     }
@@ -480,9 +511,12 @@ public struct ControlSession: Sendable {
 
     private func hello() throws -> ControlHello {
         guard let binding else { throw ControlProtocolError.bindingMismatch }
+        var extensions = options.capabilities.contains(.input)
+            ? [PeerScreenAction.hello, Self.soundHello, Self.rttHello, Self.groupPauseHello] : []
+        if options.capabilities.contains(.fileDragRequirements) { extensions.append(Self.fileDragHello) }
+        if options.capabilities.contains(.clipboardConcealed) { extensions.append(Self.concealedHello) }
         return ControlHello(device: local, initiator: initiator, binding: binding, capabilities: options.capabilities,
-                            required: options.required, receiveMaximum: options.receiveMaximum,
-                            extensions: options.capabilities.contains(.input) ? [PeerScreenAction.hello, Self.soundHello, Self.rttHello, Self.groupPauseHello] : [])
+                            required: options.required, receiveMaximum: options.receiveMaximum, extensions: extensions)
     }
     private func requireActive(_ remote: ControlBinding) throws {
         guard isActive else { throw ControlProtocolError.notReady }

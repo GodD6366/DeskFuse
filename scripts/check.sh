@@ -12,6 +12,8 @@ printf '== ui tokens ==\n'
 
 printf '== repository checks ==\n'
 python3 "$ROOT_DIR/scripts/check-repository.py" --worktree
+retired_brand="$(python3 -c 'import json; print(json.load(open("config/previous-installation.json"))["name"])')"
+python3 "$ROOT_DIR/scripts/check-branding.py" --forbidden "${RETIRED_BRAND:-$retired_brand}"
 
 printf '== script tests ==\n'
 python3 -m unittest discover -s "$ROOT_DIR/scripts/tests" -v

@@ -148,7 +148,6 @@ class ClipboardHistoryStore {
 
     std::filesystem::path historyDir() const;
     std::filesystem::path blobsDir() const;
-    std::filesystem::path indexPath() const;
     std::filesystem::path databasePath() const;
     bool openDatabase();
     bool initializeDatabase();

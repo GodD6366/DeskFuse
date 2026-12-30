@@ -77,7 +77,7 @@ public final class TransferConnection {
     public var onOutgoing: @MainActor ([TransferManifest]) -> Void = { _ in }
     public var onOutgoingStatus: @MainActor ([UUID: OutgoingTransferState]) -> Void = { _ in }
     public var onError: @MainActor (String) -> Void = { _ in }
-    // Cross-screen file drag (needs the `.fileDrag` capability; never reached on an unnegotiated peer).
+    // Cross-screen file drag (needs the file drag Hello extension; never reached on an unnegotiated peer).
     public var onDragBegin: @MainActor (FileDragSummary) -> Void = { _ in }
     /// Target: the snapshot offer for `dragID` arrived as transfer `transferID`.
     public var onDragOffer: @MainActor (_ dragID: UUID, _ transferID: UUID) -> Void = { _, _ in }

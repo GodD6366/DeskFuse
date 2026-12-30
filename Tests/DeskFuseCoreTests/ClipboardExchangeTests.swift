@@ -233,4 +233,84 @@ struct ClipboardExchangeTests {
         #expect(try await store.statistics().entries == ClipboardExchange.maximumOffers)
         await exchange.close(); try await store.close()
     }
+
+    @Test func concealedClipboardSyncsWithoutPersistingHistory() async throws {
+        let f = ExchangeFixture(); defer { f.remove() }
+        let clock = ExchangeClock()
+        let source = try f.store("source"), target = try f.store("target")
+        let sender = ClipboardExchange(local: f.first, peer: f.second, history: source, now: clock.now)
+        let receiver = ClipboardExchange(local: f.second, peer: f.first, history: target, receiveAllowed: true, now: clock.now)
+
+        // 1. Inline concealed password (<= 16 KiB) delivers immediately without history persistence.
+        let secretBytes = Data("1p-secret-passphrase".utf8)
+        let inlineSnapshot = try MaterializedClipboard(
+            source: f.first,
+            bytes: ["public.utf8-plain-text": secretBytes],
+            concealed: true
+        )
+        let inlineOffer = try announced(await sender.shareConcealed(inlineSnapshot))
+        #expect(inlineOffer.concealed)
+        let inlineEffects = try await receiver.receive(.offer(inlineOffer))
+        #expect(messages(inlineEffects) == [.receipt(offerID: inlineOffer.entryID, status: .accepted)])
+        var receivedInline: MaterializedClipboard?
+        for effect in inlineEffects {
+            if case let .receivedConcealed(offerID, clipboard) = effect, offerID == inlineOffer.entryID {
+                receivedInline = clipboard
+            }
+        }
+        #expect(receivedInline?.offer.concealed == true)
+        #expect(receivedInline?.bytes["public.utf8-plain-text"] == secretBytes)
+        #expect(await receiver.items().isEmpty)
+        #expect(try await source.statistics().entries == 0)
+        #expect(try await target.statistics().entries == 0)
+
+        // 2. Larger concealed payload (> 16 KiB, <= 1 MiB) transfers over main pull/chunk without history or bulk.
+        let largeSecret = Data(String(repeating: "K", count: 24 * 1024).utf8)
+        let largeSnapshot = try MaterializedClipboard(
+            source: f.first,
+            bytes: ["public.utf8-plain-text": largeSecret],
+            concealed: true
+        )
+        let largeOffer = try announced(await sender.shareConcealed(largeSnapshot))
+        let pendingEffects = try await receiver.receive(.offer(largeOffer))
+        #expect(pendingEffects.contains {
+            if case let .receivedConcealedPending(offerID, byteCount) = $0 {
+                return offerID == largeOffer.entryID && byteCount == largeSecret.count
+            }
+            return false
+        })
+        await #expect(throws: ClipboardWireError.invalidRequest) {
+            try await receiver.prepareIncomingBulk(largeOffer.entryID)
+        }
+        var nextMessages = messages(try await receiver.prepareIncoming(largeOffer.entryID))
+        var receivedLarge: MaterializedClipboard?
+        while let pull = nextMessages.first {
+            let chunkEffects = try await sender.receive(pull)
+            let chunk = try #require(messages(chunkEffects).first)
+            let recvEffects = try await receiver.receive(chunk)
+            for effect in recvEffects {
+                if case let .receivedConcealed(offerID, clipboard) = effect, offerID == largeOffer.entryID {
+                    receivedLarge = clipboard
+                }
+            }
+            nextMessages = messages(recvEffects)
+        }
+        #expect(receivedLarge?.offer.concealed == true)
+        #expect(receivedLarge?.bytes["public.utf8-plain-text"] == largeSecret)
+        #expect(await receiver.items().isEmpty)
+        #expect(try await source.statistics().entries == 0)
+        #expect(try await target.statistics().entries == 0)
+
+        // 3. Expired concealed offer drops memory bytes and rejects late pull.
+        clock.set(100 + largeOffer.retentionMilliseconds + 1)
+        let expiredRequest = UUID()
+        let expiredEffects = try await sender.receive(.pull(
+            offerID: largeOffer.entryID,
+            blobID: largeOffer.representations[0].blobID,
+            requestID: expiredRequest,
+            offset: 0
+        ))
+        #expect(messages(expiredEffects) == [.unavailable(requestID: expiredRequest, status: .expired)])
+        await sender.close(); await receiver.close(); try await source.close(); try await target.close()
+    }
 }

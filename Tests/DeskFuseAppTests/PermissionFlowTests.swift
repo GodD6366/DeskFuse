@@ -10,6 +10,41 @@ import Testing
 struct PermissionFlowTests {
     // MARK: - Preferences Persistence
 
+    @Test func firstLaunchEvaluatesPermissionsOnceAfterOpeningNativeData() async throws {
+        _ = NSApplication.shared
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let base = root.appendingPathComponent("DeskFuse-v2")
+        let old = root.appendingPathComponent("DeskFuse")
+        try FileManager.default.createDirectory(at: old, withIntermediateDirectories: true)
+        let sentinel = old.appendingPathComponent("history.sqlite")
+        let contents = Data("untouched".utf8)
+        try contents.write(to: sentinel)
+        let active = try NativeDataDirectory.active(in: base)
+        #expect(active == base)
+        #expect(!FileManager.default.fileExists(atPath: base.path))
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let runtime = AppRuntime(directory: active, board: board, ephemeral: true)
+        var evaluations = 0
+        runtime.onReady = { [weak runtime] in
+            #expect(runtime?.isReady == true)
+            #expect(runtime?.preferencesLoaded == true)
+            #expect(runtime?.preferences.permissionOnboardingCompleted == false)
+            evaluations += 1
+        }
+        runtime.start()
+        for _ in 0..<250 where !runtime.isReady && runtime.startupError == nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        runtime.start()
+        #expect(runtime.startupError == nil)
+        #expect(evaluations == 1)
+        try await runtime.close()
+        #expect(try Data(contentsOf: sentinel) == contents)
+        #expect(!FileManager.default.fileExists(atPath: base.appendingPathComponent("RuntimeSelection").path))
+    }
+
     @Test("NativePreferences persists permissionOnboardingCompleted and decodes legacy JSON as false")
     func nativePreferencesOnboardingFlagRoundTrip() throws {
         var fresh = NativePreferences()
@@ -321,7 +356,6 @@ struct PermissionFlowTests {
             completed: false,
             snapshot: missingScreenRecordingOnly,
             isHeadlessCheck: false,
-            migrationBlocking: false,
             hasStartupError: false
         ))
 
@@ -329,14 +363,12 @@ struct PermissionFlowTests {
             completed: false,
             snapshot: missingCore,
             isHeadlessCheck: false,
-            migrationBlocking: false,
             hasStartupError: false
         ))
         #expect(!PermissionOnboardingPolicy.shouldSilentlyMarkCompleted(
             completed: false,
             snapshot: missingCore,
             isHeadlessCheck: false,
-            migrationBlocking: false,
             hasStartupError: false
         ))
 
@@ -345,44 +377,32 @@ struct PermissionFlowTests {
             completed: false,
             snapshot: coreReadyOnly,
             isHeadlessCheck: false,
-            migrationBlocking: false,
             hasStartupError: false
         ))
         #expect(PermissionOnboardingPolicy.shouldSilentlyMarkCompleted(
             completed: false,
             snapshot: coreReadyOnly,
             isHeadlessCheck: false,
-            migrationBlocking: false,
             hasStartupError: false
         ))
 
-        // Completed, headless, migration-blocked, or startup error -> never show.
+        // Completed, headless, or startup error -> never show.
         #expect(!PermissionOnboardingPolicy.shouldPresentOnboarding(
             completed: true,
             snapshot: missingCore,
             isHeadlessCheck: false,
-            migrationBlocking: false,
             hasStartupError: false
         ))
         #expect(!PermissionOnboardingPolicy.shouldPresentOnboarding(
             completed: false,
             snapshot: missingCore,
             isHeadlessCheck: true,
-            migrationBlocking: false,
             hasStartupError: false
         ))
         #expect(!PermissionOnboardingPolicy.shouldPresentOnboarding(
             completed: false,
             snapshot: missingCore,
             isHeadlessCheck: false,
-            migrationBlocking: true,
-            hasStartupError: false
-        ))
-        #expect(!PermissionOnboardingPolicy.shouldPresentOnboarding(
-            completed: false,
-            snapshot: missingCore,
-            isHeadlessCheck: false,
-            migrationBlocking: false,
             hasStartupError: true
         ))
     }
@@ -408,7 +428,6 @@ struct PermissionFlowTests {
 
         coordinator.evaluateOnboardingIfNeeded(
             completed: false,
-            migrationBlocking: false,
             hasStartupError: false
         )
         #expect(coordinator.inWindowRequest?.isOnboarding == true)
@@ -429,7 +448,6 @@ struct PermissionFlowTests {
         )
         coordinator.evaluateOnboardingIfNeeded(
             completed: false,
-            migrationBlocking: false,
             hasStartupError: false
         )
         #expect(coordinator.activeRequest == nil)

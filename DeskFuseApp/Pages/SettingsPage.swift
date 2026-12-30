@@ -9,8 +9,6 @@ struct SettingsPageView: View {
     let category: NativeSettingsCategory
     let featureTarget: NativeFeature?
     let audioComponents: AudioComponentsModel?
-    var openMigration: () -> Void = {}
-    var openCleanup: (() -> Void)?
     var openUpdateSheet: () -> Void = {}
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -410,9 +408,34 @@ struct SettingsPageView: View {
 
     // MARK: - 关于
 
+    private func documentButton(_ label: String, file: String) -> some View {
+        Button(label) {
+            guard let url = Bundle.main.resourceURL?.appendingPathComponent(file),
+                  FileManager.default.fileExists(atPath: url.path),
+                  let editor = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.TextEdit") else {
+                if let source = URL(string: "https://github.com/GodD6366/DeskFuse/blob/main/" + file) {
+                    NSWorkspace.shared.open(source)
+                }
+                return
+            }
+            NSWorkspace.shared.open([url], withApplicationAt: editor, configuration: NSWorkspace.OpenConfiguration())
+        }
+        .buttonStyle(.df(.secondary, compact: true))
+    }
+
     @ViewBuilder private var about: some View {
         AboutHeaderCard(updates: runtime.updates)
         AboutUpdateSection(runtime: runtime, updates: runtime.updates, openUpdateSheet: openUpdateSheet)
+
+        DFSection("许可与隐私", icon: .circleHelp) {
+            DFSettingRow(title: "MITNC-1.1", detail: "© 2026 GodD6366") {
+                HStack(spacing: DFSpace.s) {
+                    documentButton("许可", file: "LICENSE")
+                    documentButton("第三方声明", file: "THIRD_PARTY_NOTICES.md")
+                    documentButton("隐私说明", file: "PRIVACY.md")
+                }
+            }
+        }
 
         DFSection("帮助与诊断", icon: .circleHelp) {
             DFSettingRow(title: "反馈问题", detail: "生成最近 30 分钟的诊断包，供你附在反馈中。") {
@@ -432,7 +455,7 @@ struct SettingsPageView: View {
 
         let showsAudioComponents = !runtime.preferences.isFeatureEnabled(.microphone) && audioComponents != nil
         SettingsDisclosure("故障排查与维护", icon: .settings,
-                           summary: showsAudioComponents ? "数据目录 · 旧版数据 · 音频组件" : "数据目录 · 旧版数据") {
+                           summary: showsAudioComponents ? "数据目录 · 音频组件" : "数据目录") {
             DFSection {
                 DFSettingRow(title: "数据目录") {
                     Button("在访达中打开") { NSWorkspace.shared.open(runtime.directory) }
@@ -444,17 +467,6 @@ struct SettingsPageView: View {
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.bottom, DFSpace.m)
-                DFDivider()
-                DFSettingRow(title: "旧版数据") {
-                    HStack(spacing: DFSpace.s) {
-                        Button("从旧版迁移…", action: openMigration)
-                            .buttonStyle(.df(.secondary, compact: true))
-                        if let openCleanup {
-                            Button("释放空间…", action: openCleanup)
-                                .buttonStyle(.df(.secondary, compact: true))
-                        }
-                    }
-                }
             }
             if showsAudioComponents, let audioComponents {
                 // The disabled feature page cannot present its normal driver controls.

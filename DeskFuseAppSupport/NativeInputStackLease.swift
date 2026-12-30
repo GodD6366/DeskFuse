@@ -2,24 +2,23 @@ import Darwin
 import Foundation
 
 public enum NativeInputStackError: Error, Equatable, Sendable {
-    case legacyRunning
+    case alreadyInUse
     case unsafeLock
     case io(Int32)
 }
 
-/// Reserves the same flock used by v1 DeskFuse's process singleton. This is
-/// acquired only after an explicit input action, never by opening a window.
-/// v1 cannot start while v2 owns input, and a running v1 prevents activation.
+/// All installed copies share a single input lock. Opening the settings
+/// window alone never acquires it.
 @MainActor
 public final class NativeInputStackLease {
     private var descriptor: Int32
 
-    public static var legacyDirectory: URL {
+    public static var lockDirectory: URL {
         FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Library/Application Support/DeskFuse", isDirectory: true)
     }
 
-    public init(directory: URL = NativeInputStackLease.legacyDirectory) throws {
+    public init(directory: URL = NativeInputStackLease.lockDirectory) throws {
         guard directory.isFileURL else { throw NativeInputStackError.unsafeLock }
         var information = stat()
         if lstat(directory.path, &information) != 0 {
@@ -34,7 +33,7 @@ public final class NativeInputStackLease {
         defer { Darwin.close(parent) }
         guard fstat(parent, &information) == 0, information.st_uid == getuid(),
               information.st_mode & 0o022 == 0 else { throw NativeInputStackError.unsafeLock }
-        descriptor = try NativeLegacyInstanceLock.acquire(in: parent, create: true)
+        descriptor = try Self.acquire(in: parent)
     }
 
     public func close() {
@@ -42,15 +41,10 @@ public final class NativeInputStackLease {
     }
 
     deinit { if descriptor >= 0 { Darwin.close(descriptor) } }
-}
 
-enum NativeLegacyInstanceLock {
-    static let name = "instance.lock"
-
-    static func acquire(in parent: Int32, create: Bool) throws -> Int32 {
-        let flags = (create ? O_RDWR | O_CREAT : O_RDONLY) | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
-        let fd = openat(parent, name, flags, 0o600)
-        if fd < 0, !create, errno == ENOENT { return -1 }
+    private static func acquire(in parent: Int32) throws -> Int32 {
+        let flags = O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        let fd = openat(parent, "instance.lock", flags, 0o600)
         guard fd >= 0 else { throw NativeInputStackError.io(errno) }
         do {
             var information = stat()
@@ -58,7 +52,7 @@ enum NativeLegacyInstanceLock {
                   information.st_uid == getuid(), information.st_nlink == 1,
                   information.st_mode & 0o022 == 0 else { throw NativeInputStackError.unsafeLock }
             guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
-                if errno == EWOULDBLOCK { throw NativeInputStackError.legacyRunning }
+                if errno == EWOULDBLOCK { throw NativeInputStackError.alreadyInUse }
                 throw NativeInputStackError.io(errno)
             }
         } catch {

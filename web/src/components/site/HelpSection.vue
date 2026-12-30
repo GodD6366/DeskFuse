@@ -1,18 +1,18 @@
 <script setup lang="ts">
 import { REPOSITORY_URL } from '../../config/distribution'
 
-const newIssueUrl = `${REPOSITORY_URL}/issues/new`
-const issuesUrl = `${REPOSITORY_URL}/issues`
+const newIssueUrl = `${REPOSITORY_URL}/issues/new/choose`
+const discussionsUrl = `${REPOSITORY_URL}/discussions`
 const securityUrl = `${REPOSITORY_URL}/blob/main/SECURITY.md`
 
 const questions = [
   {
     q: '需要登录同一个 Apple 账号吗？',
-    a: '不需要，根本没有账号这一步。同一局域网打开就能看到对方，在这台点「添加」、另一台弹窗点「允许」就能连上，随时可以解除配对。',
+    a: '不用登录。在同一局域网内，一台点「添加」，另一台确认设备后点「允许」。同一设备网络的成员可以自动互联，请只添加你信任的电脑。',
   },
   {
     q: '数据会经过云端吗？',
-    a: '不会。所有东西都在你自己的局域网里加密直传，不经过任何外部服务器。',
+    a: '配对电脑之间的键鼠、剪贴板和文件通过局域网加密直传。检查更新和下载应用会访问 GitHub 或官网，官网也会统计下载和 Homebrew 命令复制次数。',
   },
   {
     q: '鼠标移到屏幕边缘，为什么过不去？',
@@ -20,15 +20,19 @@ const questions = [
   },
   {
     q: '列表里看不到另一台电脑怎么办？',
-    a: '先确认两台连着同一个局域网，并且允许了 DeskFuse 访问本地网络。公司或酒店 Wi-Fi 经常会屏蔽设备互相发现，这时点「+」直接填对方的 IP 地址就能连。',
+    a: '先确认两台连着同一个局域网，并且允许了 DeskFuse 访问本地网络。公司或酒店 Wi-Fi 经常会屏蔽设备互相发现，如果网络允许设备互通，可以点「+」填入对方的 IP 地址尝试连接。',
   },
   {
     q: '支持 Windows 吗？',
-    a: '支持。Windows 11（64 位）已经有随版本发布的原生客户端，可以直接和 Mac 配对、共用键鼠、同步剪贴板、互传文件，还能在 Windows 上看 Mac 桌面。首次打开如果被系统拦截，点「更多信息 → 仍要运行」就行。Mac 端需要 macOS 14 及以上。',
+    a: '支持 Windows 11 x64（Beta）。可以和 Mac 共用键鼠、同步剪贴板和互传文件。安装包暂未签名，系统可能提示「未知发布者」。',
+  },
+  {
+    q: '源码公开吗？可以商用吗？',
+    a: '自有代码采用 MITNC-1.1（MIT + No Capture）。未被许可条款排除的个人和组织可依约商用、修改和再分发。该协议限制部分主体使用，不符合 OSI 的开源定义。完整条款见页脚「许可说明」。',
   },
   {
     q: '怎么反馈问题？',
-    a: '在顶部菜单栏点「帮助 › 反馈问题…」，会自动帮你填好版本和系统信息，打好日志包并打开 GitHub 页面。日志已经去掉了隐私内容，不会带上你的剪贴板。',
+    a: '在 Mac 菜单栏点「帮助 › 反馈问题…」，也可以直接到 GitHub 提交问题。公开日志或截图前，先检查并移除设备名、网络地址、剪贴板内容和其他个人信息。',
   },
 ]
 </script>
@@ -42,7 +46,7 @@ const questions = [
         <p>安装、连接和权限相关的问题，先看这里。</p>
         <div class="faq__contact">
           <a class="btn btn--primary btn--small" :href="newIssueUrl" target="_blank" rel="noopener">反馈问题</a>
-          <a class="btn btn--glass btn--small" :href="issuesUrl" target="_blank" rel="noopener">问题列表</a>
+          <a class="btn btn--glass btn--small" :href="discussionsUrl" target="_blank" rel="noopener">使用讨论</a>
         </div>
         <p class="faq__sec">
           如果发现安全漏洞，请按
