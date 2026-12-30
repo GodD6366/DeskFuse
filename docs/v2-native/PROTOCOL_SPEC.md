@@ -154,6 +154,13 @@ Phase 0B 固定下列 payload 的精确偏移及错误码，不沿用旧的裸 K
 
 TrackpadEvent（语义 tag 6，需双方协商 `inputTrackpad` 能力，未协商时源端不发送、本机也不执行）：`[kind:u8][argument:u8][value:f64]`，描述触控板动作本身而非快捷键，由受控端按本机系统决定如何执行。kind：1 多指滑动（argument 为手指位移方向 left=1/right=2/up=3/down=4）、2 拇指加三指张开、3 拇指加三指捏合、4 自右边缘滑入、5 三指轻点、6 双指轻点两下、7 双指捏合（argument 为阶段 began=1/changed=2/ended=3，value 为放大率变化，有限且 |value|≤10）、8 滚动阶段（argument：began=1/ended=2/momentumBegan=3/momentumEnded=4，用于包住同一次连续滚动的位移，使受控端重建带阶段的滚动）。除 kind 7 外 value 必须为 0；无参数的 kind 其 argument 必须为 0，否则拒绝。
 
+### 3.4 自由接管时同步屏幕摆放
+
+- 双方协商 `screenLayoutSync` 后，沿用 Control 的 `DF2LEAS1` 消息，tag 10 后依次为版本号 `u64`、长度 `u32` 和最多 32 KiB 的 `ScreenLayout` JSON（schema 1）。发送者用自己的设备指纹填写 `localDevice`。
+- 同桌且有权共享屏幕摆放的设备均可发起修改。接收端按设备指纹、显示器 ID 和已通告的 `nativeBounds` 核对显示器，按本机原点平移布局，保留屏幕相对位置。Windows 只应用当前主连接的两台设备。同步布局不授予输入权限，也不更改设备加入设置。
+- 每个场景保存独立版本。编辑、撤销或重做时取当前 Unix 毫秒数和前一版本加一的较大值。重连、换手和重读布局沿用已保存版本。双方都有完整布局且版本相同、位置冲突时，取设备指纹字典序较大一方的布局。
+- 输入租约或文件拖放期间，每个连接最多保留一份待处理布局。空闲后重新核对授权、场景和显示器，再应用更新。暂停共享或连接失效时丢弃待处理布局。
+
 ## 4. 音频
 
 - Control 协商随机音频会话 ID、方向、VirtualMic/SystemOutput、声道、码率、帧长、采样率、最大包长、静音及抖动缓冲范围。SystemOutput 只预留能力，不默认启用。

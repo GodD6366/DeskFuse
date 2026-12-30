@@ -136,37 +136,41 @@ public enum ScreenLayoutComposer {
                     .filter { $0.key.deviceFingerprint == peer.device.fingerprint }
                     .map { ($0.key.displayID, $0) }
             )
-            let peerMinX = peer.displays.map(\.bounds.x).min() ?? 0
-            let peerMinY = peer.displays.map(\.bounds.y).min() ?? 0
-            let relativeFrames: [(InputDisplayDescriptor, ScreenLayoutRect)] = try peer.displays.map { descriptor in
+            // A mixed-DPI peer can have overlapping logical input origins. Use
+            // its shared frames for placement, keeping injection bounds separate.
+            let matchesInventory = peerSavedByID.count == peer.displays.count && peer.displays.allSatisfy {
+                peerSavedByID[$0.id]?.nativeBounds == $0.bounds
+            }
+            let frames = try peer.displays.map { descriptor in
+                if matchesInventory, let saved = peerSavedByID[descriptor.id] { return saved.frame }
+                let bounds = descriptor.bounds
+                return try ScreenLayoutRect(x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height)
+            }
+            let peerMinX = frames.map(\.minX).min() ?? 0
+            let peerMinY = frames.map(\.minY).min() ?? 0
+            let overlapping = frames.indices.contains { index in
+                frames[..<index].contains { $0.intersects(frames[index]) }
+            }
+            var nextX = 0.0
+            let relativeFrames: [(InputDisplayDescriptor, ScreenLayoutRect)] = try zip(peer.displays, frames).map { descriptor, frame in
+                // Before the first layout announcement, keep a valid temporary group.
                 let relative = try ScreenLayoutRect(
-                    x: descriptor.bounds.x - peerMinX,
-                    y: descriptor.bounds.y - peerMinY,
-                    width: descriptor.bounds.width,
-                    height: descriptor.bounds.height
+                    x: overlapping ? nextX : frame.x - peerMinX,
+                    y: overlapping ? 0 : frame.y - peerMinY,
+                    width: frame.width, height: frame.height
                 )
+                nextX = relative.maxX
                 return (descriptor, relative)
             }
 
-            let peerAnchorPair: (descriptor: InputDisplayDescriptor, saved: ScreenLayoutDisplay)? = peer.displays
-                .sorted { $0.id < $1.id }
-                .compactMap { descriptor in
-                    peerSavedByID[descriptor.id].map { (descriptor, $0) }
-                }
-                .first
-
+            let peerAnchor = relativeFrames.sorted { $0.0.id < $1.0.id }.first { peerSavedByID[$0.0.id] != nil }
             var placedFromSaved = false
-            if let pair = peerAnchorPair {
-                let dx = pair.saved.frame.minX - pair.descriptor.bounds.x
-                let dy = pair.saved.frame.minY - pair.descriptor.bounds.y
-                let candidateDisplays: [ScreenLayoutDisplay] = try peer.displays.map { descriptor in
+            if let (descriptor, relative) = peerAnchor, let savedAnchor = peerSavedByID[descriptor.id] {
+                let dx = savedAnchor.frame.minX - relative.minX
+                let dy = savedAnchor.frame.minY - relative.minY
+                let candidateDisplays: [ScreenLayoutDisplay] = try relativeFrames.map { descriptor, relative in
                     let key = try ScreenLayoutDisplayKey(device: peer.device, displayID: descriptor.id)
-                    let frame = try ScreenLayoutRect(
-                        x: descriptor.bounds.x + dx,
-                        y: descriptor.bounds.y + dy,
-                        width: descriptor.bounds.width,
-                        height: descriptor.bounds.height
-                    )
+                    let frame = try relative.translated(dx: dx, dy: dy)
                     return try ScreenLayoutDisplay(
                         key: key,
                         name: descriptor.name,

@@ -989,6 +989,7 @@ private struct CanvasViewport {
 
 private struct ActiveDrag {
     let deviceFingerprint: String
+    let frozenScene: InputSceneKey
     let frozenLayout: ScreenLayout?
     let frozenUnavailable: Set<ScreenLayoutDisplayKey>
     let frozenScreens: [CanvasScreen]
@@ -1384,6 +1385,7 @@ private struct ScreenCanvasSurface: View {
                     let layout = model.routingLayout
                     baseDrag = ActiveDrag(
                         deviceFingerprint: screen.deviceFingerprint,
+                        frozenScene: model.currentInputSceneKey,
                         frozenLayout: layout,
                         frozenUnavailable: layout.map { model.unavailableLayoutDisplays($0) } ?? [],
                         frozenScreens: currentScreens(),
@@ -1423,6 +1425,8 @@ private struct ScreenCanvasSurface: View {
                 let targetFingerprint = finished.deviceFingerprint
                 activeDrag = nil
                 Task {
+                    guard model.currentInputSceneKey == finished.frozenScene,
+                          model.routingLayout == finished.frozenLayout else { return }
                     await model.moveDeviceInScreenLayout(
                         deviceFingerprint: targetFingerprint,
                         dx: finalDX,

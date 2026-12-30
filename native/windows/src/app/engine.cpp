@@ -216,6 +216,46 @@ std::uint64_t epochMs() {
         duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
 }
 
+bool validLayoutRevision(std::uint64_t revision) {
+    return revision > 0 && revision <= epochMs() + 24 * 60 * 60 * 1000;
+}
+
+constexpr std::size_t previousLayoutScenes = 7;
+
+PeerLayoutRecord readPeerLayout(const Json& item) {
+    PeerLayoutRecord layout;
+    if (auto scene = item.find("layoutScene"); scene && scene->isString() &&
+        scene->asString().size() == 64 && unhex(scene->asString())) layout.scene = scene->asString();
+    if (auto ho = item.find("hasPeerLayoutOffset"); ho && ho->isBool()) layout.hasOffset = ho->asBool();
+    if (auto ox = item.find("peerLayoutOffsetX"); ox && ox->isNumber()) layout.x = ox->asDouble();
+    if (auto oy = item.find("peerLayoutOffsetY"); oy && oy->isNumber()) layout.y = oy->asDouble();
+    // A pre-sync saved offset outranks a fresh install's default.
+    layout.revision = layout.hasOffset ? 2 : 1;
+    if (auto rev = item.find("layoutSyncRevision"); rev && rev->isInteger() && rev->asInt() > 0 &&
+        validLayoutRevision(static_cast<std::uint64_t>(rev->asInt()))) {
+        layout.revision = static_cast<std::uint64_t>(rev->asInt());
+        if (auto data = item.find("layoutSyncPayload"); data && data->isString() &&
+            data->asString().size() <= (inputLayoutPayloadMaximum + 2) / 3 * 4) {
+            auto payload = base64Decode(data->asString());
+            if (payload && payload->size() <= inputLayoutPayloadMaximum) layout.payload = std::move(*payload);
+        }
+    }
+    return layout;
+}
+
+void writePeerLayout(Json::Object& obj, const PeerLayoutRecord& layout, std::size_t& budget) {
+    if (!layout.scene.empty()) obj["layoutScene"] = Json(layout.scene);
+    obj["hasPeerLayoutOffset"] = Json(layout.hasOffset);
+    obj["peerLayoutOffsetX"] = Json(layout.x);
+    obj["peerLayoutOffsetY"] = Json(layout.y);
+    obj["layoutSyncRevision"] = Json(static_cast<std::int64_t>(layout.revision));
+    const auto encodedSize = (layout.payload.size() + 2) / 3 * 4;
+    if (encodedSize && encodedSize <= budget) {
+        obj["layoutSyncPayload"] = Json(base64Encode(layout.payload));
+        budget -= encodedSize;
+    }
+}
+
 std::string pathUtf8(const std::filesystem::path& path) {
 #ifdef _WIN32
     auto u8 = path.u8string();
@@ -406,6 +446,18 @@ struct Engine::Link {
     std::uint32_t inputId = 0;
     std::uint32_t motionId = 0;
     Binding inputBinding;
+    std::optional<InputLeaseMessage> pendingLayout;
+    std::uint64_t sentLayoutRevision = 0;
+    std::uint64_t answeredLayoutRevision = 0;
+    std::uint64_t nextLayoutAttempt = 0;
+    bool layoutOffered = false;
+    std::uint64_t repeatInitialLayoutAt = 0;
+    void resetLayoutSync(bool newScene = false) {
+        pendingLayout.reset();
+        sentLayoutRevision = answeredLayoutRevision = nextLayoutAttempt = 0;
+        if (newScene) layoutOffered = false;
+        repeatInitialLayoutAt = 0;
+    }
     Bytes deferredNetworkMembership;
     bool systemAudioAvailable = false;
     int systemAudioMode = audioOff;
@@ -703,6 +755,7 @@ void Engine::run() {
         config_.localControllerEnabled,
         config_.localClaimedAtMs > 0 ? std::optional<std::uint64_t>(config_.localClaimedAtMs) : std::nullopt);
     refreshWifiSsid(nowMs(), true, false);
+    refreshLayoutScene();
     refreshLocalDisplays();
     refreshLocalWallpaper();
     platform_.startClipboardNotifications();
@@ -1223,10 +1276,14 @@ void Engine::handleCommand(const EngineCommand& command) {
             appendLog(command.enabled ? "已将对端屏幕加入排布" : "已将对端屏幕移出排布", "INFO", "input");
             break;
         case EngineCommand::Kind::movePeerLayout: {
+            if (!config_.trusted || !config_.peerIncludedInLayout || controllerCapturing_ ||
+                controllerRequesting_ || fileDragActive()) break;
             std::optional<std::pair<double, double>> updated;
             {
                 std::lock_guard lock(layoutMutex_);
+                const auto before = screenLayout_.peerOffset();
                 updated = screenLayout_.commitMovePeer(command.dx, command.dy);
+                if (updated == before) break;
             }
             if (updated) {
                 if (layoutHistoryPeer_ != config_.peer) layoutUndo_.clear();
@@ -1238,7 +1295,7 @@ void Engine::handleCommand(const EngineCommand& command) {
                 config_.peerLayoutOffsetX = updated->first;
                 config_.peerLayoutOffsetY = updated->second;
                 ++layoutRevision_;
-                saveConfig();
+                saveLayoutEdit();
                 syncEdgeMonitor();
             }
             break;
@@ -2397,12 +2454,16 @@ void Engine::loadConfig() {
                 rec.inputAllowed = in->asBool();
             if (auto pi = item.find("peerIncludedInLayout"); pi && pi->isBool())
                 rec.peerIncludedInLayout = pi->asBool();
-            if (auto ho = item.find("hasPeerLayoutOffset"); ho && ho->isBool())
-                rec.hasPeerLayoutOffset = ho->asBool();
-            if (auto ox = item.find("peerLayoutOffsetX"); ox && ox->isNumber())
-                rec.peerLayoutOffsetX = ox->asDouble();
-            if (auto oy = item.find("peerLayoutOffsetY"); oy && oy->isNumber())
-                rec.peerLayoutOffsetY = oy->asDouble();
+            rec.layout = readPeerLayout(item);
+            if (auto scenes = item.find("otherLayouts"); scenes && scenes->isArray()) {
+                std::set<std::string> seen{rec.layout.scene};
+                for (const auto& entry : scenes->asArray()) {
+                    if (rec.otherLayouts.size() >= previousLayoutScenes) break;
+                    auto layout = readPeerLayout(entry);
+                    if (!layout.scene.empty() && seen.insert(layout.scene).second)
+                        rec.otherLayouts.push_back(std::move(layout));
+                }
+            }
             rec.cachedPeerDisplays = parseDisplays(item.find("cachedPeerDisplays"));
             trustStore_.loadEntry(std::move(rec));
         }
@@ -2436,12 +2497,7 @@ void Engine::loadConfig() {
                         rec.inputAllowed = in->asBool();
                     if (auto pi = root->find("peerIncludedInLayout"); pi && pi->isBool())
                         rec.peerIncludedInLayout = pi->asBool();
-                    if (auto ho = root->find("hasPeerLayoutOffset"); ho && ho->isBool())
-                        rec.hasPeerLayoutOffset = ho->asBool();
-                    if (auto ox = root->find("peerLayoutOffsetX"); ox && ox->isNumber())
-                        rec.peerLayoutOffsetX = ox->asDouble();
-                    if (auto oy = root->find("peerLayoutOffsetY"); oy && oy->isNumber())
-                        rec.peerLayoutOffsetY = oy->asDouble();
+                    rec.layout = readPeerLayout(*root);
                     rec.cachedPeerDisplays = parseDisplays(root->find("cachedPeerDisplays"));
                     trustStore_.loadEntry(std::move(rec));
                 }
@@ -2531,6 +2587,9 @@ void Engine::saveConfig() {
         }
 
         Json::Array peersArr;
+        // Leave headroom for pairing data in the 8 MiB configuration document.
+        // The per-device revision and offset survive even if the cache is full.
+        std::size_t layoutBudget = 4 * 1024 * 1024;
         for (const auto& [_, rec] : trustStore_.peers()) {
             Json::Object obj;
             obj["device"] = encodeDeviceId(rec.deviceId);
@@ -2549,9 +2608,16 @@ void Engine::saveConfig() {
             obj["clipboardFilesEnabled"] = Json(rec.clipboardFilesEnabled);
             obj["inputAllowed"] = Json(rec.inputAllowed);
             obj["peerIncludedInLayout"] = Json(rec.peerIncludedInLayout);
-            obj["hasPeerLayoutOffset"] = Json(rec.hasPeerLayoutOffset);
-            obj["peerLayoutOffsetX"] = Json(rec.peerLayoutOffsetX);
-            obj["peerLayoutOffsetY"] = Json(rec.peerLayoutOffsetY);
+            writePeerLayout(obj, rec.layout, layoutBudget);
+            if (!rec.otherLayouts.empty()) {
+                Json::Array scenes;
+                for (const auto& layout : rec.otherLayouts) {
+                    Json::Object entry;
+                    writePeerLayout(entry, layout, layoutBudget);
+                    scenes.emplace_back(std::move(entry));
+                }
+                obj["otherLayouts"] = Json(std::move(scenes));
+            }
             obj["cachedPeerDisplays"] = encodeDisplays(rec.cachedPeerDisplays);
             peersArr.emplace_back(std::move(obj));
         }
@@ -4146,6 +4212,7 @@ void Engine::announceTargets(Link& link) {
     }
     InputLeaseMessage message;
     message.kind = LeaseKind::targets;
+    if (link.localTopology) link.resetLayoutSync();
     message.generation = ++link.localTopology;
     message.displays = std::move(logicalDisplays);
     try {
@@ -4273,6 +4340,7 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
             break;
         case LeaseKind::targets:
             if (message.generation > link.remoteTopology) {
+                if (link.remoteTopology) link.resetLayoutSync();
                 link.remoteTopology = message.generation;
                 link.remoteDisplays = message.displays;
                 if (link.isMesh) {
@@ -4322,7 +4390,11 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
             }
             break;
         case LeaseKind::layoutSync:
-            // Peer controller synced its 2D layout; keep local view alive without disconnecting.
+            // Keep at most one bounded update per authenticated primary session.
+            // The target list and current input operation can still be in flight.
+            if (&link == mainLink_.get() && canSyncLayout() && validLayoutRevision(message.generation) &&
+                (!link.pendingLayout || message.generation >= link.pendingLayout->generation))
+                link.pendingLayout = message;
             break;
         case LeaseKind::displayWallpaper: {
             if (message.displayId.empty()) break;
@@ -4358,6 +4430,8 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
             break;
         case LeaseKind::controllerPresence:
             link.lastInputPresenceAt = nowMs();
+            if (!link.isMesh && link.sharedDeskSsid != message.ssid)
+                refreshWifiSsid(link.lastInputPresenceAt, true, true);
             link.sharedDeskSsid = message.ssid;
             if (link.isMesh) {
                 const auto* record = trustStore_.findTrusted(link.peerId);
@@ -5816,6 +5890,7 @@ void Engine::tick(std::uint64_t now) {
     if (now - lastPresenceSent_ >= 2000) {
         broadcastControllerPresence(false);
     }
+    syncLayout(now);
     if ((controllerCapturing_ || controllerRequesting_) &&
         roleMachine_.roleState(mainActive_, lease_.has_value()) !=
             InputRoleState::activeController) {
@@ -6390,8 +6465,11 @@ void Engine::syncEdgeMonitor() {
 }
 
 Engine::SavedOffset Engine::currentLayoutOffset() const {
-    if (!config_.hasPeerLayoutOffset) return std::nullopt;
-    return std::make_pair(config_.peerLayoutOffsetX, config_.peerLayoutOffsetY);
+    SavedOffset saved;
+    if (config_.hasPeerLayoutOffset)
+        saved.offset = std::make_pair(config_.peerLayoutOffsetX, config_.peerLayoutOffsetY);
+    if (const auto* peer = trustStore_.findTrusted(config_.peer)) saved.layout = peer->layout.payload;
+    return saved;
 }
 
 void Engine::restoreLayoutOffset(bool redo) {
@@ -6402,14 +6480,190 @@ void Engine::restoreLayoutOffset(bool redo) {
     auto& destination = redo ? layoutUndo_ : layoutRedo_;
     if (source.empty()) return;
     destination.push_back(currentLayoutOffset());
-    const auto position = source.back();
+    auto saved = std::move(source.back());
     source.pop_back();
-    config_.hasPeerLayoutOffset = position.has_value();
-    config_.peerLayoutOffsetX = position ? position->first : 0;
-    config_.peerLayoutOffsetY = position ? position->second : 0;
+    config_.hasPeerLayoutOffset = saved.offset.has_value();
+    config_.peerLayoutOffsetX = saved.offset ? saved.offset->first : 0;
+    config_.peerLayoutOffsetY = saved.offset ? saved.offset->second : 0;
+    if (auto* peer = trustStore_.findTrustedMutable(config_.peer))
+        peer->layout.payload = std::move(saved.layout);
+    rebuildScreenLayout();
+    saveLayoutEdit();
+    syncEdgeMonitor();
+}
+
+void Engine::saveLayoutEdit() {
+    // Only deliberate moves, undo and redo advance the shared version. The
+    // UI's layoutRevision_ also changes on display polling and role changes.
+    if (auto* peer = trustStore_.findTrustedMutable(config_.peer)) {
+        peer->layout.revision = std::max(epochMs(), peer->layout.revision + 1);
+        std::lock_guard lock(layoutMutex_);
+        peer->layout.payload = screenLayout_.encodeLayoutSync(peer->layout.revision).value_or(Bytes{});
+    }
+    saveConfig();
+}
+
+void Engine::refreshLayoutScene() {
+    if (!identity_ || !config_.trusted) return;
+    const bool primary = mainActive_ && mainLink_ && !mainLink_->failed && mainLink_->peerId == config_.peer &&
+                         roleMachine_.peerLocality() != PeerLinkLocality::remoteTunnel;
+    // On a wired desk, wait for the paired peer's presence before selecting
+    // its Wi-Fi scene or a direct-link fallback. Do not switch on disconnect.
+    if (!localSsid_ && (!primary || ((mainCapabilities_ & capInputEnvironment) &&
+        (!mainLink_->lastInputPresenceAt || nowMs() - mainLink_->lastInputPresenceAt > 12000)))) return;
+    const auto& ssid = localSsid_ ? localSsid_ : mainLink_->sharedDeskSsid;
+    const std::string source = ssid ? "wifi:" + *ssid :
+        roleMachine_.peerLocality() == PeerLinkLocality::thunderboltDirect ? "thunderbolt" : "default";
+    if (source != layoutSceneSource_) {
+        Bytes seed;
+        append(seed, identity_->deviceId);
+        append(seed, source);
+        layoutSceneKey_ = hex(sha256(seed));
+        layoutSceneSource_ = source;
+        if (mainLink_) mainLink_->resetLayoutSync(true);
+        layoutHistoryPeer_.reset();
+        layoutUndo_.clear();
+        layoutRedo_.clear();
+        lastEdgeKey_.clear();
+    }
+    auto* peer = trustStore_.findTrustedMutable(config_.peer);
+    if (!peer || peer->layout.scene == layoutSceneKey_) return;
+    if (peer->layout.scene.empty()) {
+        // Migrate the old, unscoped offset exactly once.
+        peer->layout.scene = layoutSceneKey_;
+        if (peer->layout.hasOffset || peer->layout.revision > 1) saveConfig();
+        return;
+    }
+    if (controllerRequesting_ || controllerCapturing_ || lease_ || fileDragActive() || platform_.leftButtonHeld()) return;
+    auto& scenes = peer->otherLayouts;
+    auto found = std::find_if(scenes.begin(), scenes.end(), [&](const auto& item) {
+        return item.scene == layoutSceneKey_;
+    });
+    PeerLayoutRecord next;
+    if (found != scenes.end()) {
+        next = std::move(*found);
+        scenes.erase(found);
+    } else next.scene = layoutSceneKey_;
+    if (peer->layout.hasOffset || peer->layout.revision > 1) scenes.push_back(std::move(peer->layout));
+    if (scenes.size() > previousLayoutScenes) scenes.erase(scenes.begin());
+    peer->layout = std::move(next);
+    config_.hasPeerLayoutOffset = peer->layout.hasOffset;
+    config_.peerLayoutOffsetX = peer->layout.x;
+    config_.peerLayoutOffsetY = peer->layout.y;
     rebuildScreenLayout();
     saveConfig();
-    syncEdgeMonitor();
+}
+
+bool Engine::canSyncLayout() const {
+    return config_.freeHandoff && !config_.inputEmergencyPaused && !sessionLocked_ &&
+           config_.trusted && config_.peerIncludedInLayout && identity_ && mainActive_ &&
+           mainLink_ && !mainLink_->failed && !mainLink_->isMesh && mainLink_->peerId == config_.peer &&
+           mainLink_->inputBinding == mainBinding_ && (mainCapabilities_ & capInput) &&
+           (mainCapabilities_ & capScreenLayoutSync) && roleMachine_.peerIsSameDesk() &&
+           !roleMachine_.receiverPausedByUser() && !roleMachine_.peerReceiverPaused() &&
+           (!(mainCapabilities_ & capInputEnvironment) ||
+            (mainLink_->lastInputPresenceAt && nowMs() - mainLink_->lastInputPresenceAt <= 12000)) &&
+           roleMachine_.peerLocality() != PeerLinkLocality::remoteTunnel;
+}
+
+void Engine::syncLayout(std::uint64_t now) {
+    if (!mainLink_) return;
+    auto& link = *mainLink_;
+    if (!canSyncLayout()) {
+        link.resetLayoutSync();
+        return;
+    }
+    // A wired peer may still be debouncing its borrowed Wi-Fi scene when
+    // the first announcement arrives. Retry once, without creating an edit.
+    if (link.repeatInitialLayoutAt && now >= link.repeatInitialLayoutAt) {
+        link.repeatInitialLayoutAt = 0;
+        link.sentLayoutRevision = 0;
+    }
+    auto* peer = trustStore_.findTrustedMutable(config_.peer);
+    if (!peer || peer->layout.scene != layoutSceneKey_ ||
+        (!link.pendingLayout && link.sentLayoutRevision == peer->layout.revision)) return;
+    // Do not change a live crossing, a file drop or an in-progress layout drag.
+    if (peerTargets_.empty() || localDisplays_.empty() || controllerRequesting_ || controllerCapturing_ ||
+        lease_ || fileDragActive() || platform_.leftButtonHeld()) return;
+
+    if (link.pendingLayout) {
+        auto incoming = std::move(*link.pendingLayout);
+        link.pendingLayout.reset();
+        const auto revision = incoming.generation;
+        bool reply = revision < peer->layout.revision;
+        if (!reply) {
+            ScreenLayoutEngine candidate;
+            {
+                std::lock_guard lock(layoutMutex_);
+                candidate = screenLayout_;
+            }
+            if (candidate.applyLayoutSync(incoming.payload) && candidate.peerOffset()) {
+                const auto& displays = candidate.displays();
+                const bool same = std::all_of(displays.begin(), displays.end(), [&](const LayoutDisplay& d) {
+                    const auto* current = screenLayout_.findDisplay(d.deviceFingerprint, d.displayId);
+                    return current && std::abs(current->frame.x - d.frame.x) < 0.001 &&
+                        std::abs(current->frame.y - d.frame.y) < 0.001 &&
+                        std::abs(current->frame.width - d.frame.width) < 0.001 &&
+                        std::abs(current->frame.height - d.frame.height) < 0.001;
+                });
+                const bool newer = revision > peer->layout.revision;
+                // Device IDs sort in the same order as their uppercase hex fingerprints.
+                reply = !newer && !same && identity_->deviceId > config_.peer;
+                if (!reply && (newer || !same)) {
+                    // Persist only this pair, retargeted to the local coordinate system.
+                    auto local = candidate.encodeLayoutSync(revision);
+                    if (!local) return;
+                    peer->layout.revision = revision;
+                    peer->layout.payload = std::move(*local);
+                    config_.hasPeerLayoutOffset = true;
+                    config_.peerLayoutOffsetX = candidate.peerOffset()->first;
+                    config_.peerLayoutOffsetY = candidate.peerOffset()->second;
+                    if (!same) {
+                        layoutUndo_.clear();
+                        layoutRedo_.clear();
+                        lastEdgeKey_.clear();
+                        std::lock_guard lock(layoutMutex_);
+                        screenLayout_ = std::move(candidate);
+                        ++layoutRevision_;
+                    }
+                    saveConfig();
+                }
+                if (!reply) {
+                    link.sentLayoutRevision = revision;
+                    link.layoutOffered = true;
+                    link.repeatInitialLayoutAt = 0;
+                }
+            }
+        }
+        // A peer may have just re-enabled sharing. Answer a stale announcement
+        // once per version, never echo a version we accepted.
+        if (reply && link.answeredLayoutRevision != peer->layout.revision) {
+            link.answeredLayoutRevision = peer->layout.revision;
+            if (!link.repeatInitialLayoutAt) link.sentLayoutRevision = 0;
+        }
+    }
+    if (link.sentLayoutRevision == peer->layout.revision || now < link.nextLayoutAttempt) return;
+    link.nextLayoutAttempt = now + 1000;
+    try {
+        InputLeaseMessage message;
+        message.kind = LeaseKind::layoutSync;
+        message.generation = peer->layout.revision;
+        {
+            std::lock_guard lock(layoutMutex_);
+            auto layout = screenLayout_.encodeLayoutSync(message.generation);
+            if (!layout) return;
+            message.payload = std::move(*layout);
+        }
+        auto body = encodeControlInputLease(mainBinding_, encodeInputLease(message));
+        if (body.size() > mainPeerReceiveMaximum_) return;
+        sendControl(body);
+        if (!link.layoutOffered) link.repeatInitialLayoutAt = now + 5000;
+        link.layoutOffered = true;
+        link.sentLayoutRevision = message.generation;
+        link.nextLayoutAttempt = 0;
+    } catch (const std::exception&) {
+        appendLog("屏幕排布暂未同步，将自动重试", "WARN", "input");
+    }
 }
 
 void Engine::rebuildScreenLayout() {
@@ -6428,6 +6682,10 @@ void Engine::rebuildScreenLayout() {
     std::lock_guard lock(layoutMutex_);
     screenLayout_.rebuild(localFp, localDisplays_, localDisplayScale_, peerFp, peerDisplays,
                           config_.peerIncludedInLayout && !peerDisplays.empty(), savedOffset);
+    if (config_.trusted && config_.peerIncludedInLayout) {
+        const auto* peer = trustStore_.findTrusted(config_.peer);
+        if (peer && !peer->layout.payload.empty()) screenLayout_.applyLayoutSync(peer->layout.payload, true);
+    }
     ++layoutRevision_;
 }
 
@@ -6471,6 +6729,7 @@ void Engine::syncPeerLinkContext() {
         locality = classifyPeerLinkLocality(remoteAddr, localAddresses_);
     }
     roleMachine_.setPeerLinkContext(locality, config_.peerIncludedInLayout);
+    refreshLayoutScene();
 }
 
 void Engine::broadcastControllerPresence(bool force) {
@@ -6581,10 +6840,19 @@ void Engine::setPhase(EnginePhase phase, const std::string& status) {
 
 void Engine::refreshLocalDisplays() {
     try {
-        localDisplays_ = platform_.displays();
+        auto displays = platform_.displays();
         const double scale = platform_.displayScale();
-        if (std::isfinite(scale) && scale >= 0.5 && scale <= 6.0) localDisplayScale_ = scale;
+        const bool validScale = std::isfinite(scale) && scale >= 0.5 && scale <= 6.0;
+        const bool changed = (validScale && localDisplayScale_ != scale) ||
+            !std::is_permutation(localDisplays_.begin(), localDisplays_.end(), displays.begin(), displays.end(),
+            [](const DisplayDescriptor& a, const DisplayDescriptor& b) {
+                return a.id == b.id && a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height &&
+                       a.scale == b.scale;
+            });
+        localDisplays_ = std::move(displays);
+        if (validScale) localDisplayScale_ = scale;
         rebuildScreenLayout();
+        if (changed && mainActive_ && mainLink_ && (mainCapabilities_ & capInput)) announceTargets(*mainLink_);
     } catch (...) {
     }
 }
@@ -8482,9 +8750,9 @@ void Engine::syncPrimaryToTrustStore() {
         rec->clipboardFilesEnabled = config_.clipboardFilesEnabled;
         rec->inputAllowed = config_.inputAllowed;
         rec->peerIncludedInLayout = config_.peerIncludedInLayout;
-        rec->hasPeerLayoutOffset = config_.hasPeerLayoutOffset;
-        rec->peerLayoutOffsetX = config_.peerLayoutOffsetX;
-        rec->peerLayoutOffsetY = config_.peerLayoutOffsetY;
+        rec->layout.hasOffset = config_.hasPeerLayoutOffset;
+        rec->layout.x = config_.peerLayoutOffsetX;
+        rec->layout.y = config_.peerLayoutOffsetY;
         rec->cachedPeerDisplays = config_.cachedPeerDisplays;
     }
 }
@@ -8512,9 +8780,9 @@ void Engine::loadPrimaryFromTrustStore(const DeviceId& peerId) {
     config_.clipboardFilesEnabled = rec->clipboardFilesEnabled;
     config_.inputAllowed = rec->inputAllowed;
     config_.peerIncludedInLayout = rec->peerIncludedInLayout;
-    config_.hasPeerLayoutOffset = rec->hasPeerLayoutOffset;
-    config_.peerLayoutOffsetX = rec->peerLayoutOffsetX;
-    config_.peerLayoutOffsetY = rec->peerLayoutOffsetY;
+    config_.hasPeerLayoutOffset = rec->layout.hasOffset;
+    config_.peerLayoutOffsetX = rec->layout.x;
+    config_.peerLayoutOffsetY = rec->layout.y;
     config_.cachedPeerDisplays = rec->cachedPeerDisplays;
 }
 
@@ -8538,6 +8806,7 @@ void Engine::demotePrimaryPeer() {
     demoted.peerShelfParticipant = shelfParticipant;
     demoted.peerClipboardFiles = clipboardParticipant;
     if (mainLink_) {
+        mainLink_->resetLayoutSync(true);
         demoted.link = std::move(mainLink_);
         demoted.link->label = "mesh";
         demoted.link->peerId = oldPrimary;

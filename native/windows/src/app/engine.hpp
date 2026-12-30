@@ -872,11 +872,19 @@ class Engine {
     InputRoleMachine roleMachine_;
     double localDisplayScale_ = 1.0;
     std::uint64_t layoutRevision_ = 0;
-    using SavedOffset = std::optional<std::pair<double, double>>;
+    struct SavedOffset {
+        std::optional<std::pair<double, double>> offset;
+        Bytes layout;
+    };
     std::deque<SavedOffset> layoutUndo_, layoutRedo_;
     std::optional<DeviceId> layoutHistoryPeer_;
     SavedOffset currentLayoutOffset() const;
     void restoreLayoutOffset(bool redo);
+    void saveLayoutEdit();
+    void refreshLayoutScene();
+    std::string layoutSceneSource_, layoutSceneKey_;
+    bool canSyncLayout() const;
+    void syncLayout(std::uint64_t now);
     std::uint64_t lastPresenceSent_ = 0;
     std::optional<std::string> localSsid_;
     std::uint64_t lastWifiSsidPoll_ = 0;

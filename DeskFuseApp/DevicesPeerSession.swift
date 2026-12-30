@@ -2816,6 +2816,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 }
                 self.inputRemoteTopology = generation
                 self.inputRemoteDisplays = displays
+                self.resetScreenLayoutOffer()
                 DFLog.info("input", "\(self.logTag) received topology displays=\(displays.count)")
                 self.restoringScreenLayout = true
                 if let saved = self.runtime?.preferences.screenLayouts[self.peer.deviceID.fingerprint] {
@@ -2830,12 +2831,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 }
                 self.restoringScreenLayout = false
                 self.coordinator?.remoteTopologyChanged(self)
-                self.coordinator?.syncSavedScreenLayoutToPeer(self)
             case let .layoutSync(revision, payload):
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    await self.coordinator?.receiveRemoteScreenLayout(payload, revision: revision, from: self)
-                }
+                self.coordinator?.receiveRemoteScreenLayout(payload, revision: revision, from: self)
             case let .displayWallpaper(displayID, jpeg):
                 if jpeg.isEmpty {
                     self.inputRemoteWallpapers.removeValue(forKey: displayID)
@@ -2914,14 +2911,60 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         }
     }
 
-    func sendScreenLayout(_ layout: ScreenLayout, revision: UInt64) {
-        guard let opened = main, opened.isActive, opened.screenLayoutSyncAvailable else { return }
-        guard let payload = try? ScreenLayoutStore.encode(layout),
+    // Keep only the newest geometry while a lease, topology refresh or local edit is in flight.
+    var pendingScreenLayout: (scene: InputSceneKey, layout: ScreenLayout)?
+    private var offeredScreenLayout: (scene: InputSceneKey, layout: ScreenLayout)?
+    private var firstLayoutRetry: (scene: InputSceneKey, after: UInt64)?
+    private var answeredScreenLayout: (scene: InputSceneKey, revision: UInt64)?
+
+    func resetScreenLayoutOffer() {
+        offeredScreenLayout = nil
+        firstLayoutRetry = nil
+        answeredScreenLayout = nil
+    }
+
+    // A previous send may have arrived while sharing was paused on the other end.
+    func allowScreenLayoutReply(scene: InputSceneKey, revision: UInt64) {
+        guard offeredScreenLayout?.scene == scene, offeredScreenLayout?.layout.revision == revision,
+              answeredScreenLayout?.scene != scene || answeredScreenLayout?.revision != revision else { return }
+        answeredScreenLayout = (scene, revision)
+        offeredScreenLayout = nil
+    }
+
+    func sendScreenLayout(_ layout: ScreenLayout, scene: InputSceneKey, alreadyReceived: Bool = false) {
+        // A wired Mac may still be adopting the sender's Wi-Fi scene when the
+        // first announcement arrives. Retry just once after its debounce window.
+        let now = NativePairingClock.milliseconds
+        if firstLayoutRetry?.scene != scene {
+            firstLayoutRetry = (scene, now + InputSharingEnvironmentRules.ssidDebounceMs * 2 + 1_000)
+        }
+        if alreadyReceived {
+            offeredScreenLayout = (scene, layout)
+            firstLayoutRetry = (scene, .max)
+            return
+        }
+        let retry = now >= (firstLayoutRetry?.after ?? .max)
+        guard let opened = main, opened.isActive, opened.screenLayoutSyncAvailable,
+              retry || offeredScreenLayout?.scene != scene || offeredScreenLayout?.layout != layout,
+              let payload = try? ScreenLayoutStore.encode(layout),
               payload.count <= InputLeaseWireMessage.maximumLayoutPayloadBytes else { return }
+        if retry { firstLayoutRetry = (scene, .max) }
+        offeredScreenLayout = (scene, layout)
+        let presence = inputEnvironmentDelivery
         Task { [weak self, weak opened] in
+            await presence?.value
             guard let self, let opened, self.main === opened, opened.isActive else { return }
-            try? await opened.sendInputLease(.layoutSync(revision: revision, payload: payload)) {
-                self.main === opened && opened.isActive
+            do {
+                try await opened.sendInputLease(.layoutSync(revision: layout.revision, payload: payload)) {
+                    self.main === opened && opened.isActive && self.offeredScreenLayout?.scene == scene &&
+                        self.offeredScreenLayout?.layout == layout && self.coordinator?.currentInputSceneKey == scene &&
+                        self.coordinator?.canSendScreenLayout(to: self) == true
+                }
+            } catch {
+                // A full control queue can retry the current revision on the next environment tick.
+                if self.main === opened, self.offeredScreenLayout?.scene == scene, self.offeredScreenLayout?.layout == layout {
+                    self.offeredScreenLayout = nil
+                }
             }
         }
     }
@@ -3151,6 +3194,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         inputRemoteDisplays = []
         inputRemoteWallpapers = [:]
         inputRemoteTopology = 0
+        pendingScreenLayout = nil
+        resetScreenLayoutOffer()
     }
 
     private func persistScreenLayout() {

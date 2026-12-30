@@ -81,10 +81,14 @@ extension DevicesModel {
     }
 
     func arbitraryLayoutStore(for sceneKey: InputSceneKey) -> ScreenLayoutStore {
-        NativeScreenLayout.store(
+        // All reads and writes for one scene share the same serial store.
+        if let store = layoutStores[sceneKey] { return store }
+        let store = NativeScreenLayout.store(
             directory: directory.appendingPathComponent("ScreenLayouts", isDirectory: true),
             sceneKey: sceneKey
         )
+        layoutStores[sceneKey] = store
+        return store
     }
 
     func currentInputPeerContexts(for engine: InputEnvironmentEngine? = nil) -> [String: PeerLinkContext] {
@@ -303,9 +307,7 @@ extension DevicesModel {
                   receiveOwner == nil || receiveOwner === peer
             else { return false }
             if isPeerIncludedInScreenLayout(id) { return true }
-            guard let prefs = runtime?.preferences, env.controlledByPeer == id,
-                  !prefs.hasExplicitScreenIncludedPeers(forSceneKey: currentInputSceneStorageKey),
-                  !prefs.hasExplicitScreenIncludedPeers(forSceneKey: nil) else { return false }
+            guard implicitLayoutPeer == id else { return false }
             return receiveOwner === peer || (routingLayoutScene == env.sceneKey &&
                 routingLayout?.displays.contains(where: { $0.deviceFingerprint == id }) == true)
         }
@@ -331,7 +333,7 @@ extension DevicesModel {
         if !screenCrossing { stopBoundaryMonitor() }
     }
 
-    private func syncFreeHandoffMonitor() {
+    func syncFreeHandoffMonitor() {
         guard handoffPeer != nil else { stopFreeHandoffMonitor(); return }
         // Listen for a physical edge hit without arming capture or reserving the input stack.
         // Reuse this feed after election so the sample that crossed the seam is not lost.
@@ -375,25 +377,7 @@ extension DevicesModel {
         guard isPeerIncludedInScreenLayout(id) else { return false }
         enableAsInputController(rememberSelection: false)
         guard canConfigureInputLayout, receiveOwner == nil else { return false }
-        // Local edits made while receiving become authoritative only on actual takeover.
-        // A receiver will reject a layout which arrives before the controller announcement.
-        if usesArbitraryScreenLayout, routingLayoutScene == currentInputSceneKey, let layout = routingLayout {
-            let scene = currentInputSceneKey
-            let announcements = onlineIncludedScreenSessions.compactMap(\.inputEnvironmentDelivery)
-            Task { [weak self] in
-                for announcement in announcements { await announcement.value }
-                guard let self, !self.stopping, !self.inputEmergencyPaused, self.connectionBlocks.isEmpty,
-                      self.currentInputSceneKey == scene, self.routingLayout?.displays == layout.displays,
-                      self.canConfigureInputLayout, let env = self.inputEnvironment else { return }
-                let included = self.onlineIncludedScreenSessions.filter {
-                    env.sameDeskPeers.contains($0.id.fingerprint) && $0.inputPeerLinkLocality != .remoteTunnel
-                }
-                let allowed = Set(included.map(\.id.fingerprint))
-                if !allowed.isEmpty, let shared = try? layout.filteringPeers(allowed) {
-                    self.broadcastScreenLayout(shared)
-                }
-            }
-        }
+        // Taking over changes input ownership, never the saved layout revision.
         return true
     }
 
@@ -559,6 +543,7 @@ extension DevicesModel {
 
         let previousCanConfigure = inputEnvironment?.canConfigureLayout ?? false
         let previousSceneKey = inputEnvironment?.sceneKey
+        let previousDeskPeers = inputEnvironment?.sameDeskPeers ?? []
 
         engine.tick(
             nowMs: nowMs,
@@ -603,6 +588,13 @@ extension DevicesModel {
         syncGroupPauseKey()
         sharedShelf.reconcile()
 
+        // Targets may arrive before presence establishes same-desk membership.
+        // In that order the first composition could have filtered out this peer.
+        let joinedLayout = freeHandoffEnabled && !next.pendingTransition &&
+            next.sameDeskPeers.subtracting(previousDeskPeers).contains { id in
+                isPeerIncludedInScreenLayout(id) && sessionForFingerprint(id)?.inputRemoteDisplays.isEmpty == false
+            }
+
         // Enforce strict controller vs controlled separation.
         if next.canConfigureLayout {
             for session in sessions where session.inputReceiving {
@@ -612,7 +604,7 @@ extension DevicesModel {
                 owner.revokeInputTarget()
                 releaseReceiveOwner(owner)
             }
-            if shouldReloadLayout || !previousCanConfigure || previousSceneKey != next.sceneKey {
+            if shouldReloadLayout || !previousCanConfigure || previousSceneKey != next.sceneKey || joinedLayout {
                 loadScreenLayout()
             }
             autoEnableCrossingIfReady()
@@ -624,7 +616,7 @@ extension DevicesModel {
                 layoutController.close()
                 self.layoutController = nil
             }
-            if freeHandoffEnabled, !next.pendingTransition, previousSceneKey != next.sceneKey {
+            if freeHandoffEnabled, !next.pendingTransition, previousSceneKey != next.sceneKey || joinedLayout {
                 loadScreenLayout()
             }
             for session in sessions where session.mainActive {
@@ -640,10 +632,12 @@ extension DevicesModel {
             lastInputEnvironmentBroadcastMs = nowMs
             broadcastInputEnvironment(engine.presenceMessage())
         }
+        synchronizeScreenLayouts()
     }
 
     func loadScreenLayout(present: Bool = false) {
         layoutLoad?.cancel()
+        layoutLoad = nil
         guard identity != nil, !inputLocalDisplays.isEmpty else { return }
         if present, !canConfigureInputLayout { return }
         let sceneKey = currentInputSceneKey
@@ -651,7 +645,8 @@ extension DevicesModel {
         let fallbackStore = sceneKey != .defaultScene ? arbitraryLayoutStore(for: .defaultScene) : nil
         let localDisplays = inputLocalDisplays
         let preferred = primaryScreenSession
-        let includedPeerSet = Set(includedScreenPeers.map(\.deviceID.fingerprint))
+        var includedPeerSet = Set(includedScreenPeers.map(\.deviceID.fingerprint))
+        if let neighbor = implicitLayoutPeer { includedPeerSet.insert(neighbor) }
         var layoutPeers: [ScreenLayoutPeerDisplays] = []
         for session in onlineIncludedScreenSessions where !session.inputRemoteDisplays.isEmpty {
             if let peer = try? ScreenLayoutPeerDisplays(device: session.peer.deviceID, displays: session.inputRemoteDisplays) {
@@ -668,6 +663,12 @@ extension DevicesModel {
             deviceNames[session.peer.deviceID.fingerprint] = session.peer.name
         }
         layoutLoad = Task { [weak self] in
+            defer {
+                if !Task.isCancelled {
+                    self?.layoutLoad = nil
+                    self?.synchronizeScreenLayouts()
+                }
+            }
             do {
                 let wifiSaved = try await store.load()
                 let rawSaved: ScreenLayout?
@@ -680,15 +681,16 @@ extension DevicesModel {
                 }
                 let saved = rawSaved.flatMap { try? $0.filteringPeers(includedPeerSet) }
                 guard !Task.isCancelled, let self, let identity = self.identity, self.currentInputSceneKey == sceneKey else { return }
-                let layout = try NativeScreenLayout.compose(
+                let composed = try NativeScreenLayout.compose(
                     localDevice: identity.deviceID,
                     localDisplays: localDisplays,
                     peers: layoutPeers,
                     saved: saved,
                     preferredSide: preferred?.remoteScreenSide
                 )
-                // Composition increments the revision even for an unchanged desk.
-                // Keep move history only across identical display geometry in the same scene.
+                // Rebuilding a topology is not an edit. A default-scene fallback is only
+                // a seed and must never outrank explicit edits in a new scene.
+                let layout = try composed.updatingDisplays(composed.displays, revision: wifiSaved?.revision ?? 1)
                 if let previous = self.routingLayout, self.layoutHistoryScene == self.currentInputSceneKey,
                    self.layoutHistoryRevision == previous.revision, previous.displays == layout.displays {
                     self.layoutHistoryRevision = layout.revision
@@ -700,9 +702,7 @@ extension DevicesModel {
                 self.routingLayoutScene = sceneKey
                 self.routingLayout = layout
                 self.usesArbitraryScreenLayout = saved != nil
-                if let saved {
-                    self.lastSyncedLayoutRevision = max(self.lastSyncedLayoutRevision, saved.revision)
-                }
+                if saved != nil { self.alignLegacyScreenSides(layout) }
                 let unavailable = self.unavailableLayoutDisplays(layout)
                 if present, self.canConfigureInputLayout {
                     self.setScreenCrossing(false)
@@ -713,12 +713,14 @@ extension DevicesModel {
                         deviceNames: deviceNames
                     )
                     controller.model.didSave = { [weak self, weak controller] saved in
-                        guard let self, self.canConfigureInputLayout else { return }
+                        guard let self, self.canConfigureInputLayout, self.currentInputSceneKey == sceneKey,
+                              self.layoutController === controller else { return }
                         self.routingLayout = saved
                         self.usesArbitraryScreenLayout = true
                         self.activeLayoutDisplay = nil
                         self.boundaryPoint = nil
                         controller?.model.setUnavailable(self.unavailableLayoutDisplays(saved))
+                        self.alignLegacyScreenSides(saved)
                         self.broadcastScreenLayout(saved)
                     }
                     self.layoutController?.close()
@@ -811,11 +813,9 @@ extension DevicesModel {
                let pruned = try? existing.filteringPeers(includedSet),
                let identity = self.identity {
                 let nowMs = UInt64(max(1, Int64(Date().timeIntervalSince1970 * 1000)))
-                let revision = max(nowMs, max(self.lastSyncedLayoutRevision, pruned.revision) &+ 1)
+                let revision = max(nowMs, pruned.revision &+ 1)
                 if let retargeted = try? pruned.retargeted(toLocalDevice: identity.deviceID, revision: revision) {
                     try? await targetStore.save(retargeted)
-                    self.lastSyncedLayoutRevision = revision
-                    self.broadcastScreenLayout(retargeted)
                 }
             }
             self.loadScreenLayout()
@@ -836,7 +836,7 @@ extension DevicesModel {
 
     var canMoveInputScreens: Bool {
         guard showsInputLayout, !inputEmergencyPaused, !stopping, connectionBlocks.isEmpty,
-              !savingLayoutMove, !inputControlling, canChangeLocalInput,
+              !savingLayoutMove, layoutLoad == nil, !inputControlling, canChangeLocalInput,
               let env = inputEnvironment, !env.pendingTransition, routingLayoutScene == env.sceneKey else { return false }
         // The engine only consumes layoutPending once this Mac is actually elected.
         // A receiver can edit its own fully loaded scene in the meantime.
@@ -870,8 +870,9 @@ extension DevicesModel {
                 dy: dy,
                 ignoring: unavailableLayoutDisplays(current)
             )
+            guard moved.displays != current.displays else { return }
             let nowMs = UInt64(max(1, Int64(Date().timeIntervalSince1970 * 1000)))
-            let revision = max(nowMs, max(lastSyncedLayoutRevision, moved.revision) &+ 1)
+            let revision = max(nowMs, max(current.revision, moved.revision) &+ 1)
             let updated = try moved.retargeted(toLocalDevice: identity.deviceID, revision: revision)
             try await targetStore.save(updated)
             guard currentInputSceneKey == scene, routingLayout?.displays == current.displays, !stopping,
@@ -890,7 +891,6 @@ extension DevicesModel {
             }
             layoutHistoryScene = scene
             layoutHistoryRevision = revision
-            lastSyncedLayoutRevision = revision
             routingLayout = updated
             usesArbitraryScreenLayout = true
             activeLayoutDisplay = nil
@@ -899,122 +899,10 @@ extension DevicesModel {
             layoutController?.model.apply(updated)
             layoutController?.model.setUnavailable(unavailableLayoutDisplays(updated))
 
-            // Keep legacy remoteScreenSide roughly aligned when a direct seam connects local & peer.
-            let localFingerprint = identity.deviceID.fingerprint
-            for session in sessions where session.mainActive {
-                let peerFingerprint = session.peer.deviceID.fingerprint
-                guard let seam = updated.allSeams().first(where: {
-                    $0.source.deviceFingerprint == localFingerprint
-                        && $0.target.deviceFingerprint == peerFingerprint
-                }) else { continue }
-                let side: ScreenSide = switch seam.sourceEdge {
-                case .left: .left
-                case .right: .right
-                case .above: .above
-                case .below: .below
-                }
-                if session.remoteScreenSide != side {
-                    restoringScreenLayout = true
-                    session.remoteScreenSide = side
-                    restoringScreenLayout = false
-                }
-            }
+            alignLegacyScreenSides(updated)
             broadcastScreenLayout(updated)
         } catch {
             inputError = NativeScreenLayout.message(for: error)
-        }
-    }
-
-    func broadcastScreenLayout(_ layout: ScreenLayout) {
-        guard canConfigureInputLayout else { return }
-        let nowMs = UInt64(max(1, Int64(Date().timeIntervalSince1970 * 1000)))
-        let revision = max(nowMs, max(lastSyncedLayoutRevision, layout.revision))
-        lastSyncedLayoutRevision = revision
-        let sameDesk = inputEnvironment?.sameDeskPeers
-        for session in sessions where session.mainActive && session.screenLayoutSyncAvailable {
-            let fp = session.peer.deviceID.fingerprint
-            guard sameDesk?.contains(fp) ?? true, isPeerIncludedInScreenLayout(fp) else { continue }
-            if freeHandoffEnabled, session.inputPeerLinkLocality == .remoteTunnel { continue }
-            session.sendScreenLayout(layout, revision: revision)
-        }
-    }
-
-    func syncSavedScreenLayoutToPeer(_ session: DevicesPeerSession) {
-        guard canConfigureInputLayout, session.mainActive, session.screenLayoutSyncAvailable,
-              routingLayoutScene == currentInputSceneKey, usesArbitraryScreenLayout, let layout = routingLayout else { return }
-        if freeHandoffEnabled, session.inputPeerLinkLocality == .remoteTunnel { return }
-        let peerFP = session.peer.deviceID.fingerprint
-        guard inputEnvironment?.sameDeskPeers.contains(peerFP) ?? true,
-              isPeerIncludedInScreenLayout(peerFP) else { return }
-        guard layout.displays.contains(where: { $0.deviceFingerprint == peerFP }) else { return }
-        let revision = max(lastSyncedLayoutRevision, max(layout.revision, 1))
-        lastSyncedLayoutRevision = revision
-        session.sendScreenLayout(layout, revision: revision)
-    }
-
-    func receiveRemoteScreenLayout(_ payload: Data, revision: UInt64, from session: DevicesPeerSession) async {
-        // Local edits do not authorize a receiver to overwrite the active controller's layout.
-        guard !canConfigureInputLayout, !inputEmergencyPaused, !savingLayoutMove,
-              inputEnvironment?.controlledByPeer == session.peer.deviceID.fingerprint,
-              inputEnvironment?.pendingTransition != true else { return }
-        if freeHandoffEnabled, session.inputPeerLinkLocality == .remoteTunnel { return }
-        guard !inputControlling, let identity, !inputLocalDisplays.isEmpty else { return }
-        guard revision > lastSyncedLayoutRevision else { return }
-        let scene = currentInputSceneKey
-        let targetStore = arbitraryLayoutStore(for: scene)
-        do {
-            let remote = try ScreenLayoutStore.decode(payload)
-            let retargeted = try remote.retargeted(toLocalDevice: identity.deviceID, revision: revision)
-            let sameDesk = inputEnvironment?.sameDeskPeers
-            var layoutPeers: [ScreenLayoutPeerDisplays] = []
-            for peerSession in sessions where peerSession.mainActive && !peerSession.inputRemoteDisplays.isEmpty {
-                let peerFP = peerSession.peer.deviceID.fingerprint
-                guard sameDesk?.contains(peerFP) ?? true else { continue }
-                if let peer = try? ScreenLayoutPeerDisplays(device: peerSession.peer.deviceID, displays: peerSession.inputRemoteDisplays) {
-                    layoutPeers.append(peer)
-                }
-            }
-            let merged = try NativeScreenLayout.compose(
-                localDevice: identity.deviceID,
-                localDisplays: inputLocalDisplays,
-                peers: layoutPeers,
-                saved: retargeted,
-                preferredSide: primarySession?.remoteScreenSide
-            )
-            lastSyncedLayoutRevision = revision
-            try await targetStore.save(merged)
-            guard !stopping, !canConfigureInputLayout, !inputControlling, !inputEmergencyPaused,
-                  currentInputSceneKey == scene, revision == lastSyncedLayoutRevision,
-                  inputEnvironment?.controlledByPeer == session.id.fingerprint else { return }
-            routingLayoutScene = scene
-            routingLayout = merged
-            usesArbitraryScreenLayout = true
-            activeLayoutDisplay = nil
-            boundaryPoint = nil
-            layoutController?.model.apply(merged)
-            layoutController?.model.setUnavailable(unavailableLayoutDisplays(merged))
-
-            let localFingerprint = identity.deviceID.fingerprint
-            for peerSession in sessions where peerSession.mainActive {
-                let peerFingerprint = peerSession.peer.deviceID.fingerprint
-                guard let seam = merged.allSeams().first(where: {
-                    $0.source.deviceFingerprint == localFingerprint
-                        && $0.target.deviceFingerprint == peerFingerprint
-                }) else { continue }
-                let side: ScreenSide = switch seam.sourceEdge {
-                case .left: .left
-                case .right: .right
-                case .above: .above
-                case .below: .below
-                }
-                if peerSession.remoteScreenSide != side {
-                    restoringScreenLayout = true
-                    peerSession.remoteScreenSide = side
-                    restoringScreenLayout = false
-                }
-            }
-        } catch {
-            recordDiagnostic("remote screen layout sync ignored: \(error)")
         }
     }
 

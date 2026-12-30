@@ -51,6 +51,8 @@ struct LayoutRect {
     double width = 0;
     double height = 0;
 
+    bool operator==(const LayoutRect&) const = default;
+
     double minX() const { return x; }
     double maxX() const { return x + width; }
     double minY() const { return y; }
@@ -95,6 +97,7 @@ struct LayoutDisplay {
     bool isLocal = false;
     LayoutRect frame;         // 2D logical layout space (pt)
     LayoutRect nativeBounds;  // OS coordinate space (Win32 px or Mac CG pt)
+    LayoutRect advertisedBounds;  // InputLease targets, always in logical points
 };
 
 struct LayoutSeam {
@@ -151,6 +154,11 @@ class ScreenLayoutEngine {
     SnapResult previewMovePeer(double dx, double dy, std::optional<double> snapDistance) const;
     std::optional<std::pair<double, double>> commitMovePeer(double dx, double dy);
 
+    // ScreenLayoutStore schema 1. Apply only to the current topology, keeping
+    // native injection bounds and device identities under local ownership.
+    std::optional<Bytes> encodeLayoutSync(std::uint64_t revision) const;
+    bool applyLayoutSync(const Bytes& payload, bool savedLocally = false);
+
     const std::vector<LayoutDisplay>& displays() const { return displays_; }
     const std::vector<LayoutSeam>& seams() const { return seams_; }
     std::optional<std::pair<double, double>> peerOffset() const { return peerOffset_; }
@@ -170,6 +178,7 @@ class ScreenLayoutEngine {
 
   private:
     void recomputeSeams();
+    bool hasPeerSeam() const;
     static bool groupsOverlap(const std::vector<LayoutRect>& moving,
                               const std::vector<LayoutRect>& stationary,
                               double dx, double dy);
