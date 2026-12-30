@@ -34,7 +34,13 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         HorizontalContentAlignment = HorizontalAlignment.Stretch,
         Padding = new Thickness(20, 8, 20, 28),
     };
-    private readonly TextBox _generalSearch = new() { PlaceholderText = "搜索通用设置", Margin = new Thickness(20, 4, 20, 4) };
+    private readonly Grid _searchBar = new() { MaxWidth = 720, Margin = new Thickness(20, 4, 20, 4) };
+    private readonly TextBox _generalSearch = new() { PlaceholderText = "搜索通用设置" };
+    private readonly Border _searchIcon = new()
+    {
+        Margin = new Thickness(11, 0, 0, 0), IsHitTestVisible = false,
+        HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center,
+    };
     private bool _pointerExpanded;
     private bool _historyExpanded, _featuresExpanded, _logsExpanded, _compatibilityExpanded;
     private TextBlock? _logText;
@@ -45,11 +51,15 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         _shell = shell;
         var layout = new Grid();
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         layout.RowDefinitions.Add(new RowDefinition());
-        layout.RowDefinitions.Insert(1, new RowDefinition { Height = GridLength.Auto });
         layout.Children.Add(_compactTabs);
-        Grid.SetRow(_generalSearch, 1);
-        layout.Children.Add(_generalSearch);
+        _generalSearch.Style = DFTheme.Style("DFSearchTextBox");
+        AutomationProperties.SetName(_generalSearch, _generalSearch.PlaceholderText);
+        _searchBar.Children.Add(_generalSearch);
+        _searchBar.Children.Add(_searchIcon);
+        Grid.SetRow(_searchBar, 1);
+        layout.Children.Add(_searchBar);
         _generalSearch.TextChanged += (_, _) =>
         {
             if (_tab != SettingsTab.General) return;
@@ -131,7 +141,8 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         _contentStack.Children.Clear();
         _logText = null;
         _updateSection = null;
-        _generalSearch.Visibility = _tab == SettingsTab.General ? Visibility.Visible : Visibility.Collapsed;
+        _searchBar.Visibility = _tab == SettingsTab.General ? Visibility.Visible : Visibility.Collapsed;
+        _searchIcon.Child = DFIcons.Make(DFIconKind.Search, 14, DFTheme.Brush("DFSecondaryTextBrush"));
         switch (_tab)
         {
             case SettingsTab.General: BuildGeneral(); break;
@@ -164,13 +175,17 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         label.Children.Add(DFIcons.Make(icon, 16, DFTheme.Brush("DFSecondaryTextBrush")));
         Grid.SetColumn(header, 1);
         label.Children.Add(header);
+        var searching = _tab == SettingsTab.General && !string.IsNullOrWhiteSpace(_generalSearch.Text);
         var section = new Expander
         {
-            Header = label, Content = body, IsExpanded = expanded || (_tab == SettingsTab.General && !string.IsNullOrWhiteSpace(_generalSearch.Text)), CornerRadius = new CornerRadius(14),
+            Header = label, Content = body, IsExpanded = expanded || searching, CornerRadius = new CornerRadius(14),
             HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
         };
-        section.Expanding += (_, _) => save(true);
-        section.Collapsed += (_, _) => save(false);
+        if (!searching)
+        {
+            section.Expanding += (_, _) => save(true);
+            section.Collapsed += (_, _) => save(false);
+        }
         return section;
     }
 
@@ -245,7 +260,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         {
             MakeSettingRow("外观模式", "", themeSeg),
             MakeSettingRow("登录时启动", startup.HasValue ? "当前用户登录 Windows 时自动打开 DeskFuse。" : "无法读取系统启动项。", loginSwitch),
-            MakeSettingRow("暂停新配对", "停止向附近设备公开配对，暂停加入新设备。已配对设备仍可发现和自动重连。",
+            MakeSettingRow("暂停新配对", "暂停接受附近设备的新配对请求。已配对设备仍可发现和自动重连。",
                 MakeSwitch(_state.NewPairingPaused, _shell.Engine.SetNewPairingPaused)),
             MakeSettingRow("保持唤醒", _state.FreeHandoff
                 ? "选择「控制时」后，跨屏发送或接收键鼠期间会阻止自动休眠。退出应用即解除。"
@@ -253,7 +268,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         }));
 
         if (Matches("剪贴板历史 收集 内容 搜索 识别 图片 文字 OCR 容量 大小 保留 天数 清理")) BuildHistory();
-        if (Matches("键鼠共享 跨屏与指针 指针尾迹 尾迹时长 鼠标轨迹 鼠标晃动轨迹 晃动 画圈 拖尾 毫秒 全屏防误触 游戏 演示 边缘 角落保护 跨屏阻力 频率 速度 快捷键 跳转 锁定 鼠标 交换 Windows Ctrl 键盘")) BuildPointerControls();
+        if (Matches("键鼠共享 跨屏与指针 跨屏保护 设备切换 键鼠输入 指针尾迹 尾迹时长 鼠标轨迹 鼠标晃动轨迹 晃动 画圈 拖尾 毫秒 全屏防误触 游戏 演示 边缘 角落保护 跨屏阻力 频率 速度 快捷键 跳转 锁定 鼠标 交换 Windows Ctrl 键盘")) BuildPointerControls();
         var roleSummary = _state.FreeHandoff ? HandoffSummary() : _state.InputRoleState switch
         {
             "activeController" => "当前为主控端（边缘跨屏" + (_state.ScreenCrossingEnabled ? "已开启" : "已暂停") + "）",
@@ -262,31 +277,27 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
             "controllerSuspended" => "主控已自动退让至其他设备",
             _ => "等待主控连接（可在键鼠共享页启用本机主控）",
         };
-        var openInputBtn = new Button
-        {
-            Style = DFTheme.Style("DFSecondaryButton"),
-            Content = "管理键鼠共享",
-            MinHeight = 28,
-            Padding = new Thickness(12, 4, 12, 4),
-            FontSize = 12,
-        };
-        openInputBtn.Click += (_, _) => _shell.Navigate(NavPage.Input);
-
         var manageClipboard = new Button { Style = DFTheme.Style("DFGlassPillButton"), Content = "管理权限" };
         manageClipboard.Click += (_, _) => _shell.NavigateSettings(SettingsTab.Permissions);
         var features = MakeRows(new UIElement[]
         {
             MakeSettingRow("剪贴板同步", ClipboardScope, manageClipboard),
-            MakeSettingRow("键鼠共享", roleSummary, openInputBtn),
+            MakeSettingRow("键鼠共享", roleSummary, OpenPage("管理键鼠共享", NavPage.Input)),
             MakeSettingRow("远程控制", "查看可用屏幕和应用。", OpenPage("查看屏幕与应用", NavPage.RemoteControl)),
             MakeSettingRow("局域网传输", "管理文件传输与手机扫码快传。", OpenPage("打开传输", NavPage.Files)),
         });
-        if (Matches("功能管理 剪贴板同步 键鼠共享 自由接管 远程桌面 远程控制 局域网传输 文件 手机"))
+        if (Matches("功能管理 剪贴板同步 键鼠共享 自由接管 跨屏 文件直拖 文件拖拽 跨屏拖放 远程桌面 远程控制 局域网传输 文件 手机"))
             _contentStack.Children.Add(Disclosure(DFIconKind.Settings, "功能管理", "剪贴板、键鼠共享、远程控制与局域网传输",
             _featuresExpanded, value => _featuresExpanded = value, features));
         if (Matches("常用工具 文件暂存区 暂存抽屉 快捷键 剪贴板浮窗 晃动 拖动")) BuildTools();
         if (_contentStack.Children.Count == 0)
-            _contentStack.Children.Add(new TextBlock { Text = "未找到匹配的通用设置", FontSize = 13 });
+            _contentStack.Children.Add(new TextBlock
+            {
+                Text = "未找到匹配的通用设置，请尝试更短的关键词。",
+                FontSize = 13, Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+                Margin = new Thickness(0, 24, 0, 0), TextAlignment = TextAlignment.Center,
+                TextWrapping = TextWrapping.Wrap,
+            });
     }
 
     private string HandoffSummary()
@@ -307,9 +318,10 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
 
     private void BuildPointerControls()
     {
+        const double pickerWidth = 132;
         ComboBox Pick(string name, NativeBridge.PointerOption option, int value, int[] choices, string[] labels)
         {
-            var control = new ComboBox { ItemsSource = labels, SelectedIndex = Array.IndexOf(choices, value), MinWidth = 112 };
+            var control = new ComboBox { ItemsSource = labels, SelectedIndex = Array.IndexOf(choices, value), MinWidth = pickerWidth };
             AutomationProperties.SetName(control, name);
             control.SelectionChanged += (_, _) =>
             {
@@ -325,23 +337,26 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         }
         var jumps = string.Join("、", _state.Peers.OrderBy(p => p.DeviceKey, StringComparer.Ordinal).Take(9)
             .Select((peer, i) => $"{i + 1} {peer.DisplayName}"));
+        var shortcuts = (_state.FreeHandoff ? "本机可跨屏时" : "本机主控时") +
+            "按住 Ctrl + Alt + Shift，再按 L 锁定或解锁，P 放行 5 秒，H 召回，0 切换本机与对方。" +
+            "\n数字键可直达已加入排布的在线设备。" + (jumps.Length == 0 ? "" : "\n" + jumps);
         var swap = Toggle("交换 Windows 和 Ctrl", NativeBridge.PointerOption.SwapModifiers, _state.PointerSwapModifiers);
         swap.IsEnabled = !_state.Controlling;
         var trail = new ComboBox
         {
             ItemsSource = new[] { "关闭", "晃动时显示", "始终显示" },
-            SelectedIndex = _shell.PointerTrailMode, MinWidth = 132,
+            SelectedIndex = _shell.PointerTrailMode, MinWidth = pickerWidth,
         };
         var duration = new ComboBox
         {
             ItemsSource = Enumerable.Range(1, 10).Select(i => $"{i * 100} 毫秒").ToArray(),
-            SelectedIndex = _shell.PointerTrailDurationMs / 100 - 1, MinWidth = 132,
+            SelectedIndex = _shell.PointerTrailDurationMs / 100 - 1, MinWidth = pickerWidth,
         };
         AutomationProperties.SetName(trail, "指针尾迹");
         AutomationProperties.SetName(duration, "尾迹时长");
         var durationRow = new StackPanel();
         durationRow.Children.Add(new Border { Height = 1, Background = DFTheme.Brush("DFDividerBrush") });
-        durationRow.Children.Add(MakeSettingRow("尾迹时长", "", duration));
+        durationRow.Children.Add(MakeSettingRow("尾迹时长", "每段轨迹从出现到消失的时间。", duration));
         durationRow.Visibility = trail.SelectedIndex == 0 ? Visibility.Collapsed : Visibility.Visible;
         void SaveTrail()
         {
@@ -357,7 +372,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         trail.SelectionChanged += (_, _) => SaveTrail();
         duration.SelectionChanged += (_, _) => SaveTrail();
         var trailSettings = new StackPanel();
-        trailSettings.Children.Add(MakeSettingRow("指针尾迹", "快速来回晃动或画圈，显示约 2 秒的指针轨迹。拖动时隐藏。", trail));
+        trailSettings.Children.Add(MakeSettingRow("指针尾迹", "选择「晃动时显示」后，快速晃动或画圈即可显示约 2 秒。拖动时隐藏。", trail));
         trailSettings.Children.Add(durationRow);
         var controls = MakeRows(new UIElement[] {
             trailSettings,
@@ -373,12 +388,12 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
                 Toggle("全屏防误触", NativeBridge.PointerOption.FullScreenGuard, _state.PointerFullScreenGuard)),
             MakeSettingRow("锁定指针", "临时停留在当前设备，Ctrl + Alt + Esc 仍可紧急返回。",
                 Toggle("锁定指针", NativeBridge.PointerOption.Locked, _state.PointerLocked)),
-            MakeSettingRow("指针快捷键", (_state.FreeHandoff ? "本机可跨屏时" : "本机主控时") + "按 Ctrl + Alt + Shift 加 L 锁定或解锁、P 放行 5 秒、H 召回、0 切换本机与当前对端。数字直达已加入布局的在线设备。" + jumps,
+            MakeSettingRow("指针快捷键", shortcuts,
                 Toggle("指针快捷键", NativeBridge.PointerOption.Shortcuts, _state.PointerShortcuts)),
             MakeSettingRow("交换 Windows 和 Ctrl", "控制其他设备时交换左右两侧修饰键，返回本机后可更改。", swap),
         });
         _contentStack.Children.Add(Disclosure(DFIconKind.Settings, "跨屏与指针",
-            _state.PointerLocked ? "已锁定指针" : "边缘保护、快捷切换与速度", _pointerExpanded, value => _pointerExpanded = value, controls));
+            _state.PointerLocked ? "已锁定指针" : "指针尾迹、速度、边缘保护与快捷切换", _pointerExpanded, value => _pointerExpanded = value, controls));
     }
 
     private Button OpenPage(string title, NavPage page)

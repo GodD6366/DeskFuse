@@ -2,6 +2,7 @@ import AppKit
 import DeskFuseAppSupport
 import DeskFuseCore
 import Foundation
+import SwiftUI
 import UniformTypeIdentifiers
 
 /// 接收端先准备文件承诺，输入执行器投递进入事件后，在对应屏幕的窗口发起系统拖拽。
@@ -370,7 +371,7 @@ private struct UncheckedCompletion: @unchecked Sendable {
     func call(_ error: Error?) { handler(error) }
 }
 
-/// Small transient notice (top-right of the main screen), for outcomes the system drag UI does not report.
+/// Small transient notice on the screen under the pointer, for outcomes the system drag UI does not report.
 @MainActor
 enum FileDragToast {
     private static var panel: NSPanel?
@@ -378,26 +379,29 @@ enum FileDragToast {
 
     static func show(_ text: String) {
         dismissal?.cancel(); panel?.orderOut(nil)
-        let label = NSTextField(labelWithString: text)
-        label.font = .systemFont(ofSize: 13, weight: .medium)
-        label.textColor = .white
-        label.lineBreakMode = .byTruncatingMiddle
-        label.maximumNumberOfLines = 2
-        label.preferredMaxLayoutWidth = 320
-        label.sizeToFit()
-        let size = NSSize(width: min(360, label.frame.width + 32), height: label.frame.height + 22)
-        let effect = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
-        effect.material = .hudWindow; effect.state = .active; effect.blendingMode = .behindWindow
-        effect.wantsLayer = true; effect.layer?.cornerRadius = 12; effect.layer?.masksToBounds = true
-        label.frame.origin = NSPoint(x: 16, y: 11)
-        effect.addSubview(label)
-        let screen = NSScreen.main ?? NSScreen.screens.first
-        let origin = NSPoint(x: (screen?.visibleFrame.maxX ?? 800) - size.width - 20, y: (screen?.visibleFrame.maxY ?? 600) - size.height - 20)
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
+        let content = HStack(spacing: DFSpace.m) {
+            DFIconTile(icon: .alert, tone: .warning)
+            VStack(alignment: .leading, spacing: DFSpace.xxs) {
+                Text("文件拖放未完成").font(DFType.bodyMedium)
+                Text(text).font(DFType.detail).dfSecondaryText().lineLimit(3)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(DFSpace.m)
+        .frame(width: DFMetrics.sideColumnWidth)
+        .fixedSize(horizontal: false, vertical: true)
+        .dfGlassFloatingSurface(cornerRadius: DFRadius.glassInner)
+        let hosting = NSHostingView(rootView: content)
+        let size = hosting.fittingSize
+        let origin = NSPoint(x: screen.visibleFrame.maxX - size.width - DFSpace.m,
+                             y: screen.visibleFrame.maxY - size.height - DFSpace.m)
         let toast = NSPanel(contentRect: NSRect(origin: origin, size: size), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         toast.level = .statusBar; toast.isOpaque = false; toast.backgroundColor = .clear; toast.hasShadow = true
         toast.ignoresMouseEvents = true; toast.isReleasedWhenClosed = false
         toast.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        toast.contentView = effect
+        toast.hidesOnDeactivate = false
+        toast.contentView = hosting
         toast.orderFrontRegardless()
         panel = toast
         dismissal = Task {

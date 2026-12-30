@@ -5,6 +5,7 @@ using System.Linq;
 using Microsoft.UI;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
@@ -101,22 +102,36 @@ public sealed class InputPage : Grid, IRefreshablePage
 
         if (_state.InputEmergencyPaused)
         {
-            var pause = new StackPanel
+            var pause = new StackPanel { Spacing = 10 };
+            pause.Children.Add(DFIcons.Make(DFIconKind.AlertCircle, 26, DFTheme.Brush("DFWarningBrush")));
+            pause.Children.Add(new TextBlock
             {
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Spacing = 12,
+                Text = "键鼠共享已紧急暂停", FontSize = 20, FontWeight = FontWeights.SemiBold,
+                Foreground = DFTheme.Brush("DFPrimaryTextBrush"), TextAlignment = TextAlignment.Center,
+            });
+            pause.Children.Add(new TextBlock
+            {
+                Text = "键鼠操作只在本机生效。其他设备需要分别恢复共享。",
+                Foreground = DFTheme.Brush("DFSecondaryTextBrush"), FontSize = 12,
+                TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap,
+            });
+            var resume = new Button
+            {
+                Content = "恢复本机共享", Style = DFTheme.Style("DFPrimaryCtaButton"),
+                HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 6, 0, 0),
             };
-            pause.Children.Add(new TextBlock { Text = "键鼠共享已紧急暂停", FontSize = 18, FontWeight = FontWeights.SemiBold });
-            pause.Children.Add(new TextBlock { Text = "所有键鼠操作留在本机。其他设备需要分别恢复。", TextWrapping = TextWrapping.Wrap });
-            var resume = new Button { Content = "恢复本机共享" };
             resume.Click += (_, _) =>
             {
                 _shell.Engine.ResumeInputLocally();
                 _shell.RefreshNow();
             };
             pause.Children.Add(resume);
-            Children.Add(pause);
+            Children.Add(new Border
+            {
+                Style = DFTheme.Style("DFCardBorder"), MaxWidth = 420, Padding = new Thickness(24),
+                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+                Child = pause,
+            });
         }
         else if (ShowsLayout)
         {
@@ -274,26 +289,7 @@ public sealed class InputPage : Grid, IRefreshablePage
             Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
         });
         header.Children.Add(title);
-        var network = BuildNetworkPill();
-        Grid.SetColumn(network, 1);
-        header.Children.Add(network);
-        var actions = BuildReceiverActionButtons(role);
-        actions.HorizontalAlignment = HorizontalAlignment.Right;
-        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        header.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        header.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        Grid.SetColumn(actions, 2);
-        header.Children.Add(actions);
-        header.SizeChanged += (_, args) =>
-        {
-            bool stack = args.NewSize.Width < (paused ? 600 : 470);
-            if (stack == (Grid.GetRow(actions) == 1)) return;
-            Grid.SetRow(actions, stack ? 1 : 0);
-            Grid.SetColumn(actions, stack ? 0 : 2);
-            Grid.SetColumnSpan(actions, stack ? 3 : 1);
-            Grid.SetColumnSpan(network, stack ? 2 : 1);
-            header.RowSpacing = stack ? 8 : 0;
-        };
+        AddHeaderActions(header, BuildReceiverActionButtons(role), paused ? 620 : 500);
         root.Children.Add(header);
 
         var panel = new Grid();
@@ -350,8 +346,6 @@ public sealed class InputPage : Grid, IRefreshablePage
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44, GridUnitType.Star) });
 
-        // The active peer in the sidebar can differ from the keyboard controller.
-        var controllerName = string.IsNullOrWhiteSpace(_state.InputControllerName) ? _state.DisplayPeerName : _state.InputControllerName;
         var link = new Grid { Height = 172, VerticalAlignment = VerticalAlignment.Top };
         Grid.SetColumnSpan(link, 3);
         var stroke = DFTheme.Brush(receiving ? "DFAccentBrush" : "DFDashedBorderBrush");
@@ -379,7 +373,7 @@ public sealed class InputPage : Grid, IRefreshablePage
         });
         row.Children.Add(link);
 
-        var (controller, sourceIcon) = ReceiverDevice(controllerName, local: false);
+        var (controller, sourceIcon) = ReceiverDevice(ControllerName, local: false);
         var (receiver, localIcon) = ReceiverDevice(_state.LocalDeviceName, local: true);
         Grid.SetColumn(receiver, 2);
         row.Children.Add(controller);
@@ -432,7 +426,7 @@ public sealed class InputPage : Grid, IRefreshablePage
 
     private Button BuildSharingMenu()
     {
-        var menu = new MenuFlyout();
+        var menu = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
         var handoff = new ToggleMenuFlyoutItem { Text = "自由接管", IsChecked = _state.FreeHandoff };
         handoff.Click += (_, _) =>
         {
@@ -498,11 +492,26 @@ public sealed class InputPage : Grid, IRefreshablePage
             target.Click += (_, _) => _shell.Engine.ToggleControlMac();
             menu.Items.Add(target);
         }
-        return new Button
+        var title = _state.FreeHandoff ? "自由接管" : "键鼠共享";
+        var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        content.Children.Add(new TextBlock
         {
-            Content = _state.FreeHandoff ? "自由接管 ⌄" : "键鼠共享 ⌄",
-            MinHeight = 32, FontSize = 12.5, Flyout = menu,
+            Text = title, FontSize = 12.5, FontWeight = FontWeights.Medium,
+            VerticalAlignment = VerticalAlignment.Center, Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
+        });
+        content.Children.Add(new FontIcon
+        {
+            Glyph = "\uE70D", FontSize = 10, Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        var button = new Button
+        {
+            Style = DFTheme.Style("DFGlassPillButton"), Content = content, Flyout = menu,
+            Padding = new Thickness(14, 5, 14, 5),
         };
+        AutomationProperties.SetName(button, title + "菜单");
+        ToolTipService.SetToolTip(button, "接管方式、跨屏与键鼠共享");
+        return button;
     }
 
     private StackPanel BuildReceiverActionButtons(string role)
@@ -667,9 +676,10 @@ public sealed class InputPage : Grid, IRefreshablePage
         left.Children.Add(new TextBlock
         {
             Text = _state.FreeHandoff && _state.InputRoleState == "controlledPaused" ? "已暂停接收键鼠" :
-                _state.ControlledByMac ? $"正在使用「{_state.InputControllerName}」的键鼠" :
+                _state.ControlledByMac ? $"正在使用「{ControllerName}」的键鼠" :
+                !_state.Controlling && _state.ShareLocalMouse && !_state.ScreenCrossingEnabled ? "边缘跨屏已暂停，可继续调整屏幕位置" :
                 _state.FreeHandoff && !_state.Controlling && _state.ShareLocalMouse
-                    ? "拖动屏幕调整位置，使用任一台电脑的键鼠跨屏" : subtitle,
+                    ? "拖动屏幕匹配实际位置，任一台电脑都可接管" : subtitle,
             FontSize = 12,
             Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
             TextWrapping = TextWrapping.Wrap,
@@ -715,7 +725,6 @@ public sealed class InputPage : Grid, IRefreshablePage
             _shell.RefreshNow();
         };
         actions.Children.Add(stopBtn);
-        actions.Children.Add(BuildNetworkPill());
 
         var addForeground = DFTheme.Brush(_state.Controlling ? "DFPrimaryTextBrush" : "DFPrimaryCtaFgBrush");
         var addContent = new StackPanel
@@ -764,10 +773,31 @@ public sealed class InputPage : Grid, IRefreshablePage
             actions.Children.Add(returnBtn);
         }
 
-        Grid.SetColumn(actions, 1);
-        header.Children.Add(actions);
-
+        AddHeaderActions(header, actions, _state.Controlling ? 740 : 650);
         return header;
+    }
+
+    private void AddHeaderActions(Grid header, StackPanel actions, double compactWidth)
+    {
+        var network = BuildNetworkPill();
+        Grid.SetColumn(network, 1);
+        header.Children.Add(network);
+        actions.HorizontalAlignment = HorizontalAlignment.Right;
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        header.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        header.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        Grid.SetColumn(actions, 2);
+        header.Children.Add(actions);
+        header.SizeChanged += (_, args) =>
+        {
+            bool stack = args.NewSize.Width < compactWidth;
+            if (stack == (Grid.GetRow(actions) == 1)) return;
+            Grid.SetRow(actions, stack ? 1 : 0);
+            Grid.SetColumn(actions, stack ? 0 : 2);
+            Grid.SetColumnSpan(actions, stack ? 3 : 1);
+            Grid.SetColumnSpan(network, stack ? 2 : 1);
+            header.RowSpacing = stack ? 8 : 0;
+        };
     }
 
     private Button BuildNetworkPill()
@@ -1005,14 +1035,14 @@ public sealed class InputPage : Grid, IRefreshablePage
         var cardGrid = new Grid();
         cardGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         cardGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1) });
-        cardGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(40) });
+        cardGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto, MinHeight = 40 });
 
         // Interactive 2D stage area
         var stageHost = new Grid
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
             VerticalAlignment = VerticalAlignment.Stretch,
-            MinHeight = 360,
+            MinHeight = 244, // 120 DIP for the layout plus the two overlay insets in ComputeViewport.
         };
 
         var dotCanvas = new Canvas { IsHitTestVisible = false };
@@ -1087,6 +1117,10 @@ public sealed class InputPage : Grid, IRefreshablePage
         return card;
     }
 
+    // The active peer in the sidebar can differ from the keyboard controller.
+    private string ControllerName => string.IsNullOrWhiteSpace(_state.InputControllerName)
+        ? _state.DisplayPeerName : _state.InputControllerName;
+
     private FrameworkElement BuildCanvasOverlayHeader()
     {
         var displays = ResolveDisplays();
@@ -1124,15 +1158,15 @@ public sealed class InputPage : Grid, IRefreshablePage
 
             pillContent.Children.Add(new TextBlock
             {
-                Text = _state.Controlling ? "正在控制" : "键鼠在本机",
+                Text = _state.Controlling ? "正在控制" : _state.ControlledByMac ? "正在接收键鼠" : "键鼠在本机",
                 FontSize = 11.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
                 VerticalAlignment = VerticalAlignment.Center,
             });
 
-            var detailDotColor = DFTheme.Brush(_state.Controlling ? "DFAccentBrush" :
-                _state.PeerReceiverPaused || !_state.ScreenCrossingEnabled ? "DFWarningBrush" : "DFSuccessBrush");
+            var detailDotColor = DFTheme.Brush(_state.Controlling || _state.ControlledByMac ? "DFAccentBrush" :
+                _state.InputRoleState == "controlledPaused" || _state.PeerReceiverPaused || !_state.ScreenCrossingEnabled ? "DFWarningBrush" : "DFSuccessBrush");
             var detailRow = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
@@ -1142,7 +1176,8 @@ public sealed class InputPage : Grid, IRefreshablePage
             detailRow.Children.Add(new Ellipse { Width = 6, Height = 6, Fill = detailDotColor });
             detailRow.Children.Add(new TextBlock
             {
-                Text = _state.Controlling ? _state.DisplayPeerName :
+                Text = _state.Controlling ? _state.DisplayPeerName : _state.ControlledByMac ? ControllerName :
+                    _state.InputRoleState == "controlledPaused" ? "已暂停接收" :
                     _state.PeerReceiverPaused ? "对端已暂停" : _state.ScreenCrossingEnabled ? "跨屏已开启" : "跨屏已关闭",
                 MaxWidth = 154,
                 TextTrimming = TextTrimming.CharacterEllipsis,
@@ -1296,26 +1331,23 @@ public sealed class InputPage : Grid, IRefreshablePage
     {
         var footer = new Grid
         {
-            Padding = new Thickness(16, 0, 16, 0),
+            Padding = new Thickness(16, 5, 16, 5), ColumnSpacing = 8,
             Background = DFTheme.Brush("DFCardBackgroundBrush"),
         };
-
-        var left = new StackPanel
-        {
-            Orientation = Orientation.Horizontal,
-            Spacing = 7,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        left.Children.Add(DFIcons.Make(_state.Controlling ? DFIconKind.Keyboard : DFIconKind.Folder,
+        footer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        footer.ColumnDefinitions.Add(new ColumnDefinition());
+        footer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        footer.Children.Add(DFIcons.Make(_state.Controlling ? DFIconKind.Keyboard : DFIconKind.Folder,
             13, DFTheme.Brush("DFSecondaryTextBrush")));
-        left.Children.Add(new TextBlock
+        var hint = new TextBlock
         {
             Text = DragHint(),
-            FontSize = 11.5,
+            FontSize = 12, TextWrapping = TextWrapping.Wrap,
             Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
             VerticalAlignment = VerticalAlignment.Center,
-        });
-        footer.Children.Add(left);
+        };
+        Grid.SetColumn(hint, 1);
+        footer.Children.Add(hint);
 
         var badge = new Border
         {
@@ -1332,6 +1364,7 @@ public sealed class InputPage : Grid, IRefreshablePage
                 Foreground = _state.Connected ? DFTheme.Brush("DFSuccessBrush") : DFTheme.Brush("DFSecondaryTextBrush"),
             },
         };
+        Grid.SetColumn(badge, 2);
         footer.Children.Add(badge);
 
         return footer;

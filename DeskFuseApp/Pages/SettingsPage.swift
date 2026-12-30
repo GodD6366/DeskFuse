@@ -9,6 +9,7 @@ struct SettingsPageView: View {
     let category: NativeSettingsCategory
     let featureTarget: NativeFeature?
     let audioComponents: AudioComponentsModel?
+    var openInputPage: (() -> Void)? = nil
     var openUpdateSheet: () -> Void = {}
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -83,9 +84,9 @@ struct SettingsPageView: View {
 
     private enum GroupIndex: String, CaseIterable {
         case appearance = "外观模式 浅色 深色 系统 登录时启动 开机 自动启动 隐藏 Dock 图标 保持唤醒 常亮 睡眠 暂停新配对 附近 隐私"
-        case pointer = "键鼠共享 鼠标 指针 指针尾迹 鼠标轨迹 鼠标晃动轨迹 晃动 画圈 拖尾 全屏防误触 游戏 演示 跨屏阻力 角落保护 边缘 快捷键 临时放行 锁定 跳转 切换 设备 速度 频率 Hz 键盘 交换 Command Control"
+        case pointer = "键鼠共享 跨屏与指针 跨屏保护 设备切换 键鼠输入 鼠标 指针 指针尾迹 尾迹时长 毫秒 鼠标轨迹 鼠标晃动轨迹 晃动 画圈 拖尾 全屏防误触 游戏 演示 跨屏阻力 角落保护 边缘 快捷键 临时放行 锁定 跳转 切换 设备 速度 频率 Hz 键盘 交换 Command Control"
         case history = "剪贴板历史 收集 截图 识别 图片 文字 OCR 搜索 容量 大小 保留 天数 自动清理"
-        case features = "功能管理 剪贴板同步 键鼠共享 远程桌面 远程控制 局域网传输 手机 共享文件 工作流 麦克风 音频"
+        case features = "功能管理 剪贴板同步 键鼠共享 自由接管 文件直拖 文件拖拽 跨屏拖放 远程桌面 远程控制 局域网传输 手机 共享文件 工作流 麦克风 音频"
         case tools = "常用工具 剪贴板浮窗 快捷键 文件暂存区 暂存抽屉 拖放 晃动"
     }
 
@@ -95,11 +96,15 @@ struct SettingsPageView: View {
             words.allSatisfy { group.rawValue.localizedCaseInsensitiveContains(String($0)) }
         }
         DFSearchField(placeholder: "搜索通用设置", text: $generalQuery)
-        if groups.isEmpty { Text("未找到匹配的通用设置").font(DFType.caption).dfSecondaryText() }
+        if groups.isEmpty {
+            DFEmptyState(icon: .search, title: "未找到匹配的通用设置", message: "请尝试更短的关键词。",
+                         actionTitle: "清除搜索", action: { generalQuery = "" })
+        }
         if groups.contains(.appearance) { appearanceSettings }
         VStack(spacing: 0) {
             if groups.contains(.pointer), let devices = runtime.devices {
                 PointerSettings(model: devices, controls: devices.pointerControls, searching: !words.isEmpty)
+                    .disabled(!runtime.preferencesLoaded)
             }
             if groups.contains(.history) {
                 SettingsDisclosure("剪贴板历史", icon: .clipboard, summary: Self.historySummary(runtime.preferences),
@@ -145,7 +150,7 @@ struct SettingsPageView: View {
             ))
             .disabled(!runtime.preferencesLoaded)
             DFDivider()
-            DFToggleRow("暂停新配对", detail: "停止向附近设备公开配对，暂停加入新设备。已配对设备仍可发现和自动重连。", isOn: Binding(
+            DFToggleRow("暂停新配对", detail: "暂停接受附近设备的新配对请求。已配对设备仍可发现和自动重连。", isOn: Binding(
                 get: { runtime.preferences.newPairingPaused },
                 set: { paused in runtime.updatePreferences { $0.newPairingPaused = paused } }
             ))
@@ -201,12 +206,19 @@ struct SettingsPageView: View {
                 HStack(spacing: DFSpace.m) {
                     DFIcon(feature.icon, size: 15).dfSecondaryText().frame(width: 20)
                     Text(feature.title).font(DFType.body)
-                    if feature == .workflows {
+                    if feature == .input {
+                        Text("排好屏幕后，可自由接管和跨屏拖动文件")
+                            .font(DFType.caption).dfSecondaryText()
+                    } else if feature == .workflows {
                         Text("关闭后保留配置，再次开启会恢复已启用的自动规则")
                             .font(DFType.caption).dfSecondaryText()
                     }
                     if feature.isBeta { DFBadge(text: "Beta", tone: .beta) }
                     Spacer(minLength: DFSpace.m)
+                    if feature == .input, runtime.preferences.isFeatureEnabled(.input), let openInputPage {
+                        Button("管理键鼠共享", action: openInputPage)
+                            .buttonStyle(.df(.secondary, compact: true))
+                    }
                     Toggle(feature.title, isOn: Binding(
                         get: { runtime.preferences.isFeatureEnabled(feature) },
                         set: { runtime.setFeature(feature, enabled: $0) }

@@ -94,19 +94,18 @@ struct LinkTrendView: View {
                 HStack {
                     Text("连接延迟").font(DFType.section)
                     Spacer()
-                    Picker("最近", selection: $minutes) {
-                        Text("1 分钟").tag(1)
-                        Text("5 分钟").tag(5)
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .fixedSize()
+                    DFSegmented(options: [(1, "1 分钟"), (5, "5 分钟")], selection: $minutes)
+                        .frame(width: 144)
+                        .accessibilityLabel("统计时段")
                 }
                 TimelineView(.periodic(from: .now, by: 2)) { _ in
                     let now = NativePairingClock.milliseconds
                     VStack(alignment: .leading, spacing: DFSpace.s) {
                         trace("本机", samples: history.local, now: now)
-                        if !history.remote.isEmpty { trace("对方", samples: history.remote, now: now) }
+                        if !history.remote.isEmpty {
+                            DFDivider()
+                            trace("对方", samples: history.remote, now: now)
+                        }
                     }
                 }
                 HStack {
@@ -117,10 +116,11 @@ struct LinkTrendView: View {
                     Text("最近标记 " + mark.date.formatted(date: .omitted, time: .standard)).font(DFType.caption)
                 }
                 if !exportResult.isEmpty { Text(exportResult).font(DFType.caption).dfSecondaryText() }
-                Toggle("向此设备共享本次连接的延迟数据", isOn: $history.sharing)
+                DFDivider()
+                DFToggleRow("共享本机延迟", detail: available
+                    ? "仅向此设备发送往返毫秒数，断线后清空。"
+                    : "连接支持延迟共享的设备后可用。", isOn: $history.sharing)
                     .disabled(!available)
-                Text("两端独立采样。仅发送往返毫秒数，不含日志、地址或输入内容。断线后清空。")
-                    .font(DFType.caption).dfSecondaryText().fixedSize(horizontal: false, vertical: true)
             }
             .frame(width: DFMetrics.sideColumnWidth, alignment: .leading)
             .padding(DFMetrics.cardPadding)
@@ -148,8 +148,12 @@ struct LinkTrendView: View {
             let p50 = sorted[(sorted.count * 50 - 1) / 100]
             let p90 = sorted[(sorted.count * 90 - 1) / 100]
             let p99 = sorted[(sorted.count * 99 - 1) / 100]
-            Text("\(title) \(latest.value) ms · P50 \(p50) · P90 \(p90) · P99 \(p99) · \(points.count) 次")
-                .font(DFType.caption).monospacedDigit()
+            HStack(alignment: .firstTextBaseline, spacing: DFSpace.s) {
+                Text(title).font(DFType.bodyMedium)
+                Text("\(latest.value) ms").font(DFType.section).monospacedDigit()
+                Spacer(minLength: DFSpace.s)
+                Text("\(points.count) 次采样").font(DFType.caption).monospacedDigit().dfSecondaryText()
+            }
             GeometryReader { geometry in
                 let peak = CGFloat(max(1, sorted.last ?? 0))
                 Path { path in
@@ -163,7 +167,11 @@ struct LinkTrendView: View {
                         previous = point.time
                     }
                 }.stroke(DFPalette.accent, lineWidth: 1.5)
-            }.frame(height: 48)
+            }
+            .frame(height: DFMetrics.cardRowHeight)
+            .accessibilityHidden(true)
+            Text("P50 \(p50) ms  ·  P90 \(p90) ms  ·  P99 \(p99) ms")
+                .font(DFType.caption).monospacedDigit().dfSecondaryText()
         } else {
             Text("\(title) · 本时间段暂无样本").font(DFType.caption).dfSecondaryText()
         }

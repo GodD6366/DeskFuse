@@ -230,23 +230,34 @@ extension DevicesModel {
 
 private struct PointerTrailSettings: View {
     @ObservedObject var trail: PointerTrail
+    let inputEnabled: Bool
+
+    private var detail: String {
+        guard inputEnabled else { return "在「功能管理」中开启键鼠共享后生效。" }
+        switch trail.mode {
+        case .off: return "移动鼠标时不显示轨迹。"
+        case .gesture: return "快速晃动或画圈后显示约 2 秒。拖动时隐藏。"
+        case .always: return "移动时持续显示，拖动时隐藏。"
+        }
+    }
 
     var body: some View {
-        DFSettingRow(title: "指针尾迹", detail: "快速来回晃动或画圈，显示约 2 秒的指针轨迹。拖动时隐藏。") {
-            Picker("指针尾迹", selection: $trail.mode) {
-                Text("关闭").tag(PointerTrail.Mode.off)
-                Text("晃动时显示").tag(PointerTrail.Mode.gesture)
-                Text("始终显示").tag(PointerTrail.Mode.always)
-            }.labelsHidden().frame(width: 132)
-        }
-        if trail.mode != .off {
-            DFDivider()
-            DFSettingRow(title: "尾迹时长") {
-                Picker("尾迹时长", selection: $trail.duration) {
-                    ForEach(1...10, id: \.self) { step in
-                        Text("\(step * 100) 毫秒").tag(step * 100)
-                    }
-                }.labelsHidden().frame(width: 132)
+        DFSection(padding: DFSpace.m) {
+            DFSettingRow(title: "指针尾迹", detail: detail) {
+                DFSegmented<PointerTrail.Mode>(
+                    options: [(.off, "关闭"), (.gesture, "晃动时显示"), (.always, "始终显示")],
+                    selection: $trail.mode
+                )
+                .frame(width: 264)
+                .accessibilityLabel("指针尾迹")
+            }
+            if trail.mode != .off {
+                DFDivider()
+                DFSettingRow(title: "尾迹时长", detail: "每段轨迹从出现到消失的时间。") {
+                    DFMenuPicker(accessibilityLabel: "尾迹时长",
+                                 options: (1...10).map { ($0 * 100, "\($0 * 100) 毫秒") },
+                                 selection: $trail.duration)
+                }
             }
         }
     }
@@ -258,59 +269,73 @@ struct PointerSettings: View {
     var searching = false
 
     var body: some View {
-        SettingsDisclosure("跨屏与指针", icon: .sliders, summary: controls.locked ? "已锁定指针" : "边缘保护、快捷切换与速度",
+        SettingsDisclosure("跨屏与指针", icon: .mouse, summary: controls.locked ? "已锁定指针" : "指针尾迹、跨屏保护与快捷键",
                            initiallyExpanded: searching) {
-            PointerTrailSettings(trail: controls.trail)
-            DFDivider()
-            DFSettingRow(title: "跨屏阻力", detail: "当前场景生效。继续向外推，或在 0.4 秒内再碰一次边缘。文件直拖不受影响。") {
-                Picker("跨屏阻力", selection: $controls.resistance) {
-                    Text("无").tag(0); Text("中").tag(1); Text("高").tag(2)
-                }.labelsHidden().frame(width: 110)
+            PointerTrailSettings(trail: controls.trail, inputEnabled: model.runtime?.preferences.isFeatureEnabled(.input) == true)
+            crossingSection
+            shortcutSection
+            inputSection
+        }
+    }
+
+    private var crossingSection: some View {
+        DFSection("跨屏保护", icon: .monitor, padding: DFSpace.m) {
+            DFSettingRow(title: "跨屏阻力", detail: "继续向外推或在 0.4 秒内再碰一次边缘。文件直拖不受影响。") {
+                DFSegmented(options: [(0, "无"), (1, "中"), (2, "高")], selection: $controls.resistance)
+                    .frame(width: 200)
+                    .accessibilityLabel("跨屏阻力")
             }
             DFDivider()
             DFSettingRow(title: "角落保护", detail: "屏幕边缘两端不跨屏，较短的相邻边会保留通道。") {
-                Picker("角落保护", selection: $controls.corners) {
-                    ForEach([0, 3, 5, 10, 15, 20], id: \.self) { value in
-                        Text(value == 0 ? "关闭" : "\(value)%").tag(value)
-                    }
-                }.labelsHidden().frame(width: 110)
+                DFMenuPicker(accessibilityLabel: "角落保护",
+                             options: [0, 3, 5, 10, 15, 20].map { ($0, $0 == 0 ? "关闭" : "\($0)%") },
+                             selection: $controls.corners)
             }
             DFDivider()
-            DFToggleRow("全屏防误触", detail: "本机全屏游戏或演示时阻止指针越界，仍可用快捷键放行。", isOn: $controls.fullScreenGuard)
+            DFToggleRow("全屏防误触", detail: "全屏游戏或演示时阻止跨屏，可用快捷键临时放行。", isOn: $controls.fullScreenGuard)
             DFDivider()
             DFToggleRow("锁定指针", detail: "临时停留在当前设备，紧急返回仍然可用。", isOn: $controls.locked)
-            DFDivider()
-            DFToggleRow("指针快捷键", detail: "同时按住 ⌃⌥⌘，再按 L 锁定或解锁，P 放行 5 秒，H 召回本机中央，0 轮换，1–9 跳到下方设备。", isOn: $controls.useShortcuts)
+        }
+    }
+
+    private var shortcutSection: some View {
+        DFSection("设备切换", icon: .command, padding: DFSpace.m) {
+            DFToggleRow("指针快捷键", detail: controls.useShortcuts
+                ? "按住 ⌃⌥⌘，再按 L 锁定或解锁、P 放行 5 秒、H 召回本机、0 轮换设备。"
+                : "使用快捷键锁定、临时放行、召回指针或切换设备。", isOn: $controls.useShortcuts)
                 .onChange(of: controls.useShortcuts) { _, _ in controls.register(for: model) }
-            if let error = controls.shortcutError { Text(error).font(DFType.caption).dfSecondaryText() }
+            if let error = controls.shortcutError {
+                DFNotice(tone: .warning, title: "指针快捷键不可用", message: error)
+            }
             ForEach(Array(model.pointerTargets.prefix(9).enumerated()), id: \.element.id) { index, session in
                 DFDivider()
                 DFSettingRow(title: session.peer.name, detail: controls.useShortcuts ? "⌃⌥⌘\(index + 1)" : "已加入当前场景") {
                     Button("移到这台设备") { model.pointerAction(PointerControls.numbers[index]) }
-                        .buttonStyle(.dfGlassSecondary).disabled(!model.canConfigureInputLayout)
+                        .buttonStyle(.df(.secondary, compact: true))
+                        .disabled(!model.screenCrossing || !model.canConfigureInputLayout || !model.canChangeLocalInput)
                 }
             }
+        }
+    }
+
+    private var inputSection: some View {
+        DFSection("键鼠输入", icon: .keyboard, padding: DFSpace.m) {
             ForEach(model.routingLayout?.displays.filter { !$0.isLocal } ?? [], id: \.key) { display in
-                DFDivider()
-                DFSettingRow(title: display.name, detail: "每屏指针速度，仅在控制这块屏幕时生效。") {
-                    Picker("指针速度", selection: Binding(get: { controls.gain(for: display.key) },
-                                                       set: { controls.setGain($0, for: display.key) })) {
-                        ForEach([0.5, 0.75, 1, 1.25, 1.5, 2], id: \.self) { value in
-                            Text("\(Int(value * 100))%").tag(value)
-                        }
-                    }.labelsHidden().frame(width: 110)
+                DFSettingRow(title: display.name, detail: "指针速度仅在这块屏幕上生效。") {
+                    DFMenuPicker<Double>(accessibilityLabel: "\(display.name) 指针速度",
+                                 options: [0.5, 0.75, 1, 1.25, 1.5, 2].map { ($0, "\(Int($0 * 100))%") },
+                                 selection: Binding(get: { controls.gain(for: display.key) },
+                                                    set: { controls.setGain($0, for: display.key) }))
                 }
+                DFDivider()
+            }
+            DFSettingRow(title: "鼠标发送频率", detail: "仅合并移动事件，点击和按键即时发送。下次跨屏时生效。") {
+                DFMenuPicker(accessibilityLabel: "鼠标发送频率",
+                             options: [0, 125, 250, 500].map { ($0, $0 == 0 ? "自动" : "\($0) Hz") },
+                             selection: $controls.rateLimit)
             }
             DFDivider()
-            DFSettingRow(title: "鼠标发送频率", detail: "只合并移动，点击和按键即时发送。下次控制时生效。") {
-                Picker("鼠标发送频率", selection: $controls.rateLimit) {
-                    ForEach([0, 125, 250, 500], id: \.self) { value in
-                        Text(value == 0 ? "自动" : "\(value) Hz").tag(value)
-                    }
-                }.labelsHidden().frame(width: 110)
-            }
-            DFDivider()
-            DFToggleRow("交换 Command 和 Control", detail: "仅在使用这台 Mac 控制其他电脑时交换左右两侧修饰键。", isOn: $controls.swapCommand)
+            DFToggleRow("交换 Command 和 Control", detail: "仅在从这台 Mac 向其他电脑发送按键时生效。", isOn: $controls.swapCommand)
                 .disabled(model.inputControlling)
         }
     }

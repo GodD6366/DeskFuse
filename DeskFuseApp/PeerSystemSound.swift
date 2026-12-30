@@ -240,16 +240,19 @@ struct PeerSystemSoundControls: View {
     var body: some View {
         VStack(alignment: .leading, spacing: DFSpace.m) {
             Text("系统声音").font(DFType.section)
-            Picker("系统声音", selection: Binding(get: { sound.mode }, set: { sound.set($0) })) {
-                Text("关闭").tag(PeerSystemSound.Mode.off)
-                Text("共享本机声音").tag(PeerSystemSound.Mode.share)
-                Text("播放对方声音").tag(PeerSystemSound.Mode.listen)
-            }
-            .labelsHidden()
-            .pickerStyle(.radioGroup)
+            DFSegmented<PeerSystemSound.Mode>(
+                options: [(.off, "关闭"), (.share, "共享本机声音"), (.listen, "播放对方声音")],
+                selection: Binding(get: { sound.mode }, set: { if $0 != sound.mode { sound.set($0) } })
+            )
+            .accessibilityLabel("系统声音")
             .disabled(!available && sound.mode == .off)
             if sound.mode == .listen {
-                Slider(value: $sound.volume, in: 0...1) { Text("播放音量") }
+                HStack(spacing: DFSpace.s) {
+                    Slider(value: $sound.volume, in: 0...1) { Text("播放音量").font(DFType.detail) }
+                    Text("\(Int((sound.volume * 100).rounded()))%")
+                        .font(DFType.detail).monospacedDigit().dfSecondaryText()
+                        .frame(minWidth: DFMetrics.rowHeight, alignment: .trailing)
+                }
             }
             Text(!sound.status.isEmpty ? sound.status : (available
                 ? "双方各自选择共享或播放。本机仍会发声，锁屏或断线时关闭。"

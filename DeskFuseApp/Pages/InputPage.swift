@@ -16,12 +16,11 @@ struct InputPageView: View {
     var body: some View {
         Group {
             if model.inputEmergencyPaused {
-                VStack(spacing: DFSpace.m) {
-                    Text("键鼠共享已紧急暂停").font(DFType.title)
-                    Text("所有键鼠操作留在本机。其他设备需要分别恢复。").font(DFType.body).dfSecondaryText()
-                    Button("恢复本机共享") { model.resumeInputLocally() }
-                        .buttonStyle(.dfGlassSecondary)
-                }
+                DFEmptyState(
+                    icon: .keyboard, title: "键鼠共享已紧急暂停",
+                    message: "键鼠只在本机生效。其他电脑需分别恢复共享。",
+                    actionTitle: "恢复本机共享", action: { model.resumeInputLocally() }
+                )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if model.showsInputLayout {
                 layoutView
@@ -69,7 +68,9 @@ struct InputPageView: View {
         }
     }
 
-    private var freeHandoffToggle: some View {
+    private var sharingMenuTitle: String { model.freeHandoffEnabled ? "自由接管" : "共享选项" }
+
+    private var sharingMenu: some View {
         Menu {
             Toggle("自由接管", isOn: Binding(
                 get: { model.freeHandoffEnabled },
@@ -78,7 +79,7 @@ struct InputPageView: View {
                     if enabled { PermissionCoordinator.shared.ensurePermissions(.inputController) }
                 }
             ))
-            Toggle("长按 Esc 5 秒暂停同组键鼠（允许接收）", isOn: Binding(
+            Toggle("允许同组设备长按 Esc 5 秒互相暂停键鼠", isOn: Binding(
                 get: { model.groupPauseEnabled },
                 set: { enabled in
                     model.setGroupPauseEnabled(enabled)
@@ -115,17 +116,24 @@ struct InputPageView: View {
                 }
             }
         } label: {
-            Text(model.freeHandoffEnabled ? "自由接管" : "键鼠共享")
+            HStack(spacing: DFSpace.xs) {
+                Text(sharingMenuTitle)
+                DFIcon(.chevronDown, size: 12).dfSecondaryText()
+            }
         }
-        .controlSize(.small)
+        .menuStyle(.button)
+        .buttonStyle(.dfGlassSecondary)
+        .menuIndicator(.hidden)
         .fixedSize()
+        .accessibilityLabel("键鼠共享选项")
+        .accessibilityValue(model.freeHandoffEnabled ? "自由接管已开启" : "自由接管已关闭")
     }
 
     private var receiverOrWaitingView: some View {
         GeometryReader { proxy in
             ScrollView {
                 VStack(spacing: DFSpace.l) {
-                    freeHandoffToggle.frame(maxWidth: .infinity, alignment: .trailing)
+                    sharingMenu.frame(maxWidth: .infinity, alignment: .trailing)
                     switch model.inputRoleState {
                     case let .controlled(controllerFP):
                         controlledStage(controllerFP: controllerFP, paused: false)
@@ -422,29 +430,31 @@ struct InputPageView: View {
 
     private var layoutHint: String {
         if model.inputControlling {
-            return model.sharesLocalMouse ? "沿相接边缘移回，或按 ⌃⌥⌘Esc 返回" : "正在共享键盘，按 ⌃⌥⌘Esc 返回"
+            return model.sharesLocalMouse ? "沿相接的屏幕边缘移回本机" : "正在共享本机键盘"
         }
-        if model.inputEnvironment?.receiverPausedByUser == true { return "已暂停接收，恢复后可自由接管" }
+        if model.inputEnvironment?.receiverPausedByUser == true { return "恢复接收后即可跨屏接管" }
         if !model.sharesLocalMouse {
-            return model.sharesLocalKeyboard ? "仅共享键盘，从共享菜单选择目标设备" : "本机键盘和鼠标均已停止共享"
+            return model.sharesLocalKeyboard ? "仅共享键盘，在「\(sharingMenuTitle)」中选择设备" : "本机键盘和鼠标均已停止共享"
         }
         guard model.freeHandoffEnabled else { return "拖动屏幕匹配实际位置，排布会随场景保存" }
         if model.receiveOwner != nil {
-            return model.sharesLocalKeyboard ? "用本机键鼠接管，对方按键或拖动时请先松开" : "用本机鼠标接管，对方按键或拖动时请先松开"
+            let source = model.sharesLocalKeyboard ? "键鼠" : "鼠标"
+            return "等对方松开按键或结束拖动，再用本机\(source)接管"
         }
-        return "拖动屏幕调整位置，从任一台电脑移过相接边缘即可接管"
+        return "拖动屏幕调整位置，移过相接边缘即可接管"
     }
 
     private var header: some View {
         HStack(spacing: DFSpace.m) {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: DFSpace.xxs) {
                 Text(model.freeHandoffEnabled ? "屏幕排布" : "本机主控").font(DFType.title)
                 Text(layoutHint)
-                    .font(DFType.detail).dfSecondaryText().lineLimit(2)
+                    .font(DFType.detail).dfSecondaryText()
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: DFSpace.s)
+            .frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: DFSpace.s) {
-                freeHandoffToggle
+                sharingMenu
                 if !model.freeHandoffEnabled {
                     Button("结束主控") { model.stopAsInputController() }
                         .buttonStyle(.dfGlassSecondary)
@@ -476,6 +486,7 @@ struct InputPageView: View {
                     DFGlassPrimaryActionPill("返回本机", keycap: nil) { model.endInputControl() }
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
         }
     }
 
@@ -743,6 +754,7 @@ struct ScreenCanvasView: View {
                         if session == nil || pendingScreen != nil {
                             HStack {
                                 awaitingPeerBanner
+                                    .frame(maxWidth: DFMetrics.mainColumnMinWidth, alignment: .leading)
                                 Spacer(minLength: 0)
                             }
                         }
@@ -770,7 +782,7 @@ struct ScreenCanvasView: View {
         let actionTitle: String
         let action: () -> Void
         if let pendingScreen {
-            message = "已添加 \(pendingScreen.peer.name)，正在等待对方发送屏幕信息"
+            message = "正在等待 \(pendingScreen.peer.name) 的屏幕信息"
             actionTitle = "管理屏幕"
             action = onAddScreen
         } else if let onlineCandidate {
@@ -782,7 +794,7 @@ struct ScreenCanvasView: View {
             actionTitle = "前往设备"
             action = { navigate(.devices) }
         } else if model.includedScreenPeers.isEmpty {
-            message = "尚未添加远端屏幕，点击“添加屏幕”选择要跨屏控制的设备（其余设备仅同步剪贴板）"
+            message = "添加另一台电脑的屏幕，即可跨屏共享键鼠"
             actionTitle = "添加屏幕"
             action = onAddScreen
         } else {
@@ -795,9 +807,12 @@ struct ScreenCanvasView: View {
                 .dfSecondaryText()
             Text(message)
                 .font(DFType.detail)
+                .lineLimit(2)
+                .truncationMode(.middle)
                 .foregroundStyle(Color.primary.opacity(0.86))
             Button(actionTitle, action: action)
                 .buttonStyle(.dfGlassSecondary(compact: true))
+                .fixedSize()
         }
         .padding(.horizontal, DFSpace.m)
         .padding(.vertical, DFSpace.s)
@@ -819,7 +834,10 @@ struct ScreenCanvasView: View {
 
     private var statusPill: some View {
         HStack(spacing: DFSpace.s) {
-            if session != nil {
+            if model.inputEnvironment?.receiverPausedByUser == true {
+                DFIcon(.alert, size: 12).foregroundStyle(DFPalette.warning)
+                Text("已暂停接收键鼠").font(DFType.caption.weight(.semibold))
+            } else if session != nil {
                 ZStack(alignment: .leading) {
                     Capsule()
                         .fill(DFPalette.glassTrack(scheme))
@@ -830,6 +848,7 @@ struct ScreenCanvasView: View {
                 }
                 Text(model.inputControlling ? "正在控制" : (model.inputReceiving ? "正在接收" : "键鼠在本机"))
                     .font(DFType.caption.weight(.semibold))
+                    .fixedSize()
                 HStack(spacing: 4) {
                     Circle()
                         .fill(model.inputControlling ? DFPalette.systemAccent : DFPalette.success)
@@ -857,11 +876,7 @@ struct ScreenCanvasView: View {
     private var statusDetail: String {
         if let owner = model.controlSession { return owner.peer.name }
         if let owner = model.receiveOwner { return owner.peer.name }
-        if model.inputEnvironment?.receiverPausedByUser == true { return "接收已暂停" }
-        if let transport = session?.mainSnapshot?.transport {
-            return "\(transport.rawValue.uppercased()) · 就绪"
-        }
-        return "就绪"
+        return "\(screenCount) 个屏幕"
     }
 
     /// The transfer channel and drag capability are independent of the optional file shelf.
@@ -900,21 +915,24 @@ struct ScreenCanvasView: View {
             return "文件直拖 · 对方不支持自由接管"
         }
         return targets.count == adjacent.count
-            ? "把文件拖过相接的屏幕边缘，在对方电脑上松开"
-            : "可将文件拖过相接的屏幕边缘 · \(targets.count) 台支持直拖"
+            ? "将文件拖过屏幕边缘，在对方电脑上松开"
+            : "将文件拖过屏幕边缘 · \(targets.count) 台支持直拖"
     }
 
     private func canvasFooter(_ session: DevicesPeerSession?) -> some View {
         HStack(spacing: DFSpace.m) {
-            HStack(spacing: DFSpace.xs + 2) {
-                DFIcon(model.inputControlling ? .command : .folder, size: 12)
-                    .dfSecondaryText()
-                Text(model.inputControlling ? "返回本机：⌃⌥⌘Esc" : fileDragHint)
-                    .font(DFType.caption)
-                    .dfSecondaryText()
-                    .lineLimit(1)
+            if model.inputControlling {
+                DFKeyboardHint(keys: "⌃⌥⌘Esc", label: "返回本机")
+            } else {
+                HStack(spacing: DFSpace.xs + 2) {
+                    DFIcon(.folder, size: 12).dfSecondaryText()
+                    Text(fileDragHint)
+                        .font(DFType.caption)
+                        .dfSecondaryText()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            Spacer()
+            Spacer(minLength: DFSpace.xs)
             if let snapshot = session?.mainSnapshot {
                 DFGlassMicroBadge(
                     "\(snapshot.transport.rawValue.uppercased()) · \(state(snapshot.phase))\(session?.routeKind.map { " · \($0)" } ?? "")",
@@ -925,7 +943,7 @@ struct ScreenCanvasView: View {
             }
         }
         .padding(.horizontal, DFMetrics.cardPadding)
-        .frame(height: 40)
+        .frame(minHeight: 40)
         .background(DFPalette.glassBlockFill(scheme).opacity(0.55))
     }
 

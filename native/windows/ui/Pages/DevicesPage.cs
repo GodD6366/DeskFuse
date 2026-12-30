@@ -144,7 +144,11 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         Rebuild();
     }
 
-    public void OnThemeChanged() => Rebuild();
+    public void OnThemeChanged()
+    {
+        CloseSettings();
+        Rebuild();
+    }
 
     private void Rebuild()
     {
@@ -168,7 +172,11 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
                     _ => false,
                 }))
             {
-                if (_audioDetail is not null) _audioDetail.Text = selected.SystemAudioStatus;
+                if (_audioDetail is not null)
+                {
+                    _audioDetail.Text = selected.SystemAudioStatus;
+                    _audioDetail.Visibility = string.IsNullOrWhiteSpace(_audioDetail.Text) ? Visibility.Collapsed : Visibility.Visible;
+                }
                 return;
             }
             CloseSettings();
@@ -1795,10 +1803,12 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         ConnectWithDraft(peer);
     }
 
-    private static TextBlock DetailNote(string text) => new()
+    private static TextBlock DetailNote(string text, bool inline = false, bool warning = false) => new()
     {
         Text = text, FontSize = FontDetail, TextWrapping = TextWrapping.Wrap,
-        Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+        Foreground = DFTheme.Brush(warning ? "DFWarningBrush" : "DFSecondaryTextBrush"),
+        Margin = inline ? new Thickness(30, 0, 6, 8) : new Thickness(0),
+        Visibility = string.IsNullOrWhiteSpace(text) ? Visibility.Collapsed : Visibility.Visible,
     };
 
     private static Button DetailRow(FrameworkElement icon, string title, string value,
@@ -1814,7 +1824,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         var label = new TextBlock
         {
             Text = title, FontSize = FontBody, FontWeight = FontWeights.Medium,
-            VerticalAlignment = VerticalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center, Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
         };
         Grid.SetColumn(label, 1);
         grid.Children.Add(label);
@@ -1829,19 +1839,17 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         var chevron = new FontIcon
         {
             Glyph = expanded ? "\uE70D" : "\uE76C", FontSize = FontCaption,
-            Foreground = DFTheme.Brush("DFSecondaryTextBrush"), Opacity = enabled ? 1 : 0,
+            Foreground = DFTheme.Brush("DFSecondaryTextBrush"), Visibility = enabled ? Visibility.Visible : Visibility.Collapsed,
         };
         Grid.SetColumn(chevron, 3);
         grid.Children.Add(chevron);
         var button = new Button
         {
-            Content = grid, MinHeight = 40, Padding = new Thickness(6, 4, 6, 4),
-            HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Background = new SolidColorBrush(Colors.Transparent), BorderThickness = new Thickness(0),
-            CornerRadius = new CornerRadius(8), IsEnabled = enabled,
+            Style = DFTheme.Style("DFNavItemButton"), Content = grid,
+            Height = double.NaN, MinHeight = 40, Padding = new Thickness(6, 4, 6, 4),
+            IsEnabled = enabled, Opacity = enabled ? 1 : 0.7,
         };
-        var spokenValue = !enabled && value == "—" ? "连接后可用" : value;
-        AutomationProperties.SetName(button, $"{title}，{spokenValue}");
+        AutomationProperties.SetName(button, $"{title}，{value}");
         return button;
     }
 
@@ -1871,11 +1879,14 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             _shell.ShowToast("已标记当前时刻和最近延迟");
         }));
         diagnostics.Children.Add(ActionButton("导出全部设备摘要", false, () => { _ = ExportLatencyAsync(); }));
+        diagnostics.SizeChanged += (_, args) =>
+            diagnostics.Orientation = args.NewSize.Width < 330 ? Orientation.Vertical : Orientation.Horizontal;
         section.Children.Add(diagnostics);
         var share = new CheckBox
         {
             IsChecked = peer.ShareTrend, IsEnabled = peer.TrendAvailable,
             Content = "共享本次连接的往返延迟（仅毫秒数）", FontSize = FontBody,
+            Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
         };
         share.Click += (_, _) =>
         {
@@ -1898,11 +1909,17 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
     {
         if (!row.IsEnabled) return;
         var flyout = new Flyout();
-        var host = new ScrollViewer { Width = 252, MaxHeight = 380, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+        var host = new ScrollViewer
+        {
+            Width = 252, MaxHeight = 380, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollMode = ScrollMode.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+        };
         flyout.Content = host;
         flyout.Opening += (_, _) =>
         {
             _settingsFlyout = (flyout, peer, kind, _state.ClipboardEnabled);
+            host.RequestedTheme = row.ActualTheme;
             host.Content = build(flyout);
         };
         flyout.Closed += (_, _) =>
@@ -1926,14 +1943,15 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
 
     private static StackPanel ChoicePanel(string[] labels, int selected, Action<int> choose)
     {
-        var panel = new StackPanel { Spacing = 4 };
+        var panel = new StackPanel { Spacing = 6 };
         for (int i = 0; i < labels.Length; i++)
         {
             int index = i;
             var item = new RadioButton
             {
                 Content = labels[i], IsChecked = i == selected, FontSize = FontBody,
-                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalAlignment = HorizontalAlignment.Stretch, MinHeight = 32,
+                Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
             };
             item.Click += (_, _) => choose(index);
             panel.Children.Add(item);
@@ -1978,8 +1996,8 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
                 if (current.SystemAudioAvailable && current.SystemAudioMode != mode)
                     _shell.Engine.SetSystemAudio(current.DeviceKey, mode);
             }));
-        panel.Children.Add(DetailNote("双方分别选择发送和播放。发送会共享所有应用的输出声音，锁屏或断开后关闭。"));
-        _audioDetail = DetailNote(peer.SystemAudioStatus);
+        panel.Children.Add(DetailNote("一台选择发送，另一台选择播放。发送会共享所有应用的声音，锁屏或断开连接后自动关闭。"));
+        _audioDetail = DetailNote(peer.SystemAudioStatus, warning: !string.IsNullOrWhiteSpace(AudioWarning(peer)));
         panel.Children.Add(_audioDetail);
         if (peer.SystemAudioMode == 2)
         {
@@ -1987,6 +2005,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             {
                 Header = "播放音量", ItemsSource = new[] { "静音", "25%", "50%", "75%", "100%" },
                 SelectedIndex = peer.PlaybackVolume / 25, HorizontalAlignment = HorizontalAlignment.Stretch,
+                FontSize = FontBody, Margin = new Thickness(0, 4, 0, 0),
             };
             volume.SelectionChanged += (_, _) =>
             {
@@ -2008,6 +2027,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         var link = new CheckBox
         {
             Content = "与此设备联动锁屏和唤醒", IsChecked = peer.ScreenLinkEnabled, FontSize = FontBody,
+            Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
         };
         link.Click += (_, _) => ApplySetting(flyout, current =>
         {
@@ -2015,7 +2035,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
                 _shell.Engine.SetScreenLink(current.DeviceKey, link.IsChecked == true);
         });
         panel.Children.Add(link);
-        panel.Children.Add(DetailNote("本次运行有效。双方开启后，锁定本机也会请求锁定对方。移入指针或解锁时唤醒对方，由其系统验证身份。"));
+        panel.Children.Add(DetailNote("仅本次运行有效。双方开启后，锁定本机会请求锁定对方。将指针移入对方屏幕或解锁本机时，会请求对方唤醒并由系统验证身份。"));
         if (peer.ScreenLinkEnabled)
         {
             var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
@@ -2033,6 +2053,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             panel.Children.Add(new HyperlinkButton
             {
                 Content = "设置 Windows Hello", NavigateUri = new Uri("ms-settings:signinoptions"),
+                FontSize = FontBody, Padding = new Thickness(0, 4, 0, 4),
             });
         }
         return panel;
@@ -2054,7 +2075,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         sync.Children.Add(clipboard);
 
         sync.Children.Add(Divider(new Thickness(6, 0, 6, 0)));
-        var unavailable = peer.Connected ? "不支持" : "—";
+        var unavailable = peer.Connected ? "不支持" : "连接后可用";
         var audioValue = peer.SystemAudioMode switch
         {
             1 => "发送",
@@ -2065,7 +2086,8 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
             peer.SystemAudioAvailable ? audioValue : unavailable, peer.SystemAudioAvailable);
         AttachSettings(audio, peer, PeerSetting.Audio, flyout => AudioSettings(flyout, peer));
         sync.Children.Add(audio);
-        if (!string.IsNullOrWhiteSpace(AudioWarning(peer))) sync.Children.Add(DetailNote(peer.SystemAudioStatus));
+        if (!string.IsNullOrWhiteSpace(AudioWarning(peer)))
+            sync.Children.Add(DetailNote(peer.SystemAudioStatus, inline: true, warning: true));
 
         sync.Children.Add(Divider(new Thickness(6, 0, 6, 0)));
         var screen = DetailRow(DFIcons.Make(DFIconKind.Shield, 15, tint), "锁屏与唤醒",
@@ -2074,7 +2096,7 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         AttachSettings(screen, peer, PeerSetting.Screen, flyout => ScreenSettings(flyout, peer));
         sync.Children.Add(screen);
         if (peer.ScreenLinkEnabled && !string.IsNullOrWhiteSpace(peer.ScreenLinkStatus))
-            sync.Children.Add(DetailNote(peer.ScreenLinkStatus));
+            sync.Children.Add(DetailNote(peer.ScreenLinkStatus, inline: true));
 
         var footer = new Grid { ColumnSpacing = 8, Margin = new Thickness(14, 6, 8, 6) };
         footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -2091,12 +2113,11 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         var unpair = new Button
         {
             Style = DFTheme.Style("DFDangerButton"),
-            Background = new SolidColorBrush(Colors.Transparent),
             Content = "解除配对…",
             Height = 30,
             MinHeight = 30,
             FontSize = 12,
-            Padding = new Thickness(6, 0, 6, 0),
+            Padding = new Thickness(10, 0, 10, 0),
             VerticalAlignment = VerticalAlignment.Center,
         };
         unpair.Click += (_, _) => ConfirmUnpair(peer);

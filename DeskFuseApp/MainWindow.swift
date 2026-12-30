@@ -588,6 +588,7 @@ struct MainShellView: View {
                 SettingsPageView(runtime: runtime, category: state.settingsCategory,
                                  featureTarget: state.settingsFeatureTarget,
                                  audioComponents: state.audioComponents,
+                                 openInputPage: { state.page = .input },
                                  openUpdateSheet: { state.updateSheetPresented = true })
             case .input, .files, .microphone, .mouse, .devices, .remoteControl:
                 DevicesGate(runtime: runtime, state: state) { devices in
