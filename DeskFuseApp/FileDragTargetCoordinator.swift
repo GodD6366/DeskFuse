@@ -14,7 +14,8 @@ final class FileDragTargetCoordinator {
     private var batches: [UUID: FileDragTargetBatch] = [:]
     fileprivate var foreground: FileDragTargetBatch? { batches.values.first { $0.ownsPointer } }
     var isActive: Bool { foreground != nil }
-    var isAllowed: (_ accepted: Bool) -> Bool = { _ in false }
+    var pendingCount: Int { batches.count }
+    var admissionFailure: (_ accepted: Bool) -> String? = { _ in "unavailable" }
     var onDismiss: (UUID) -> Void = { _ in }
     var onDestinationAccess: (Bool) -> Void = { _ in }
 
@@ -22,7 +23,11 @@ final class FileDragTargetCoordinator {
         files = connection
         connection.onDragBegin = { [weak self] summary in self?.begin(summary) }
         connection.dragAdmitted = { [weak self] id, manifest in
-            self?.batches[id]?.admits(manifest) == true
+            guard let batch = self?.batches[id] else {
+                DFLog.fileDrag(.target, id, "offer-rejected", "reason=unknown-drag", warning: true)
+                return false
+            }
+            return batch.admits(manifest)
         }
         connection.onDragOffer = { [weak self] id, transfer in
             self?.batches[id]?.offerArrived(dragID: id, transferID: transfer)
@@ -30,24 +35,37 @@ final class FileDragTargetCoordinator {
     }
 
     private func begin(_ summary: FileDragSummary) {
-        guard let files else { return }
         let id = summary.dragID
-        guard batches[id] == nil else { return }
+        guard let files else {
+            DFLog.fileDrag(.target, id, "begin-rejected", "reason=disconnected", warning: true)
+            return
+        }
+        guard batches[id] == nil else {
+            DFLog.fileDrag(.target, id, "begin-ignored", "reason=duplicate")
+            return
+        }
         // A verified URL drop can still get a late Finder promise request.
         // It no longer occupies a transfer slot while its delegate stays alive.
-        guard foreground == nil, batches.count < 16,
-              batches.values.lazy.filter({ !$0.awaitingLatePromise }).count < 4, isAllowed(false) else {
-            DFLog.info("filedrag", "target rejected busy or unauthorized drag")
+        let rejection: String?
+        if foreground != nil { rejection = "pointer-busy" }
+        else if batches.count >= 16 { rejection = "batch-limit" }
+        else if batches.values.lazy.filter({ !$0.awaitingLatePromise }).count >= 4 { rejection = "transfer-limit" }
+        else { rejection = admissionFailure(false) }
+        if let rejection {
+            DFLog.fileDrag(.target, id, "begin-rejected", "reason=\(rejection) pending=\(pendingCount)", warning: true)
             Task { try? await files.endDrag(dragID: id, reason: .cancelled) }
             return
         }
-        let batch = FileDragTargetBatch(files: files, owner: self)
+        let batch = FileDragTargetBatch(dragID: id, files: files, owner: self)
         batches[id] = batch
         batch.begin(summary)
     }
 
     fileprivate func finished(_ batch: FileDragTargetBatch, id: UUID) {
-        if batches[id] === batch { batches[id] = nil }
+        if batches[id] === batch {
+            batches[id] = nil
+            DFLog.fileDrag(.target, id, "retired", "pending=\(pendingCount)")
+        }
     }
 
     func prepare(for lease: InputLease) async -> Bool {
@@ -56,21 +74,30 @@ final class FileDragTargetCoordinator {
     }
 
     func admitEntry(lease: InputLease, dragAnchor: InputAnchor?) -> Bool {
-        foreground?.admitEntry(lease: lease, dragAnchor: dragAnchor) ?? (dragAnchor == nil)
+        guard let foreground else {
+            if dragAnchor != nil { DFLog.fileDrag(.target, nil, "entry-rejected", "reason=no-announcement", warning: true) }
+            return dragAnchor == nil
+        }
+        return foreground.admitEntry(lease: lease, dragAnchor: dragAnchor)
     }
 
     func leaseEnded() { foreground?.leaseEnded() }
 
     func remoteEnded(dragID: UUID, reason: FileDragEndReason) {
-        batches[dragID]?.remoteEnded(dragID: dragID, reason: reason)
+        guard let batch = batches[dragID] else {
+            // A released source may already have retired on the transfer receipt.
+            DFLog.fileDrag(.local, dragID, "end-without-batch", "reason=\(reason)")
+            return
+        }
+        batch.remoteEnded(dragID: dragID, reason: reason)
     }
 
     func cancelForEmergencyPause() {
-        for batch in Array(batches.values) { batch.disconnected() }
+        for batch in Array(batches.values) { batch.disconnected(reason: "emergency-pause") }
     }
 
     func disconnected() {
-        cancelForEmergencyPause()
+        for batch in Array(batches.values) { batch.disconnected(reason: "disconnected") }
         files = nil
     }
 }
@@ -78,8 +105,11 @@ final class FileDragTargetCoordinator {
 /// All AppKit delegates, promises, tasks and temporary files belong to one drag ID.
 @MainActor
 private final class FileDragTargetBatch: NSObject {
+    // The machine clears its summary before emitting terminal cleanup effects.
+    private let dragID: UUID
     private weak var owner: FileDragTargetCoordinator?
-    init(files: TransferConnection, owner: FileDragTargetCoordinator) {
+    init(dragID: UUID, files: TransferConnection, owner: FileDragTargetCoordinator) {
+        self.dragID = dragID
         self.files = files
         self.owner = owner
         super.init()
@@ -108,20 +138,30 @@ private final class FileDragTargetBatch: NSObject {
     private var acceptedSession = false
     private var promises: [Int: Promise] = [:]
     private var delivered: Set<Int> = []
-    private func isAllowed() -> Bool { owner?.isAllowed(hasAcceptedDrop) == true }
+    private var admissionFailure: String? {
+        guard let owner else { return "owner-unavailable" }
+        return owner.admissionFailure(hasAcceptedDrop)
+    }
 
     func admits(_ manifest: TransferManifest) -> Bool {
-        guard isAllowed(), transferID == nil || transferID == manifest.transferID,
-              let summary = machine.phase.summary else { return false }
-        let roots = manifest.entries.filter { !$0.path.contains("/") }
-        return roots.count == summary.items.count && summary.items.allSatisfy { item in
-            roots.contains { $0.path == item.name && ($0.kind == .directory) == item.isDirectory }
+        func reject(_ reason: String) -> Bool {
+            DFLog.fileDrag(.target, dragID, "offer-rejected", "reason=\(reason)", warning: true)
+            return false
         }
+        if let admissionFailure { return reject(admissionFailure) }
+        guard transferID == nil || transferID == manifest.transferID else { return reject("transfer-mismatch") }
+        guard let summary = machine.phase.summary else { return reject("inactive") }
+        let roots = manifest.entries.filter { !$0.path.contains("/") }
+        guard roots.count == summary.items.count else { return reject("root-count") }
+        guard summary.items.allSatisfy({ item in
+            roots.contains { $0.path == item.name && ($0.kind == .directory) == item.isDirectory }
+        }) else { return reject("root-mismatch") }
+        return true
     }
 
     /// The main connection went away: nothing may stay held or half delivered.
-    func disconnected() {
-        run(.disconnected)
+    func disconnected(reason: String) {
+        run(.disconnected, reason: reason)
         files = nil
     }
 
@@ -135,17 +175,18 @@ private final class FileDragTargetBatch: NSObject {
     // MARK: Events
 
     func remoteEnded(dragID: UUID, reason: FileDragEndReason) {
-        run(.sourceEnded(dragID: dragID))
+        run(.sourceEnded(dragID: dragID), reason: "peer-\(reason)")
     }
 
     func begin(_ summary: FileDragSummary) {
-        DFLog.info("filedrag", "target dragBegin items=\(summary.items.count)")
+        DFLog.fileDrag(.target, dragID, "begin", "items=\(summary.items.count) pending=\(owner?.pendingCount ?? 0)")
         run(.begin(summary, now: NativePairingClock.milliseconds))
     }
 
     func offerArrived(dragID: UUID, transferID: UUID) {
         guard machine.phase.summary?.dragID == dragID else { return }
         self.transferID = transferID
+        DFLog.fileDrag(.target, dragID, "offer-received", "session=\(sessionActive) accepted=\(hasAcceptedDrop)")
         run(.offer(dragID: dragID, transferID: transferID, now: NativePairingClock.milliseconds))
         prefetchIfReady()
     }
@@ -153,8 +194,9 @@ private final class FileDragTargetBatch: NSObject {
     /// Only a pending drag needs a host. Enter supplies the exact press point later.
     func prepare(for lease: InputLease) async -> Bool {
         guard case let .armed(summary) = machine.phase else { return true }
-        guard panel == nil, isAllowed(),
-              let display = UInt32(lease.displayID), let screen = NSScreen.screens.first(where: {
+        guard panel == nil else { return rejectEntry("host-busy") }
+        if let admissionFailure { return rejectEntry(admissionFailure) }
+        guard let display = UInt32(lease.displayID), let screen = NSScreen.screens.first(where: {
                   ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == display
               }) else { return rejectEntry("host-unavailable") }
         let host = FileDragPanel(screen: screen, leaseID: lease.id, coordinator: self)
@@ -166,55 +208,62 @@ private final class FileDragTargetBatch: NSObject {
         let probe = InputAnchor(x: rect.midX, y: rect.midY)
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(120))
         while !Task.isCancelled {
-            guard panel === host, case let .armed(current) = machine.phase, current.dragID == summary.dragID else { return false }
-            guard isAllowed() else { return rejectEntry("not-allowed") }
+            guard panel === host, case let .armed(current) = machine.phase, current.dragID == summary.dragID else {
+                DFLog.fileDrag(.target, dragID, "host-aborted", "reason=superseded")
+                return false
+            }
+            if let admissionFailure { return rejectEntry(admissionFailure) }
             guard ContinuousClock.now < deadline else { return rejectEntry("host-timeout") }
             if host.pressPoint(at: probe, display: display) != nil {
-                DFLog.info("filedrag", "target drag host prepared")
+                DFLog.fileDrag(.target, dragID, "host-ready", "lease=\(DFLog.tag(lease.id.uuidString))")
                 return true
             }
-            do { try await Task.sleep(for: .milliseconds(5)) } catch { return false }
+            do { try await Task.sleep(for: .milliseconds(5)) } catch { break }
         }
+        DFLog.fileDrag(.target, dragID, "host-aborted", "reason=cancelled")
         return false
     }
 
     func leaseEnded() {
         guard panel != nil else { return }
-        if !hasAcceptedDrop { run(.disconnected) }
+        if !hasAcceptedDrop { run(.disconnected, reason: "lease-ended") }
     }
 
     func admitEntry(lease: InputLease, dragAnchor: InputAnchor?) -> Bool {
         guard case .armed = machine.phase else {
-            if dragAnchor != nil { DFLog.warning("filedrag", "target entry rejected reason=no-announcement") }
+            if dragAnchor != nil { DFLog.fileDrag(.target, dragID, "entry-rejected", "reason=not-armed", warning: true) }
             return dragAnchor == nil
         }
         let now = NativePairingClock.milliseconds
         guard let dragAnchor else {
             // A cancelled preflight must not intercept an ordinary crossing.
-            run(.sessionEnded(accepted: false, now: now))
+            run(.sessionEnded(accepted: false, now: now), reason: "ordinary-entry")
             return true
         }
         run(.tick(now: now, pullProgressed: false))
         guard case .armed = machine.phase else { return rejectEntry("expired") }
-        guard isAllowed() else { return rejectEntry("not-allowed") }
-        guard let panel, panel.leaseID == lease.id, panel.expectedPress == nil else { return rejectEntry("host-mismatch") }
+        if let admissionFailure { return rejectEntry(admissionFailure) }
+        guard let panel else { return rejectEntry("host-missing") }
+        guard panel.leaseID == lease.id else { return rejectEntry("lease-mismatch") }
+        guard panel.expectedPress == nil else { return rejectEntry("entry-pending") }
         guard !CGEventSource.buttonState(.hidSystemState, button: .left) else { return rejectEntry("local-press") }
         guard let display = UInt32(lease.displayID), let point = panel.pressPoint(at: dragAnchor, display: display) else {
             return rejectEntry("host-not-hit")
         }
         panel.expectedPress = point
+        DFLog.fileDrag(.target, dragID, "entry-admitted", "lease=\(DFLog.tag(lease.id.uuidString))")
         return true
     }
 
     private func rejectEntry(_ reason: String) -> Bool {
-        DFLog.warning("filedrag", "target entry rejected reason=\(reason)")
-        run(.sessionFailedToBegin)
+        DFLog.fileDrag(.target, dragID, "entry-rejected", "reason=\(reason)", warning: true)
+        run(.sessionFailedToBegin, reason: reason)
         return false
     }
 
     fileprivate func startDrag(in view: FileDragHostView, event: NSEvent) {
         guard let panel, let expected = panel.expectedPress, view.window === panel, event.window === panel else {
-            DFLog.warning("filedrag", "target press ignored reason=unexpected-host")
+            DFLog.fileDrag(.target, dragID, "press-ignored", "reason=unexpected-host", warning: true)
             return
         }
         // Other event taps can replace the marker while keeping the injector's
@@ -222,19 +271,20 @@ private final class FileDragTargetBatch: NSObject {
         guard event.type == .leftMouseDown, let cg = event.cgEvent,
               MacSyntheticInput.isSynthetic(userData: cg.getIntegerValueField(.eventSourceUserData),
                                             sourcePID: cg.getIntegerValueField(.eventSourceUnixProcessID)) else {
-            DFLog.warning("filedrag", "target press ignored reason=unrecognized-source")
+            DFLog.fileDrag(.target, dragID, "press-ignored", "reason=unrecognized-source", warning: true)
             return
         }
         // A PID alone could identify another click generated by this app.
         // Allow point rounding, but only accept that fallback at this entry.
         if cg.getIntegerValueField(.eventSourceUserData) != MacSyntheticInput.marker {
             guard abs(cg.location.x - expected.x) <= 1, abs(cg.location.y - expected.y) <= 1 else {
-                DFLog.warning("filedrag", "target press ignored reason=anchor-mismatch")
+                DFLog.fileDrag(.target, dragID, "press-ignored", "reason=anchor-mismatch", warning: true)
                 return
             }
         }
         panel.expectedPress = nil
-        guard case let .armed(summary) = machine.phase, isAllowed() else { run(.sessionFailedToBegin); return }
+        guard case let .armed(summary) = machine.phase else { _ = rejectEntry("not-armed"); return }
+        if let admissionFailure { _ = rejectEntry(admissionFailure); return }
         let point = view.convert(event.locationInWindow, from: nil)
         let items = summary.items.enumerated().map { index, item -> NSDraggingItem in
             // NSFilePromiseProvider raises an exception for a non-file UTI.
@@ -243,11 +293,13 @@ private final class FileDragTargetBatch: NSObject {
             let type: UTType = item.isDirectory ? .folder : (inferred.flatMap { $0.conforms(to: .data) ? $0 : nil } ?? .data)
             let delegate = FileDragPromise(name: item.name) { [weak self] url, completion in
                 guard let self, self.machine.phase.summary?.dragID == summary.dragID else {
+                    DFLog.fileDrag(.target, summary.dragID, "promise-rejected", "index=\(index) reason=inactive", warning: true)
                     completion.call(FileDragError.notActive); return
                 }
                 self.promiseRequested(index: index, url: url) { completion.call($0) }
             }
             let provider = FileDragProvider(fileType: type.identifier, delegate: delegate)
+            provider.setLogContext(dragID: summary.dragID, index: index)
             provider.userInfo = delegate
             providers.append(provider)
             let dragItem = NSDraggingItem(pasteboardWriter: provider)
@@ -256,6 +308,7 @@ private final class FileDragTargetBatch: NSObject {
             dragItem.setDraggingFrame(frame, contents: NSWorkspace.shared.icon(for: type))
             return dragItem
         }
+        DFLog.fileDrag(.target, dragID, "native-start", "items=\(items.count)")
         let session = view.beginDraggingSession(with: items, event: event, source: view)
         session.animatesToStartingPositionsOnCancelOrFail = false
         session.draggingFormation = .pile
@@ -267,7 +320,7 @@ private final class FileDragTargetBatch: NSObject {
         panel.ignoresMouseEvents = true
         panel.setFrame(NSRect(x: screenPoint.x, y: screenPoint.y, width: 1, height: 1), display: false)
         sessionActive = true
-        DFLog.info("filedrag", "target native drag session began")
+        DFLog.fileDrag(.target, dragID, "native-began", "offer=\(transferID != nil)")
         run(.sessionBegan(now: NativePairingClock.milliseconds))
         prefetchIfReady()
     }
@@ -275,44 +328,77 @@ private final class FileDragTargetBatch: NSObject {
     // A transfer offer alone is not permission to download. The real AppKit
     // session must also have started on the authenticated, held-button lease.
     private func prefetchIfReady() {
-        guard case .dragging = machine.phase, let transferID, isAllowed() else { return }
+        guard case .dragging = machine.phase, let transferID else { return }
+        if let admissionFailure {
+            DFLog.fileDrag(.target, dragID, "prefetch-rejected", "reason=\(admissionFailure)", warning: true)
+            return
+        }
+        DFLog.fileDrag(.target, dragID, "prefetch-start")
         startPull(transferID: transferID)
     }
 
     fileprivate func sessionEnded(in view: FileDragHostView, operation: NSDragOperation) {
         guard let panel, view.window === panel else { return }
         let earlyRead = providers.contains { $0.requestedBeforeReady }
-        DFLog.info("filedrag", "target session ended operation=\(operation.rawValue) ready=\(pullDone) earlyURL=\(earlyRead)")
         sessionActive = false
         acceptedSession = !operation.intersection(FileDragHostView.copyOperations).isEmpty
+        DFLog.fileDrag(.target, dragID, "native-ended", "operation=\(operation.rawValue) accepted=\(acceptedSession) ready=\(pullDone) early=\(earlyRead)")
         panel.orderOut(nil)
-        run(.sessionEnded(accepted: acceptedSession, now: NativePairingClock.milliseconds))
+        run(.sessionEnded(accepted: acceptedSession, now: NativePairingClock.milliseconds),
+            reason: operation.isEmpty ? "native-no-drop" : "native-operation")
         settleDelivery()
     }
 
     fileprivate func promiseRequested(index: Int, url: URL, completion: @escaping @Sendable (Error?) -> Void) {
         guard let summary = machine.phase.summary, summary.items.indices.contains(index) else {
+            DFLog.fileDrag(.target, dragID, "promise-rejected", "index=\(index) reason=inactive", warning: true)
             completion(FileDragError.notActive); return
         }
         guard promises[index] == nil, writingIndex != index, !delivered.contains(index) else {
+            DFLog.fileDrag(.target, dragID, "promise-rejected", "index=\(index) reason=duplicate", warning: true)
             completion(FileDragError.notActive); return
         }
         promises[index] = Promise(url: url, completion: completion)
-        DFLog.info("filedrag", "target file promise requested")
+        DFLog.fileDrag(.target, dragID, "promise-requested", "index=\(index) ready=\(pullDone) session=\(sessionActive)")
         run(.promiseRequested(now: NativePairingClock.milliseconds))
         settleDelivery()
     }
 
     // MARK: Effects
 
-    private func run(_ event: FileDragTargetMachine.Event) {
-        let id = machine.phase.summary?.dragID
-        for effect in machine.handle(event) { execute(effect) }
+    private func run(_ event: FileDragTargetMachine.Event, reason: String? = nil) {
+        let prior = machine.phase
+        let effects = machine.handle(event)
+        if prior.summary != nil, !machine.isActive {
+            // Capture the evidence before cancelPull and cleanup clear it. Reading
+            // a URL during hover alone never makes the outcome a successful drop.
+            let phase: String
+            switch prior {
+            case .idle: phase = "idle"
+            case .armed: phase = "armed"
+            case .dragging: phase = "dragging"
+            case .dropped: phase = "awaiting-offer"
+            case .pulling: phase = "pulling"
+            }
+            let outcome: String
+            switch event {
+            case .tick: outcome = "timeout"
+            case .pullFinished: outcome = "dropped"
+            case .pullFailed, .sessionFailedToBegin: outcome = "failed"
+            case .sourceEnded: outcome = "peer-ended"
+            default: outcome = "cancelled"
+            }
+            let reads = providers.filter { $0.providedURL }.count
+            DFLog.fileDrag(.target, dragID, "finished",
+                           "outcome=\(outcome) reason=\(reason ?? outcome) phase=\(phase) accepted=\(acceptedSession) ready=\(pullDone) reads=\(reads) writes=\(delivered.count)",
+                           warning: outcome == "failed" || outcome == "timeout")
+        }
+        for effect in effects { execute(effect) }
         if machine.isActive {
             startTicker()
-        } else if let id {
+        } else if prior.summary != nil {
             ticker?.cancel(); ticker = nil
-            owner?.finished(self, id: id)
+            owner?.finished(self, id: dragID)
         }
     }
 
@@ -376,14 +462,15 @@ private final class FileDragTargetBatch: NSObject {
 
     private func startPull(transferID: UUID) {
         guard downloadTask == nil else { return }
-        guard let files else { run(.pullFailed("对端已断开。")); return }
+        guard let files else { run(.pullFailed("对端已断开。"), reason: "disconnected"); return }
         do {
             let destination = try FileDragStaging.makeStagingDirectory()
             staging = destination
             files.setDragDestination(transferID, directory: destination)
         } catch {
-            run(.pullFailed("无法准备接收位置。")); return
+            run(.pullFailed("无法准备接收位置。"), reason: "staging-create"); return
         }
+        DFLog.fileDrag(.target, dragID, "pull-start", "accepted=\(hasAcceptedDrop)")
         downloadTask = Task { [weak self] in
             do {
                 try await files.download(transferID)
@@ -401,26 +488,43 @@ private final class FileDragTargetBatch: NSObject {
                 return
             } catch {
                 guard !Task.isCancelled, let self, self.transferID == transferID else { return }
-                self.run(.pullFailed(FinderPasteFailure.message(error)))
+                let failure: String
+                if let issue = error as? FileDragError {
+                    switch issue {
+                    case .withdrawn: failure = "withdrawn"
+                    case .transfer: failure = "receive-failed"
+                    case .notActive: failure = "inactive"
+                    }
+                } else if error as? TransferError == .integrityFailure {
+                    failure = "integrity"
+                } else {
+                    failure = FileDragPasteboard.isAccessDenied(error) ? "access-denied" : "download-failed"
+                }
+                self.run(.pullFailed(FinderPasteFailure.message(error)), reason: failure)
             }
         }
     }
 
     private func pullFinished() {
         guard let staging, let summary = machine.phase.summary,
-              providers.count == summary.items.count, isAllowed() else {
-            run(.pullFailed("文件接收已停止。"))
+              providers.count == summary.items.count else {
+            run(.pullFailed("文件接收已停止。"), reason: "staging-mismatch")
+            return
+        }
+        if let admissionFailure {
+            run(.pullFailed("文件接收已停止。"), reason: admissionFailure)
             return
         }
         // Publish only our verified local copies. A remote path or half-written
         // file must never reach an app reading public.file-url.
         let urls = summary.items.map { staging.appendingPathComponent($0.name, isDirectory: $0.isDirectory) }
         guard urls.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else {
-            run(.pullFailed("未找到已接收的文件。"))
+            run(.pullFailed("未找到已接收的文件。"), reason: "staging-missing")
             return
         }
         for (provider, url) in zip(providers, urls) { provider.publish(url) }
         pullDone = true
+        DFLog.fileDrag(.target, dragID, "files-verified", "items=\(urls.count) accepted=\(acceptedSession)")
         settleDelivery()
     }
 
@@ -429,25 +533,26 @@ private final class FileDragTargetBatch: NSObject {
         // for URLs, promises, or both, including after the drag session ends.
         guard pullDone, case .pulling = machine.phase else { return }
         if let summary = machine.phase.summary, delivered.count == summary.items.count {
-            if !sessionActive { run(.pullFinished) }
+            if !sessionActive { run(.pullFinished, reason: "promises-written") }
             return
         }
         deliverReadyPromises()
         guard pullDone, writing == nil, graceTask == nil, !sessionActive else { return }
+        DFLog.fileDrag(.target, dragID, "awaiting-late-promise", "accepted=\(acceptedSession) writes=\(delivered.count)")
         graceTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(10))
             guard !Task.isCancelled, let self, case .pulling = self.machine.phase else { return }
             if self.acceptedSession, self.providers.indices.allSatisfy({
                 self.delivered.contains($0) || self.providers[$0].providedURL
             }) {
-                self.run(.pullFinished)
+                self.run(.pullFinished, reason: "accepted-with-url")
             } else {
                 let tooEarly = self.providers.indices.contains {
                     !self.delivered.contains($0) && self.providers[$0].requestedBeforeReady && !self.providers[$0].providedURL
                 }
                 self.run(.pullFailed(tooEarly
                     ? "应用读取附件时文件还没传完。请重试，跨屏后稍等再拖入输入框。"
-                    : "目标应用未接收所有文件，请拖到支持文件附件的位置。"))
+                    : "目标应用未接收所有文件，请拖到支持文件附件的位置。"), reason: tooEarly ? "url-too-early" : "incomplete-drop")
             }
         }
     }
@@ -460,6 +565,7 @@ private final class FileDragTargetBatch: NSObject {
         let preserve = providers[index].claimPromise()
         let name = summary.items[index].name
         let destination = promise.url
+        DFLog.fileDrag(.target, dragID, "promise-write-start", "index=\(index) preserve=\(preserve)")
         // A folder copy may outlive this mouse gesture. Keep file I/O off
         // the main actor and resolve each AppKit callback exactly once.
         let job = Task.detached(priority: .userInitiated) {
@@ -474,28 +580,34 @@ private final class FileDragTargetBatch: NSObject {
             case .success: promise.completion(nil)
             case let .failure(error): promise.completion(error)
             }
-            guard let self, self.machine.phase.summary?.dragID == summary.dragID else { return }
+            guard let self, self.machine.phase.summary?.dragID == summary.dragID else {
+                DFLog.fileDrag(.target, summary.dragID, "promise-write-retired", "index=\(index)")
+                return
+            }
             self.writing = nil
             self.writingIndex = nil
             switch result {
             case .success:
                 self.delivered.insert(index)
+                DFLog.fileDrag(.target, self.dragID, "promise-written", "index=\(index) writes=\(self.delivered.count)")
                 if self.delivered.count == summary.items.count { self.owner?.onDestinationAccess(true) }
                 self.settleDelivery()
             case let .failure(error):
+                DFLog.fileDrag(.target, self.dragID, "promise-write-failed", "index=\(index) code=\((error as NSError).code)", warning: true)
                 if FileDragPasteboard.isAccessDenied(error) {
                     self.owner?.onDestinationAccess(false)
-                    self.run(.pullFailed("写入被拒绝。请在「键鼠共享」中检查文件访问权限，或换一个可写的文件夹。"))
+                    self.run(.pullFailed("写入被拒绝。请在「键鼠共享」中检查文件访问权限，或换一个可写的文件夹。"), reason: "write-denied")
                 } else if (error as? CocoaError)?.code == .fileWriteFileExists {
-                    self.run(.pullFailed("目标位置已有同名文件，请换一个文件夹或重命名后再拖动。"))
+                    self.run(.pullFailed("目标位置已有同名文件，请换一个文件夹或重命名后再拖动。"), reason: "write-conflict")
                 } else {
-                    self.run(.pullFailed(FinderPasteFailure.message(error)))
+                    self.run(.pullFailed(FinderPasteFailure.message(error)), reason: "write-failed")
                 }
             }
         }
     }
 
     private func cancelPull() {
+        DFLog.fileDrag(.target, dragID, "pull-cancel", "started=\(downloadTask != nil) writing=\(writing != nil) waiting=\(promises.count)")
         downloadTask?.cancel(); downloadTask = nil
         graceTask?.cancel(); graceTask = nil
         writing?.cancel()
@@ -511,6 +623,9 @@ private final class FileDragTargetBatch: NSObject {
         let staging = self.staging
         self.transferID = nil; self.staging = nil; pullDone = false
         let retained = keepURLs && providers.contains { $0.providedURL }
+        if staging != nil || transferID != nil || !providers.isEmpty {
+            DFLog.fileDrag(.target, dragID, "cleanup", "retain=\(retained) staging=\(staging != nil) transfer=\(transferID != nil)")
+        }
         providers.removeAll()
         graceTask?.cancel(); graceTask = nil
         downloadTask = nil
@@ -618,11 +733,14 @@ private final class FileDragProvider: NSFilePromiseProvider, @unchecked Sendable
         var url: URL?
         var provided = false
         var earlyRead = false
+        var published = false
+        var logContext: (dragID: UUID, index: Int)?
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
     var providedURL: Bool { state.withLock { $0.provided } }
     var requestedBeforeReady: Bool { state.withLock { $0.earlyRead } }
-    func publish(_ url: URL) { state.withLock { $0.url = url } }
+    func setLogContext(dragID: UUID, index: Int) { state.withLock { $0.logContext = (dragID, index) } }
+    func publish(_ url: URL) { state.withLock { $0.url = url; $0.published = true } }
 
     /// A promised write may move the file only if no URL reader can still use it.
     func claimPromise() -> Bool {
@@ -646,13 +764,26 @@ private final class FileDragProvider: NSFilePromiseProvider, @unchecked Sendable
 
     override func pasteboardPropertyList(forType type: NSPasteboard.PasteboardType) -> Any? {
         guard type == .fileURL else { return super.pasteboardPropertyList(forType: type) }
-        let url = state.withLock { value -> URL? in
-            guard let url = value.url else { value.earlyRead = true; return nil }
-            value.provided = true
-            return url
+        // AppKit can poll during a hover. Report only the first missing and
+        // first available representation per item, outside the provider lock.
+        let (url, context, published) = state.withLock { value in
+            let first = value.url == nil ? !value.earlyRead : !value.provided
+            if value.url == nil { value.earlyRead = true }
+            else { value.provided = true }
+            return (value.url, first ? value.logContext : nil, value.published)
         }
-        guard let url else { return nil }
-        return (url as NSURL).pasteboardPropertyList(forType: .fileURL)
+        guard let url else {
+            if let context {
+                let reason = published ? "promise-claimed" : "not-ready"
+                DFLog.fileDrag(.target, context.dragID, "url-unavailable", "index=\(context.index) reason=\(reason)")
+            }
+            return nil
+        }
+        let representation = (url as NSURL).pasteboardPropertyList(forType: .fileURL)
+        if let context {
+            DFLog.fileDrag(.target, context.dragID, "url-read", "index=\(context.index) available=\(representation != nil)")
+        }
+        return representation
     }
 }
 

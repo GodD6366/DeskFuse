@@ -42,11 +42,15 @@ final class FileDragSourceCoordinator {
 
         /// A later press can be a window drag with the previous file still on the drag pasteboard.
         @MainActor func isCurrent(forwardsFn: Bool) -> Bool {
-            (sourcePanel?.contentView as? FileDragEdgeProbe)?.sessionIsCurrent != false &&
-                board.changeCount == generation &&
-                CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) == press &&
-                CGEventSource.buttonState(.hidSystemState, button: .left) &&
-                !MacInputCapture.hasBlockingHeldControls(forwardsFn: forwardsFn, allowingButtons: [FileDragGate.leftButton])
+            invalidReason(forwardsFn: forwardsFn) == nil
+        }
+        @MainActor func invalidReason(forwardsFn: Bool) -> String? {
+            guard (sourcePanel?.contentView as? FileDragEdgeProbe)?.sessionIsCurrent != false else { return "native-changed" }
+            guard board.changeCount == generation else { return "board-changed" }
+            guard CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) == press else { return "press-changed" }
+            guard CGEventSource.buttonState(.hidSystemState, button: .left) else { return "press-ended" }
+            guard !MacInputCapture.hasBlockingHeldControls(forwardsFn: forwardsFn, allowingButtons: [FileDragGate.leftButton]) else { return "controls-held" }
+            return nil
         }
         deinit {
             scopedURLs.forEach { $0.stopAccessingSecurityScopedResource() }
@@ -63,6 +67,23 @@ final class FileDragSourceCoordinator {
 
     var isActive: Bool { machine.isActive }
     var hasReleased: Bool { machine.hasReleased }
+    var dragID: UUID? { machine.phase.dragID }
+
+    // A clamped pointer can report the same refusal on every motion. Keep
+    // the hardware counter local and generate a random tag only at the edge.
+    private var tracedPress: UInt32?
+    private var attempt = ""
+    private var tracedEvents: Set<String> = []
+    func traceEdge(_ press: UInt32, _ event: String, _ detail: String, dragID: UUID? = nil, warning: Bool = false) {
+        if event == "routing-blocked", machine.isActive, tracedPress == press { return }
+        if tracedPress != press {
+            tracedPress = press
+            attempt = DFLog.tag(UUID().uuidString)
+            tracedEvents.removeAll()
+        }
+        guard event == "handoff" || tracedEvents.insert(event + " " + detail).inserted else { return }
+        DFLog.fileDrag(.source, dragID, event, "attempt=\(attempt) \(detail)", warning: warning)
+    }
 
     /// Last edge attempt only. Do not include file names, paths, or pasteboard data.
     enum Stage: String {
@@ -88,11 +109,11 @@ final class FileDragSourceCoordinator {
         return observedPress.baseline
     }
 
-    func reportUnavailable(at edge: FileDragEdge, press: UInt32) {
+    func reportUnavailable(at edge: FileDragEdge, press: UInt32, reason: String) {
         guard lastUnavailablePress != press, edge.containsPointer(inset: 2) else { return }
         lastUnavailablePress = press
         lastStage = .peerUnavailable
-        DFLog.info("filedrag", "source edge reached but peer file drag unavailable")
+        traceEdge(press, "edge-blocked", "reason=\(reason)")
     }
 
     private func readable(_ selection: Carry, forwardsFn: Bool) async throws -> Bool {
@@ -126,21 +147,24 @@ final class FileDragSourceCoordinator {
         let firstProbe = lastProbe != press
         lastProbe = press
         lastStage = .probing
-        if firstProbe { DFLog.info("filedrag", "source edge reached baseline=\(baseline != nil)") }
+        traceEdge(press, "edge-reached", "baseline=\(baseline != nil)")
         do {
             let selection = try await view.read(baseline: baseline, reportFailure: firstProbe) { carry in
                 try await self.readable(carry, forwardsFn: forwardsFn)
             }
             guard let selection else {
                 lastStage = view.receivedNativeEvent ? .nativeDragNotAccepted : .noDragDetected
+                traceEdge(press, "probe-stopped", "reason=\(view.stopReason) native=\(view.receivedNativeEvent)")
                 return nil
             }
+            traceEdge(press, "probe-read", "native=\(view.receivedNativeEvent)")
             lastStage = .identified
             selection.sourcePanel = panel
             handedOff = true
             return selection
         } catch {
             // A denied press can produce hundreds of further clamped moves.
+            traceEdge(press, "probe-failed", "denied=\(FileDragPasteboard.isAccessDenied(error)) code=\((error as NSError).code)", warning: true)
             if !Task.isCancelled { failedPress = press; lastStage = .readFailed }
             throw error
         }
@@ -181,6 +205,7 @@ final class FileDragSourceCoordinator {
 
     func remoteEnded(dragID: UUID, reason: FileDragEndReason) {
         guard machine.phase.dragID == dragID else { return }
+        DFLog.fileDrag(.source, dragID, "peer-ended", "reason=\(reason) released=\(machine.hasReleased)")
         if reason == .cancelled, heldCapture == nil, !machine.hasReleased {
             lastStage = .peerDeclined
             FileDragToast.show("对方暂时无法接收拖放，请检查键鼠共享和文件接收状态。")
@@ -190,19 +215,26 @@ final class FileDragSourceCoordinator {
 
     func snapshotRejected(dragID: UUID) {
         guard machine.phase.dragID == dragID else { return }
+        DFLog.fileDrag(.source, dragID, "snapshot-rejected", warning: true)
         FileDragToast.show("对方未接收这批文件，请检查对方的文件接收状态。")
         run(.snapshotFailed(dragID: dragID))
     }
 
     func snapshotReceived(dragID: UUID) {
         guard machine.phase.dragID == dragID else { return }
+        if !receivedSnapshot { DFLog.fileDrag(.source, dragID, "snapshot-received", "released=\(machine.hasReleased)") }
         receivedSnapshot = true
         if machine.hasReleased { retireSource() }
     }
 
     func start(_ carry: Carry, session: DevicesPeerSession) async -> Bool {
-        guard !machine.isActive else { return false }
+        let id = carry.summary.dragID
+        guard !machine.isActive else {
+            DFLog.fileDrag(.source, id, "announce-blocked", "reason=active")
+            return false
+        }
         guard session.canStartFileDrag else {
+            DFLog.fileDrag(.source, id, "announce-blocked", "reason=busy pending=\(session.fileDragPendingCount) held=\(session.hasHeldFileDrag)")
             failedPress = lastProbe
             lastStage = .busy
             FileDragToast.show("前几批文件仍在传输，请稍后再拖。")
@@ -210,18 +242,20 @@ final class FileDragSourceCoordinator {
         }
         self.session = session; self.carry = carry
         lastStage = .announcing
+        DFLog.fileDrag(.source, id, "announce", "pending=\(session.fileDragPendingCount)")
         run(.crossed(carry.summary, now: NativePairingClock.milliseconds))
         do { try await session.announceFileDrag(carry.summary, source: self) }
         catch {
+            DFLog.fileDrag(.source, id, "announce-failed", "code=\((error as NSError).code)", warning: true)
             if machine.phase.dragID == carry.summary.dragID {
                 retireSource()
                 FileDragToast.show("无法连接对方的文件传输通道，请稍后重试。")
             }
-            DFLog.info("filedrag", "\(session.logTag) announce failed: \(type(of: error))")
             return false
         }
         guard machine.phase.dragID == carry.summary.dragID else { return false }
         lastStage = .waitingForInput
+        DFLog.fileDrag(.source, id, "announced")
         startTicker()
         return true
     }
@@ -238,6 +272,7 @@ final class FileDragSourceCoordinator {
     /// Only the peer session retains a released batch. A press can already have
     /// reached the edge monitor before capture drains the previous mouse-up.
     func releaseButtonAndResumeProbing() -> FileDragSourceCoordinator {
+        DFLog.fileDrag(.source, dragID, "button-released", "received=\(receivedSnapshot)")
         heldCapture = nil
         let now = NativePairingClock.milliseconds
         queueGraceUntil = now + FileDragTargetMachine.pullTimeoutMilliseconds
@@ -245,12 +280,16 @@ final class FileDragSourceCoordinator {
         if receivedSnapshot { retireSource() }
         let next = FileDragSourceCoordinator()
         next.observedPress = observedPress
+        next.tracedPress = tracedPress
+        next.attempt = attempt
+        next.tracedEvents = tracedEvents
         next.lastStage = lastStage
         return next
     }
     /// Control of the peer ended (return, Esc chord, capture stop). A drag already released at the target keeps going.
     func controlEnded() {
         guard machine.isActive, !machine.hasReleased else { return }
+        DFLog.fileDrag(.source, dragID, "control-ended", "released=false")
         heldCapture = nil
         run(.returnedLocal)
     }
@@ -278,25 +317,32 @@ final class FileDragSourceCoordinator {
             guard let carry else { return }
             Task { [weak self] in
                 guard self?.carry === carry else { return }
+                DFLog.fileDrag(.source, dragID, "snapshot-preparing")
                 do {
                     defer { withExtendedLifetime(carry) {} }
                     try await session.offerFileDragSnapshot(dragID: dragID, urls: carry.urls)
                     guard self?.machine.phase.dragID == dragID else { return }
+                    DFLog.fileDrag(.source, dragID, "snapshot-offered")
                     if session.coordinator?.fileDragAccessIssue == .read { session.coordinator?.fileDragAccessIssue = nil }
                     self?.run(.snapshotReady(dragID: dragID, now: NativePairingClock.milliseconds))
                 } catch {
                     guard self?.machine.phase.dragID == dragID else { return }
-                    DFLog.info("filedrag", "\(session.logTag) snapshot failed: \(type(of: error))")
+                    DFLog.fileDrag(.source, dragID, "snapshot-failed", "denied=\(FileDragPasteboard.isAccessDenied(error)) code=\((error as NSError).code)", warning: true)
                     session.coordinator?.reportDragReadFailure(error)
                     self?.run(.snapshotFailed(dragID: dragID))
                 }
             }
         case let .sendEnd(dragID, reason):
+            DFLog.fileDrag(.source, dragID, "end", "reason=\(reason)", warning: reason == .timeout)
             session.sendFileDragEnd(dragID: dragID, source: self, reason: reason)
         case .cancelLocalDrag:
-            if !MacDragCancel.postEscape() { aborted() }
+            if !MacDragCancel.postEscape() {
+                DFLog.fileDrag(.source, dragID, "local-cancel-failed", warning: true)
+                aborted()
+            }
         case let .releaseSnapshot(dragID):
             session.releaseFileDrag(dragID: dragID, source: self)
+            DFLog.fileDrag(.source, dragID, "retired", "received=\(receivedSnapshot) pending=\(session.fileDragPendingCount)")
         }
     }
 
@@ -306,7 +352,11 @@ final class FileDragSourceCoordinator {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(500))
                 guard !Task.isCancelled, let self, let dragID = self.machine.phase.dragID else { return }
-                guard let session = self.session, session.fileDragAvailable else { self.retireSource(); return }
+                guard let session = self.session, session.fileDragAvailable else {
+                    DFLog.fileDrag(.source, dragID, "channel-lost", warning: true)
+                    self.retireSource()
+                    return
+                }
                 let now = NativePairingClock.milliseconds
                 // The peer queues downloads. A prior batch can buy a bounded
                 // wait for a released offer, never renew an unrelated hold.

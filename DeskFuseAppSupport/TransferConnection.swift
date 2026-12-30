@@ -793,6 +793,10 @@ public final class TransferConnection {
             bulkQueue = kept; bulkBytes = kept.reduce(0) { $0 + $1.cost }
             if !fileStreamsActive {
                 let interrupted = receiving?.transfer
+                if let interrupted, let dragID = items.first(where: { $0.id == interrupted })?.dragID {
+                    DFLog.fileDrag(.target, dragID, "bulk-closed",
+                                   "retry=\(main.transferLinkAvailable && receiveAllowed)", warning: true)
+                }
                 await pauseDownloads(reason: Self.bulkInterrupted)
                 // 独立链路上正文随连接断开而中断：按已落盘的进度自动续传一次，重连失败由 Bulk 的尝试次数上限兜住。
                 if main.transferLinkAvailable, receiveAllowed, let interrupted { try? enqueue(.start(interrupted), cost: 0) }
@@ -813,7 +817,12 @@ public final class TransferConnection {
             for (id, reader) in readers where time - reader.lastActivity >= 10_000 {
                 await releaseReader(id)
             }
-            if receiving?.timedOut(at: time) == true { try await cancelReceiving(reason: "下载超时，已保存进度，可继续") }
+            if let receiving, receiving.timedOut(at: time) {
+                if let dragID = items.first(where: { $0.id == receiving.transfer })?.dragID {
+                    DFLog.fileDrag(.target, dragID, "download-timeout", warning: true)
+                }
+                try await cancelReceiving(reason: "下载超时，已保存进度，可继续")
+            }
         }
     }
     private var ordinaryOutgoingCount: Int { outgoing.count - outgoingClipboard.count - outgoingDrag.count }
@@ -903,6 +912,8 @@ public final class TransferConnection {
             let id = manifest.transferID
             guard items.first(where: { $0.id == id }) == nil else { throw TransferError.bindingMismatch }
             let status: TransferWireStatus = receiveAllowed && dragAdmitted(dragID, manifest) ? .accepted : .denied
+            DFLog.fileDrag(.target, dragID, "manifest",
+                           "transfer=\(DFLog.tag(id.uuidString)) reception=\(receiveAllowed) status=\(status)", warning: status != .accepted)
             if status == .accepted {
                 var item = IncomingTransfer(manifest: manifest, isOffered: true)
                 item.dragID = dragID
@@ -925,6 +936,11 @@ public final class TransferConnection {
                 return
             }
             guard let manifest = outgoing[id] else { return }
+            if let dragID = outgoingDrag[id] {
+                DFLog.fileDrag(.source, dragID, "receipt",
+                               "transfer=\(DFLog.tag(id.uuidString)) status=\(status) matches=\(manifest.sha256 == hash)",
+                               warning: manifest.sha256 != hash || (status != .accepted && status != .complete))
+            }
             guard manifest.sha256 == hash else { throw TransferError.bindingMismatch }
             if [.denied, .unavailable, .cancelled].contains(status) || (status == .failed && outgoingDrag[id] != nil) {
                 outgoing.removeValue(forKey: id)
@@ -971,6 +987,10 @@ public final class TransferConnection {
     private func recordDownloadFailure(_ id: UUID, error: any Error) async throws {
         DFLog.warning("transfer", "download failed transfer=\(DFLog.tag(id.uuidString)) reason=\(Self.failureCode(error))")
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        if let dragID = items[index].dragID {
+            DFLog.fileDrag(.target, dragID, "download-failed",
+                           "reason=\(Self.failureCode(error)) code=\((error as NSError).code)", warning: true)
+        }
         items[index].failure = Self.recovery(error)
         if items[index].isOffered, Self.isCapacityFailure(error) {
             try await control(.receipt(transferID: id, manifestHash: items[index].manifest.sha256, status: .failed))
@@ -981,9 +1001,16 @@ public final class TransferConnection {
         if let dragID = items[index].dragID {
             guard items[index].destination != nil, dragAdmitted(dragID, items[index].manifest) else { throw TransferError.paused }
             if let receiving {
-                if receiving.transfer != id { items[index].awaitingAutomaticDownload = true }
+                if receiving.transfer != id {
+                    if !items[index].awaitingAutomaticDownload {
+                        let blocker = items.first(where: { $0.id == receiving.transfer })?.dragID
+                        DFLog.fileDrag(.target, dragID, "download-queued", "behind=\(blocker.map { DFLog.tag($0.uuidString) } ?? "other")")
+                    }
+                    items[index].awaitingAutomaticDownload = true
+                }
                 return
             }
+            DFLog.fileDrag(.target, dragID, "download-start", "streams=\(fileStreamsActive) link=\(main.transferLinkAvailable)")
         }
         guard receiving == nil else { throw TransferError.inUse }
         guard !items[index].isClipboard || clipboardFilesAdmitted else { throw TransferError.paused }
@@ -1166,6 +1193,10 @@ public final class TransferConnection {
                 items[index].progress = try await library.receiver.saveToDownloads(transferID: manifest.transferID, source: main.peer, manifestHash: manifest.sha256, directory: items[index].destination ?? downloadsDirectory)
             } catch {
                 DFLog.warning("transfer", "save failed transfer=\(DFLog.tag(manifest.transferID.uuidString)) reason=\(Self.failureCode(error))")
+                if let dragID = items[index].dragID {
+                    DFLog.fileDrag(.target, dragID, "staging-failed",
+                                   "reason=\(Self.failureCode(error)) code=\((error as NSError).code)", warning: true)
+                }
                 items[index].failure = "未能保存到下载文件夹。请检查文件夹权限和可用空间后重试。"
                 try await control(.receipt(transferID: manifest.transferID, manifestHash: manifest.sha256, status: .failed))
                 return
@@ -1320,7 +1351,15 @@ public final class TransferConnection {
             try await recordDownloadFailure(job.transfer, error: error)
             return
         }
-        try receiveLive(generation); items[index].progress = status
+        try receiveLive(generation)
+        if let dragID = items[index].dragID, let previous = items[index].progress?.receivedBytes {
+            if previous == 0, status.receivedBytes > 0 {
+                DFLog.fileDrag(.target, dragID, "first-chunk-saved")
+            } else if previous < status.totalBytes / 2, status.receivedBytes >= status.totalBytes / 2 {
+                DFLog.fileDrag(.target, dragID, "download-halfway")
+            }
+        }
+        items[index].progress = status
         guard var current = receiving, var updated = current.files[file], updated.request == request else { return }
         let time = now()
         updated.inFlight.remove(chunk); updated.lastActivity = time

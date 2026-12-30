@@ -164,18 +164,24 @@ public final class NativeInputTarget {
         }
         do {
             let packet = try envelope.decode(authorized: lease)
+            var dragTransition: String?
             if case let .reliable(.enter(epoch, anchor, held), sequence) = packet.payload {
                 let left = InputControl.button(UInt8(FileDragGate.leftButton))
                 let dragging = held.contains(left)
                 // Check before the executor can post a button-down or flush buffered motion.
                 guard !dragging || (sequence == 1 && epoch == 1 && anchor.isValid && held == [left] && announcedLeaseID == lease.id),
                       admitInputEntry(lease, dragging ? anchor : nil) else {
-                    DFLog.warning("filedrag", "rejecting unprepared input entry")
+                    DFLog.fileDrag(.target, nil, "input-rejected",
+                                   "lease=\(DFLog.tag(lease.id.uuidString)) held=\(dragging) announced=\(announcedLeaseID == lease.id)", warning: true)
                     revokeLocally(.leave)
                     return
                 }
-                if dragging { heldDragLeaseID = lease.id }
+                if dragging {
+                    heldDragLeaseID = lease.id
+                    dragTransition = "enter"
+                }
             } else if case .reliable(.transition(_, _, _, .release(.button(0))), _) = packet.payload {
+                if heldDragLeaseID == lease.id { dragTransition = "release" }
                 heldDragLeaseID = nil
             }
             if case let .reliable(.transition(_, _, _, .mouseIntent(event)), _) = packet.payload {
@@ -186,6 +192,10 @@ public final class NativeInputTarget {
             switch packet.payload {
             case let .motion(sample): accepted = executor.submit(.motion(sample, lease))
             case let .reliable(input, sequence): accepted = executor.submit(.reliable(input, sequence: sequence, lease))
+            }
+            if let dragTransition {
+                DFLog.fileDrag(.target, nil, "input-submitted",
+                               "lease=\(DFLog.tag(lease.id.uuidString)) transition=\(dragTransition) queued=\(accepted)", warning: !accepted)
             }
             guard accepted else { throw InputTargetError.threadRejected }
         } catch {
@@ -379,6 +389,10 @@ public final class NativeInputTarget {
         }
     }
     private func revokeLocally(_ reason: InputRevocation) {
+        if let heldDragLeaseID {
+            DFLog.fileDrag(.target, nil, "revoked-before-release",
+                           "lease=\(DFLog.tag(heldDragLeaseID.uuidString)) reason=\(reason)", warning: true)
+        }
         let previous = lease
         let context = previous.map { leaseContext($0) }
         let announced = announcedLeaseID

@@ -49,6 +49,9 @@ public final class NativeInputController {
     private var totals = MotionTotals.zero
     private var anchor = InputAnchor(x: 0, y: 0)
     private var held: Set<InputControl> = []
+    /// A press originating on the remote desktop has no file handoff.
+    /// Observe only its first edge clamp, never ordinary motion or clicks.
+    private var traceRemoteDragEdge = false
     private var mouseIntents = MouseIntentState()
     private var bounds: InputDisplayBounds?
     private var requests = 0
@@ -174,6 +177,7 @@ public final class NativeInputController {
         let anchor = bounds?.clamped(anchor) ?? anchor
         do { try sendReliable(.enter(epoch: 1, anchor: anchor, held: held), sequence: 1, lease: lease) } catch { fail(error); throw error }
         self.anchor = anchor; self.held = held; mouseIntents = MouseIntentState(); epoch = 1; controlSequence = 1; motionSequence = 0; totals = .zero
+        traceRemoteDragEdge = false
         trailingMotion?.cancel(); trailingMotion = nil; lastMotionTime = 0
         lastSnapshotAt = clock(); lastSnapshotMotion = 0
         phase = .controlling; onChanged()
@@ -184,6 +188,11 @@ public final class NativeInputController {
             guard [dx, dy, scrollX, scrollY].allSatisfy(\.isFinite) else { throw InputWireError.invalidPayload }
             let rawPoint = InputAnchor(x: anchor.x + dx, y: anchor.y + dy)
             let point = bounds?.clamped(rawPoint) ?? rawPoint
+            if traceRemoteDragEdge, point != rawPoint {
+                traceRemoteDragEdge = false
+                DFLog.fileDrag(.source, nil, "remote-edge-clamped",
+                               "attempt=\(DFLog.tag(UUID().uuidString)) lease=\(DFLog.tag(lease.id.uuidString)) reason=remote-press")
+            }
             let next = MotionTotals(dx: totals.dx + point.x - anchor.x, dy: totals.dy + point.y - anchor.y, scrollX: totals.scrollX + scrollX, scrollY: totals.scrollY + scrollY)
             guard next.isValid, point.isValid, motionSequence < UInt64.max - 1 else { throw InputWireError.invalidPayload }
             totals = next; anchor = point; motionSequence += 1
@@ -240,6 +249,8 @@ public final class NativeInputController {
             let final = MotionSample(epoch: epoch, sequence: motionSequence, totals: totals)
             try sendReliable(.transition(final: final, nextEpoch: epoch + 1, anchor: anchor, event: event), sequence: controlSequence + 1, lease: lease)
             held = nextHeld; mouseIntents = nextIntents; totals = .zero; epoch += 1; controlSequence += 1
+            if case .press(.button(0)) = event { traceRemoteDragEdge = true }
+            if case .release(.button(0)) = event { traceRemoteDragEdge = false }
             lastSnapshotAt = clock(); lastSnapshotMotion = motionSequence
         } catch { fail(error); throw error }
     }

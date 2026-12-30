@@ -1515,18 +1515,20 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 if !granted { coordinator.fileDragAccessIssue = .write }
                 else if coordinator.fileDragAccessIssue == .write { coordinator.fileDragAccessIssue = nil }
             }
-            dragTarget.isAllowed = { [weak self, weak files] acceptedDrop in
-                guard let self, self.transfer === files, let coordinator = self.coordinator,
-                      !coordinator.inputEmergencyPaused, coordinator.connectionBlocks.isEmpty,
-                      self.fileDragAvailable, self.receiveFiles else { return false }
-                if self.inputReceiving { return true }
+            dragTarget.admissionFailure = { [weak self, weak files] acceptedDrop in
+                guard let self, self.transfer === files, let coordinator = self.coordinator else { return "stale-connection" }
+                guard !coordinator.inputEmergencyPaused else { return "emergency-pause" }
+                guard coordinator.connectionBlocks.isEmpty else { return "connection-blocked" }
+                if let issue = self.fileDragAvailabilityIssue { return issue }
+                guard self.receiveFiles else { return "file-reception-off" }
+                if self.inputReceiving { return nil }
                 // Switching to the local mouse after Finder accepted a drop
                 // revokes the input role, but not this drag's pending file offer.
-                guard acceptedDrop, coordinator.freeHandoffEnabled,
-                      case .activeController = coordinator.inputRoleState,
-                      coordinator.inputEnvironment?.receiverPausedByUser == false,
-                      self.runtime?.preferences.isFeatureEnabled(.input) == true else { return false }
-                return coordinator.isPeerIncludedInScreenLayout(self.id.fingerprint)
+                guard acceptedDrop else { return "not-receiving-input" }
+                guard coordinator.freeHandoffEnabled, case .activeController = coordinator.inputRoleState else { return "input-role" }
+                guard coordinator.inputEnvironment?.receiverPausedByUser == false else { return "receiver-paused" }
+                guard self.runtime?.preferences.isFeatureEnabled(.input) == true else { return "input-off" }
+                return coordinator.isPeerIncludedInScreenLayout(self.id.fingerprint) ? nil : "out-of-layout"
             }
             // `dragEnd` means "the other side is done" in both directions: route by which role this drag has here.
             files.onDragEnd = { [weak self, weak files] dragID, reason in
@@ -1793,9 +1795,24 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     func cancelIncomingDragForPause() { fileDragTarget?.cancelForEmergencyPause() }
 
     var isReceivingFileDrag: Bool { fileDragTarget?.isActive == true }
-    var fileDragAvailable: Bool {
-        main?.fileDragAvailable == true && transfer?.isStopped == false && mainActive &&
-            inputPeerLinkLocality != .remoteTunnel && coordinator?.inputEnvironment?.sameDeskPeers.contains(id.fingerprint) == true
+    var fileDragAvailable: Bool { fileDragAvailabilityIssue == nil }
+    var fileDragAvailabilityIssue: String? {
+        guard main?.fileDragAvailable == true else { return "not-negotiated" }
+        guard transfer?.isStopped == false else { return "transfer-off" }
+        guard mainActive else { return "main-inactive" }
+        guard inputPeerLinkLocality != .remoteTunnel else { return "remote-tunnel" }
+        guard coordinator?.inputEnvironment?.sameDeskPeers.contains(id.fingerprint) == true else { return "not-same-desk" }
+        return nil
+    }
+
+    var fileDragPendingCount: Int { fileDragSources.count }
+
+    func logFileDragSnapshot(index: Int) {
+        DFLog.fileDrag(.local, nil, "peer-state",
+                       "slot=\(index) availability=\(fileDragAvailabilityIssue ?? "ready") receiveFiles=\(receiveFiles) " +
+                       "inputReceiving=\(inputReceiving) lease=\(inputLeaseActive) held=\(hasHeldFileDrag) " +
+                       "sending=\(fileDragPendingCount) receiving=\(fileDragTarget?.pendingCount ?? 0) " +
+                       "targetBusy=\(isReceivingFileDrag) inLayout=\(coordinator?.isPeerIncludedInScreenLayout(id.fingerprint) == true)")
     }
 
     var hasHeldFileDrag: Bool { fileDragSources.values.contains { !$0.hasReleased } }

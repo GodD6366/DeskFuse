@@ -1987,6 +1987,16 @@ final class DevicesModel: ObservableObject {
         PermissionCoordinator.shared.requestPermission(monitoring ? .inputMonitoring : .accessibility)
     }
 
+    /// Snapshot at export time, not a reconstruction of permissions at the drop.
+    func logFileDragSnapshot() {
+        DFLog.fileDrag(.local, nil, "input-state",
+                       "monitor=\(boundaryMonitor != nil) freeHandoff=\(freeHandoffEnabled) crossing=\(screenCrossing) " +
+                       "sharingMouse=\(sharesLocalMouse) paused=\(inputEmergencyPaused) blocked=\(!connectionBlocks.isEmpty) " +
+                       "controlling=\(inputControlling) receiving=\(receiveOwner != nil) phase=\(inputPhase.rawValue) " +
+                       "lastStage=\(fileDragSource.lastStage.rawValue) access=\(fileDragAccessIssue?.rawValue ?? "none")")
+        for (index, session) in sessions.enumerated() { session.logFileDragSnapshot(index: index) }
+    }
+
     func diagnostics(includeDetails: Bool = true) -> String {
         var lines = [
             DeskFuseSupport.environment(includePID: includeDetails),
