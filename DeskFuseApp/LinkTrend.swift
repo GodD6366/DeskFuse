@@ -83,14 +83,25 @@ struct LinkTrendView: View {
     let sessions: [DevicesPeerSession]
     @State private var exportResult = ""
     @State private var minutes = 1
+    @State private var showing = false
 
     var body: some View {
-        DisclosureGroup("连接延迟") {
-            VStack(alignment: .leading, spacing: DFSpace.s) {
-                Picker("最近", selection: $minutes) {
-                    Text("1 分钟").tag(1)
-                    Text("5 分钟").tag(5)
-                }.pickerStyle(.segmented)
+        Button { showing.toggle() } label: {
+            Label(history.sharing ? "延迟共享中" : "延迟详情", systemImage: "waveform.path.ecg")
+        }
+        .popover(isPresented: $showing) {
+            VStack(alignment: .leading, spacing: DFSpace.m) {
+                HStack {
+                    Text("连接延迟").font(DFType.section)
+                    Spacer()
+                    Picker("最近", selection: $minutes) {
+                        Text("1 分钟").tag(1)
+                        Text("5 分钟").tag(5)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize()
+                }
                 TimelineView(.periodic(from: .now, by: 2)) { _ in
                     let now = NativePairingClock.milliseconds
                     VStack(alignment: .leading, spacing: DFSpace.s) {
@@ -111,6 +122,8 @@ struct LinkTrendView: View {
                 Text("两端独立采样。仅发送往返毫秒数，不含日志、地址或输入内容。断线后清空。")
                     .font(DFType.caption).dfSecondaryText().fixedSize(horizontal: false, vertical: true)
             }
+            .frame(width: DFMetrics.sideColumnWidth, alignment: .leading)
+            .padding(DFMetrics.cardPadding)
         }
     }
 

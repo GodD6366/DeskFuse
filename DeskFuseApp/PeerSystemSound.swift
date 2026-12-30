@@ -238,12 +238,16 @@ struct PeerSystemSoundControls: View {
     let available: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: DFSpace.s) {
+        VStack(alignment: .leading, spacing: DFSpace.m) {
+            Text("系统声音").font(DFType.section)
             Picker("系统声音", selection: Binding(get: { sound.mode }, set: { sound.set($0) })) {
                 Text("关闭").tag(PeerSystemSound.Mode.off)
                 Text("共享本机声音").tag(PeerSystemSound.Mode.share)
                 Text("播放对方声音").tag(PeerSystemSound.Mode.listen)
-            }.disabled(!available && sound.mode == .off)
+            }
+            .labelsHidden()
+            .pickerStyle(.radioGroup)
+            .disabled(!available && sound.mode == .off)
             if sound.mode == .listen {
                 Slider(value: $sound.volume, in: 0...1) { Text("播放音量") }
             }

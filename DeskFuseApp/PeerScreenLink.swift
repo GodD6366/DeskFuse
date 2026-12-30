@@ -37,9 +37,14 @@ struct PeerScreenLinkControls: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: DFSpace.s) {
-            Toggle("与此设备联动锁屏和唤醒", isOn: $session.screenLinkEnabled)
-                .toggleStyle(.switch)
-                .disabled(!session.screenLinkAvailable && !session.screenLinkEnabled)
+            HStack {
+                Text("与此设备联动锁屏和唤醒").font(DFType.section)
+                Spacer()
+                Toggle("与此设备联动锁屏和唤醒", isOn: $session.screenLinkEnabled)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .disabled(!session.screenLinkAvailable && !session.screenLinkEnabled)
+            }
             Text(session.screenLinkAvailable || session.screenLinkEnabled
                  ? "本次运行有效。双方开启后，锁定本机也会请求锁定对方。移入指针或解锁时唤醒对方，由其系统验证身份。"
                  : "请连接支持联动的设备。")

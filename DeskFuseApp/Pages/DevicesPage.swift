@@ -27,23 +27,25 @@ struct DevicesPageView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: DFSpace.m) {
-                networkWell
-                    .frame(minHeight: networkWellMinHeight)
-                selectionStrip
-                    .fixedSize(horizontal: false, vertical: true)
-                    .id(selection)
-                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
+        GeometryReader { viewport in
+            ScrollView {
+                VStack(alignment: .leading, spacing: DFSpace.m) {
+                    networkWell
+                        .frame(minHeight: networkWellMinHeight)
+                    selectionStrip
+                        .fixedSize(horizontal: false, vertical: true)
+                        .id(selection)
+                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .bottom)))
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, DFMetrics.pageInset)
+                .padding(.top, DFSpace.m)
+                .padding(.bottom, DFMetrics.pageBottomInset)
+                .frame(minHeight: viewport.size.height, alignment: .top)
+                .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.page, value: selection)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, DFMetrics.pageInset)
-            .padding(.top, DFSpace.m)
-            .padding(.bottom, DFMetrics.pageBottomInset)
-            .containerRelativeFrame(.vertical, alignment: .top)
-            .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.page, value: selection)
+            .scrollBounceBehavior(.basedOnSize)
         }
-        .scrollBounceBehavior(.basedOnSize)
         .background(Color.clear)
         .onChange(of: selection) { _, newValue in
             syncTopologyPage(for: newValue)
@@ -55,7 +57,7 @@ struct DevicesPageView: View {
         .sheet(isPresented: $showingAdd) {
             AddDeviceSheet(model: model)
         }
-        .confirmationDialog("解除本机与这台设备的配对？", isPresented: Binding(
+        .confirmationDialog("解除本机与「\(forgetting?.name ?? "这台设备")」的配对？", isPresented: Binding(
             get: { forgetting != nil },
             set: { if !$0 { forgetting = nil } }
         ), titleVisibility: .visible) {
@@ -898,68 +900,66 @@ private struct PeerDetailView: View {
     }
 
     private var sideColumn: some View {
-        let updates = model.runtime?.updates
-        let hasPeerRelation = updates.map { $0.relation(for: peer.deviceID.fingerprint) != .none } == true
-        let showUpdates = updates != nil && (
-            (session.mainActive && session.updatesAvailable && updates?.channel.allowsPeerSharing == true)
-            || hasPeerRelation
-            || updates?.pushMessages[peer.deviceID.fingerprint] != nil
-        )
-
-        return VStack(alignment: .leading, spacing: 0) {
-            if session.canChangeClipboardSync {
-                infoAndSyncSection
-                    .padding(DFMetrics.cardPadding)
-                DFGlassDivider()
-            }
-
-            VStack(alignment: .leading, spacing: DFSpace.m) {
-                LinkTrendView(history: session.linkTrend, available: session.canShareRTT, sessions: model.sessions)
-                DFGlassDivider()
-                PeerSystemSoundControls(sound: session.systemSound, available: session.soundAvailable)
-                DFGlassDivider()
-                PeerScreenLinkControls(session: session)
-            }
-            .padding(DFMetrics.cardPadding)
-            DFGlassDivider()
-
-            if let updates, showUpdates {
-                PeerUpdateSection(
-                    updates: updates,
-                    peerID: peer.deviceID.fingerprint,
-                    session: session
-                )
-                .padding(DFMetrics.cardPadding)
-            } else {
-                VStack(alignment: .leading, spacing: DFSpace.xs) {
-                    DFSectionLabel("局域网更新", icon: .download)
-                    Text(session.mainActive ? "已连接，等待版本信息同步。" : "连接建立后可直接在局域网内同步应用版本。")
-                        .font(DFType.caption)
-                        .dfSecondaryText()
-                        .fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(spacing: 0) {
+                if session.canChangeClipboardSync {
+                    clipboardMenu
+                    settingDivider
                 }
-                .padding(DFMetrics.cardPadding)
+                PeerSoundRow(sound: session.systemSound, available: session.soundAvailable, online: session.mainActive)
+                settingDivider
+                PeerSettingButton(
+                    title: "锁屏与唤醒", symbol: "lock",
+                    value: screenLinkValue,
+                    available: session.screenLinkAvailable || session.screenLinkEnabled
+                ) {
+                    PeerScreenLinkControls(session: session)
+                }
+                settingDivider
+                if let updates = model.runtime?.updates {
+                    PeerUpdateSection(updates: updates, peerID: peer.deviceID.fingerprint, session: session)
+                } else {
+                    PeerSettingLabel(title: "局域网更新", symbol: "arrow.down.circle", value: "不可用", available: false)
+                }
             }
+            .padding(.horizontal, DFSpace.s)
+            .padding(.vertical, DFSpace.xs)
 
-            Spacer(minLength: DFSpace.s)
-
+            Spacer(minLength: 0)
             DFGlassDivider()
-
             HStack(spacing: DFSpace.s) {
                 Text(trustProvenanceLabel)
                     .font(DFType.caption)
                     .dfSecondaryText()
-                    .lineLimit(1)
-                Spacer(minLength: DFSpace.s)
-                Button("解除配对…", role: .destructive, action: forget)
-                    .buttonStyle(.df(.destructive, compact: true))
-                    .fixedSize(horizontal: true, vertical: false)
+                    .lineLimit(2)
+                Spacer(minLength: DFSpace.xs)
+                Button(role: .destructive, action: forget) {
+                    Text("解除配对…")
+                        .font(DFType.detail)
+                        .foregroundStyle(DFPalette.danger)
+                        .frame(minHeight: DFMetrics.compactControlHeight)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .fixedSize(horizontal: true, vertical: false)
             }
             .padding(.horizontal, DFMetrics.cardPadding)
-            .padding(.vertical, DFSpace.m)
+            .padding(.vertical, DFSpace.s)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .dfCard(radius: DFRadius.glassInner)
+    }
+
+    private var screenLinkValue: String {
+        if session.screenLinkEnabled { return "已开启" }
+        if session.screenLinkAvailable { return "关闭" }
+        return session.mainActive ? "暂不可用" : "—"
+    }
+
+    private var settingDivider: some View {
+        // Align the hairline with the text after DFSettingRow’s icon and gap.
+        DFGlassDivider(inset: 22 + DFSpace.m)
+            .padding(.horizontal, DFSpace.s)
     }
 
     // MARK: - 连接与路由
@@ -1163,17 +1163,15 @@ private struct PeerDetailView: View {
                     .disabled(session.busy)
             }
 
-            if !session.mainActive {
-                DFGlassDivider()
-                inlineRecoveryActions
-            }
-
             Spacer(minLength: 0)
 
             if collapseUnreachable {
                 DFGlassDivider()
                 unreachableRoutesStrip(unreachableItems)
             }
+
+            DFGlassDivider()
+            linkActions
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
@@ -1220,29 +1218,36 @@ private struct PeerDetailView: View {
         }
     }
 
-    private var inlineRecoveryActions: some View {
+    private var linkActions: some View {
         VStack(alignment: .leading, spacing: DFSpace.s) {
             HStack(spacing: DFSpace.s) {
-                Button("更改地址") {
-                    if !editingAddress {
-                        host = session.manualAddress?.host ?? ""
-                        port = session.manualAddress?.port ?? ""
+                if !session.mainActive {
+                    Group {
+                        Button("更改地址") {
+                            if !editingAddress {
+                                host = session.manualAddress?.host ?? ""
+                                port = session.manualAddress?.port ?? ""
+                            }
+                            withMotion(DFMotion.snappy) { editingAddress.toggle() }
+                        }
+                        Button("重新发现") { Task { await session.rediscoverAddress() } }
                     }
-                    withMotion(DFMotion.snappy) { editingAddress.toggle() }
+                    .disabled(session.busy)
                 }
-                Button("重新发现") { Task { await session.rediscoverAddress() } }
+                Spacer(minLength: DFSpace.xs)
+                LinkTrendView(history: session.linkTrend, available: session.canShareRTT, sessions: model.sessions)
             }
-            if editingAddress {
+            if !session.mainActive && editingAddress {
                 HStack(spacing: DFSpace.s) {
                     TextField("对端 IPv4 或主机名", text: $host).textFieldStyle(.roundedBorder)
                     TextField("端口", text: $port).textFieldStyle(.roundedBorder).frame(width: 84)
                     Button("连接") { Task { await model.connect(peer, host: host, port: port, replacingAddress: true) } }
                 }
+                .disabled(session.busy)
                 .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
             }
         }
         .buttonStyle(.df(.secondary, compact: true))
-        .disabled(session.busy)
         .animation(reduceMotion ? .easeOut(duration: 0.14) : DFMotion.snappy, value: editingAddress)
     }
 
@@ -1377,23 +1382,119 @@ private struct PeerDetailView: View {
 
     // MARK: - 设备信息与同步
 
-    private var infoAndSyncSection: some View {
-        VStack(alignment: .leading, spacing: DFSpace.xs) {
-            DFSectionLabel("剪贴板同步", icon: .clipboard)
-            Picker("剪贴板同步", selection: Binding(
-                get: { session.clipboardDirection },
-                set: { session.setClipboardDirection($0) }
-            )) {
-                Text("双向").tag(ClipboardSyncDirection.both)
-                Text("仅发送").tag(ClipboardSyncDirection.sendOnly)
-                Text("仅接收").tag(ClipboardSyncDirection.receiveOnly)
-                Text("关闭").tag(ClipboardSyncDirection.paused)
+    private var clipboardMenu: some View {
+        let choices: [(direction: ClipboardSyncDirection, title: String)] = [
+            (.both, "双向"), (.sendOnly, "仅发送"), (.receiveOnly, "仅接收"), (.paused, "关闭")
+        ]
+        let current = choices.first { $0.direction == session.clipboardDirection }?.title ?? "关闭"
+        return Menu {
+            ForEach(choices, id: \.direction) { choice in
+                Button {
+                    session.setClipboardDirection(choice.direction)
+                } label: {
+                    if choice.direction == session.clipboardDirection {
+                        Label(choice.title, systemImage: "checkmark")
+                    } else {
+                        Text(choice.title)
+                    }
+                }
             }
-            .labelsHidden()
-            .pickerStyle(.segmented)
+            Divider()
             Text("以本机为准，收藏列表仅在双向模式下同步。")
-                .font(DFType.caption)
-                .foregroundStyle(.secondary)
+        } label: {
+            PeerSettingLabel(title: "剪贴板同步", symbol: "doc.on.clipboard", value: current, isMenu: true)
+        }
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .accessibilityLabel("剪贴板同步")
+        .accessibilityValue(current)
+    }
+}
+
+private struct PeerSettingLabel: View {
+    let title: String
+    let symbol: String
+    let value: String
+    var available = true
+    var isMenu = false
+    @Environment(\.colorScheme) private var scheme
+    @State private var hovering = false
+
+    var body: some View {
+        DFSettingRow(title: title, symbol: symbol) {
+            HStack(spacing: DFSpace.s) {
+                Text(value).font(DFType.detail).dfSecondaryText()
+                Image(systemName: isMenu ? "chevron.up.chevron.down" : "chevron.right")
+                    .font(DFType.icon(.micro, weight: .semibold))
+                    .foregroundStyle(DFPalette.tertiaryText(scheme))
+                    .frame(width: DFSpace.m)
+                    .opacity(available ? 1 : 0)
+                    .accessibilityHidden(true)
+            }
+        }
+        .lineLimit(1)
+        .foregroundStyle(available ? Color.primary : DFPalette.secondaryText(scheme))
+        .padding(.horizontal, DFSpace.s)
+        .background(hovering && available ? DFPalette.hover : Color.clear,
+                    in: RoundedRectangle(cornerRadius: DFRadius.row, style: .continuous))
+        .contentShape(Rectangle())
+        .onHover { hovering = $0 }
+    }
+}
+
+private struct PeerSettingButton<Detail: View>: View {
+    let title: String
+    let symbol: String
+    let value: String
+    var available = true
+    @ViewBuilder let detail: () -> Detail
+    @State private var showing = false
+
+    var body: some View {
+        let label = PeerSettingLabel(title: title, symbol: symbol, value: value, available: available)
+        if available {
+            Button { showing.toggle() } label: { label }
+                .buttonStyle(.plain)
+                .accessibilityLabel(title)
+                .accessibilityValue(value)
+                .popover(isPresented: $showing) {
+                    detail()
+                        .frame(width: 300, alignment: .leading)
+                        .padding(DFMetrics.cardPadding)
+                }
+        } else {
+            label
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(title)
+                .accessibilityValue(value == "—" ? "连接后可用" : value)
+                .onAppear { showing = false }
+        }
+    }
+}
+
+private struct PeerSoundRow: View {
+    @ObservedObject var sound: PeerSystemSound
+    let available: Bool
+    let online: Bool
+
+    private var value: String {
+        switch sound.mode {
+        case .share: "共享本机声音"
+        case .listen: sound.volume == 0 ? "播放 · 静音" : "播放 · \(Int((sound.volume * 100).rounded()))%"
+        case .off:
+            if !sound.status.isEmpty { "检查设置" }
+            else if available { "关闭" }
+            else { online ? "暂不可用" : "—" }
+        }
+    }
+
+    var body: some View {
+        PeerSettingButton(
+            title: "系统声音", symbol: "speaker.wave.2", value: value,
+            available: available || sound.mode != .off || !sound.status.isEmpty
+        ) {
+            PeerSystemSoundControls(sound: sound, available: available)
         }
     }
 }
@@ -1434,32 +1535,24 @@ private struct PeerUpdateSection: View {
 
     private enum Flow { case push, pull, same, blocked, unknown }
 
-    /// Three-tier liquid glass card layout:
-    /// 1) Section title + status badge
-    /// 2) Full-width version flow chips ([本机] → [对方])
-    /// 3) Optional progress line + dedicated full-width action buttons (never truncated)
     var body: some View {
-        let relation = updates.relation(for: peerID)
         let state = updates.peerStates[peerID]
         let pushMessage = updates.pushMessages[peerID]
-        if relation != .none || session.updatesAvailable && updates.channel.allowsPeerSharing || pushMessage != nil {
-            let (peerLabel, flow, blockedText): (String, Flow, String?) = {
-                switch relation {
-                case let .peerNewer(offer): return (offer.release.displayLabel, .pull, nil)
-                case let .localNewer(offer): return (offer.release.displayLabel, .push, nil)
-                case let .same(offer): return (offer.release.displayLabel, .same, nil)
-                case let .incompatibleChannel(offer): return (offer.release.displayLabel, .blocked, "不同通道")
-                case let .incompatibleArchitecture(offer): return (offer.release.displayLabel, .blocked, "不同架构")
-                case .none: return ("未知", .unknown, nil)
-                }
-            }()
-            let pushing = updates.isPushing(to: peerID)
+        let pushing = updates.isPushing(to: peerID)
+        let (peerLabel, flow, blockedText) = versionInfo
+        let ready = session.mainActive && session.updatesAvailable && updates.channel.allowsPeerSharing
+        let status = statusLabel(flow: flow, pushing: pushing, blockedText: blockedText)
 
+        PeerSettingButton(
+            title: "局域网更新", symbol: "arrow.down.circle",
+            value: status.text,
+            available: ready || flow != .unknown || pushMessage != nil
+        ) {
             VStack(alignment: .leading, spacing: DFSpace.m) {
                 HStack(spacing: DFSpace.s) {
                     DFSectionLabel("局域网更新", icon: .download)
                     Spacer(minLength: DFSpace.xs)
-                    statusBadge(flow: flow, pushing: pushing, blockedText: blockedText)
+                    DFGlassMicroBadge(status.text, tint: status.tint)
                 }
 
                 HStack(spacing: DFSpace.s) {
@@ -1476,7 +1569,6 @@ private struct PeerUpdateSection: View {
                         Text(pushMessage)
                             .font(DFType.caption)
                             .dfSecondaryText()
-                            .lineLimit(2)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -1487,23 +1579,29 @@ private struct PeerUpdateSection: View {
         }
     }
 
-    @ViewBuilder
-    private func statusBadge(flow: Flow, pushing: Bool, blockedText: String?) -> some View {
-        if pushing {
-            DFGlassMicroBadge("推送中", tint: DFPalette.systemAccent)
-        } else {
-            switch flow {
-            case .push:
-                DFGlassMicroBadge("可推送", tint: DFPalette.systemAccent)
-            case .pull:
-                DFGlassMicroBadge("可更新", tint: DFPalette.success)
-            case .same:
-                DFGlassMicroBadge("版本一致", tint: DFPalette.success)
-            case .blocked:
-                DFGlassMicroBadge(blockedText ?? "不兼容", tint: DFPalette.warning)
-            case .unknown:
-                EmptyView()
-            }
+    private var versionInfo: (String, Flow, String?) {
+        switch updates.relation(for: peerID) {
+        case let .peerNewer(offer): (offer.release.displayLabel, .pull, nil)
+        case let .localNewer(offer): (offer.release.displayLabel, .push, nil)
+        case let .same(offer): (offer.release.displayLabel, .same, nil)
+        case let .incompatibleChannel(offer): (offer.release.displayLabel, .blocked, "不同通道")
+        case let .incompatibleArchitecture(offer): (offer.release.displayLabel, .blocked, "不同架构")
+        case .none: ("未知", .unknown, nil)
+        }
+    }
+
+    private func statusLabel(flow: Flow, pushing: Bool, blockedText: String?) -> (text: String, tint: Color?) {
+        if pushing { return ("推送中", DFPalette.systemAccent) }
+        if updates.isRequestingUpdate(from: peerID) { return ("请求中", DFPalette.systemAccent) }
+        switch flow {
+        case .push: return ("可推送", DFPalette.systemAccent)
+        case .pull: return ("可更新", DFPalette.success)
+        case .same: return ("版本一致", DFPalette.success)
+        case .blocked: return (blockedText ?? "不兼容", DFPalette.warning)
+        case .unknown:
+            if !session.mainActive { return ("等待连接", nil) }
+            if !updates.channel.allowsPeerSharing { return ("当前通道不可用", nil) }
+            return (session.updatesAvailable ? "等待版本信息" : "暂不可用", nil)
         }
     }
 
