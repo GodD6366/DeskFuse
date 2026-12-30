@@ -2036,8 +2036,15 @@ LRESULT CALLBACK Win32Platform::edgeMouseHook(int code, WPARAM wParam, LPARAM lP
 
 LRESULT Win32Platform::handleEdgeMouse(WPARAM wParam, LPARAM lParam) {
     const auto* info = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
-    if (info->flags & LLMHF_INJECTED) return 0;
-    if (handoffOnly_) {
+    if (info->flags & LLMHF_INJECTED) {
+        // Do not join the last physical position to a move made by a different mouse.
+        if (handoffOnly_) {
+            std::lock_guard lock(edgeMutex_);
+            edgePointInitialized_ = false;
+        }
+        return 0;
+    }
+    if (handoffOnly_ && wParam != WM_MOUSEMOVE) {
         if (wParam == WM_LBUTTONDOWN || wParam == WM_RBUTTONDOWN || wParam == WM_MBUTTONDOWN ||
             wParam == WM_XBUTTONDOWN || wParam == WM_MOUSEWHEEL || wParam == WM_MOUSEHWHEEL) {
             signalLocalActivation(WindowFromPoint(info->pt));

@@ -141,6 +141,9 @@ public sealed partial class MainWindow : Window, IAppShell
         ApplyFileShelfAvailability(CurrentState.FileShelfEnabled);
         _cardOrder = new HistoryCardOrder(() => CurrentHistory, HistoryOrderChanged);
         LoadUiPreferences(dataDirOverride, hadExistingInstall, persistInitialDefault: !isCaptureMode);
+        if (!isCaptureMode)
+            _pointerTrail = new PointerTrail(DispatcherQueue,
+                () => CurrentState.Controlling || _shelf?.Dragging == true, PointerTrailMode, PointerTrailDurationMs);
         if (!isCaptureMode) ApplyHistoryHotkey();
         ApplyThemeVisuals();
         BuildPages();
@@ -384,6 +387,7 @@ public sealed partial class MainWindow : Window, IAppShell
     {
         if (_observingSession && msg == WmWtsSessionChange && wParam.ToInt32() is WtsSessionLock or WtsSessionUnlock)
         {
+            _pointerTrail?.SessionLocked(wParam.ToInt32() == WtsSessionLock);
             _engine.ScreenSessionChanged(wParam.ToInt32() == WtsSessionLock);
         }
         if (msg == WmQueryEndSession || msg == WmEndSession)
@@ -455,6 +459,7 @@ public sealed partial class MainWindow : Window, IAppShell
             _trackedXamlRoot = null;
         }
         RootGrid.ActualThemeChanged -= RootThemeChanged;
+        _pointerTrail?.Dispose();
         _shake?.Dispose();
         _shelf?.Shutdown();
         _powerEnabled = false;
@@ -625,7 +630,7 @@ public sealed partial class MainWindow : Window, IAppShell
         if (state.ClipboardNoticeRevision > CurrentState.ClipboardNoticeRevision)
             ShowToast(state.ClipboardNotice);
         stateSig += $"|{state.PointerFullScreenGuard}|{state.PointerLocked}|{state.PointerShortcuts}|{state.PointerGain}|{state.PointerSwapModifiers}|{state.PointerResistance}|{state.PointerPollLimit}|{state.PointerCorners}";
-        stateSig += $"|{state.GroupPauseEnabled}|{state.InputEmergencyPaused}|{state.FreeHandoff}|{state.ShareLocalMouse}|{state.ShareLocalKeyboard}";
+        stateSig += $"|{state.GroupPauseEnabled}|{state.InputEmergencyPaused}|{state.FreeHandoff}|{state.ShareLocalMouse}|{state.ShareLocalKeyboard}|{state.HandoffReady}|{state.FileDragAvailable}";
         if (!force && !historyChanged && stateSig == _lastStateSignature &&
             state.Peers.Select(p => (p.PlaybackVolume, p.ShareTrend, p.TrendAvailable, p.ShortTrend, p.LongTrend, p.ClipboardSend, p.ClipboardReceive))
                 .SequenceEqual(CurrentState.Peers.Select(p => (p.PlaybackVolume, p.ShareTrend, p.TrendAvailable, p.ShortTrend, p.LongTrend, p.ClipboardSend, p.ClipboardReceive))) &&
@@ -758,12 +763,12 @@ public sealed partial class MainWindow : Window, IAppShell
             : (CurrentState.NearbyDevices.Count > 0 ? $"发现 {CurrentState.NearbyDevices.Count} 台" : "未添加");
 
         string? inputTrail = CurrentState.Controlling
-            ? "控制中"
+            ? "发送中"
             : CurrentState.ControlledByMac
-                ? "受控中"
+                ? "接收中"
                 : CurrentState.InputRoleState == "controlledPaused"
                     ? "已暂停"
-                    : (CurrentState.InputRoleState == "activeController" && CurrentState.Connected &&
+                    : ((CurrentState.InputRoleState == "activeController" || CurrentState.HandoffReady) && CurrentState.Connected &&
                        CurrentState.ScreenCrossingEnabled && CurrentState.PeerIncludedInLayout)
                         ? "跨屏就绪"
                         : null;

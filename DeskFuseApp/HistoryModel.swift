@@ -464,6 +464,9 @@ final class AppRuntime: ObservableObject {
         } else if !previous.isFeatureEnabled(.files), current.isFeatureEnabled(.files), !ephemeral {
             lanWeb.restoreIfEnabled(current.lanWebEnabled)
         }
+        if previous.isFeatureEnabled(.input) != current.isFeatureEnabled(.input) {
+            devices?.refreshPointerTrail()
+        }
         if previous.isFeatureEnabled(.input), !current.isFeatureEnabled(.input) {
             devices?.setScreenCrossing(false)
             devices?.endInputControl()

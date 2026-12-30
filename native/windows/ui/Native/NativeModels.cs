@@ -236,6 +236,8 @@ public sealed class EngineState
     [JsonPropertyName("groupPauseEnabled")] public bool GroupPauseEnabled { get; set; }
     [JsonPropertyName("inputEmergencyPaused")] public bool InputEmergencyPaused { get; set; }
     [JsonPropertyName("freeHandoff")] public bool FreeHandoff { get; set; } = true;
+    [JsonPropertyName("handoffReady")] public bool HandoffReady { get; set; }
+    [JsonPropertyName("fileDragAvailable")] public bool FileDragAvailable { get; set; }
     [JsonPropertyName("shareLocalKeyboard")] public bool ShareLocalKeyboard { get; set; } = true;
     [JsonPropertyName("shareLocalMouse")] public bool ShareLocalMouse { get; set; } = true;
     [JsonPropertyName("localControllerEnabled")] public bool LocalControllerEnabled { get; set; }

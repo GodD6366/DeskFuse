@@ -859,7 +859,9 @@ void Engine::run() {
         if (pinnedLink_ && pollLink(*pinnedLink_)) ioProgress = true;
         if (mainLink_ && pollLink(*mainLink_)) ioProgress = true;
         if (pollMeshSessions(loopNow)) ioProgress = true;
-        if (pollBulk(loopNow)) {
+        // pollLink may have just received a Bulk offer and stamped lastActivity
+        // after loopNow. A stale unsigned timestamp would expire the new dial.
+        if (pollBulk(nowMs())) {
             ioProgress = true;
             if (mainLink_ && !mainLink_->failed) pumpWrites(*mainLink_);
         }
@@ -1096,6 +1098,7 @@ void Engine::handleCommand(const EngineCommand& command) {
             refreshWifiSsid(nowMs(), true, false);
             syncPeerLinkContext();
             auto msgs = roleMachine_.enableLocalController(identity_->deviceId, epochMs(), nowMs());
+            roleMachine_.tick(nowMs(), mainActive_, lease_.has_value());
             if (command.kind == EngineCommand::Kind::takeOverController) {
                 for (auto& message : msgs) {
                     if (message.kind == LeaseKind::controllerSelection) message.remember = false;
@@ -1225,6 +1228,9 @@ void Engine::handleCommand(const EngineCommand& command) {
             saveConfig();
             break;
         case EngineCommand::Kind::controlMac:
+            if (config_.freeHandoff && !controllerCapturing_ && !controllerRequesting_ &&
+                (!config_.peerIncludedInLayout || roleMachine_.peerReceiverPaused() || fileDragActive() ||
+                 !claimForCrossing())) break;
             toggleControlMac();
             break;
         case EngineCommand::Kind::capture: {
@@ -4783,10 +4789,10 @@ void Engine::tickFileDrag(std::uint64_t now) {
     if (drag.role == FileDrag::Role::probe) {
         if (now - drag.activity > 600 || !config_.shareLocalMouse || !screenCrossingEnabled_ || !config_.peerIncludedInLayout ||
             controllerRequesting_ || controllerCapturing_ || lease_ || !platform_.leftButtonHeld() ||
-            roleMachine_.roleState(mainActive_, false) != InputRoleState::activeController ||
             roleMachine_.peerReceiverPaused()) return endFileDrag(1);
         if (!job.done) return;
-        if (job.paths.empty() || job.summary.empty()) return endFileDrag(1);
+        // A window move or text selection must never take the desk away from a peer.
+        if (job.paths.empty() || job.summary.empty() || !claimForCrossing() || !fileDrag_) return endFileDrag(1);
         drag.id = randomUuid();
         Bytes begin;
         append(begin, std::string_view{"DF2XFER1"});
@@ -6176,6 +6182,18 @@ bool Engine::acceptsFreeHandoff() const {
            roleMachine_.roleState(mainActive_, lease_.has_value()) != InputRoleState::activeController;
 }
 
+// Claim only after a physical seam crossing, a validated OLE drag or an explicit
+// keyboard switch. The normal lease request still authorizes all outgoing input.
+bool Engine::claimForCrossing() {
+    if (config_.freeHandoff && (sessionLocked_ || config_.inputEmergencyPaused ||
+        !roleMachine_.peerIsSameDesk() || roleMachine_.peerLocality() == PeerLinkLocality::remoteTunnel ||
+        roleMachine_.receiverPausedByUser() || roleMachine_.peerReceiverPaused())) return false;
+    if (roleMachine_.roleState(mainActive_, lease_.has_value()) == InputRoleState::activeController) return true;
+    if (!acceptsFreeHandoff() || !held_.empty()) return false;
+    handleCommand(EngineCommand{.kind = EngineCommand::Kind::takeOverController});
+    return roleMachine_.roleState(mainActive_, lease_.has_value()) == InputRoleState::activeController;
+}
+
 void Engine::handleEdgeSample(const EdgeSample& sample) {
     if (config_.inputEmergencyPaused || sessionLocked_) return;
     if (sample.localActivation) {
@@ -6188,10 +6206,11 @@ void Engine::handleEdgeSample(const EdgeSample& sample) {
     }
     if (!config_.shareLocalMouse || !mainActive_ || !mainLink_ || !identity_ || !screenCrossingEnabled_ ||
         !config_.peerIncludedInLayout || peerTargets_.empty() || controllerCapturing_ ||
-        controllerRequesting_ || lease_.has_value()) {
+        controllerRequesting_ || roleMachine_.peerReceiverPaused()) {
         return;
     }
-    if (roleMachine_.roleState(mainActive_, false) != InputRoleState::activeController) return;
+    if (roleMachine_.roleState(mainActive_, lease_.has_value()) != InputRoleState::activeController &&
+        (!acceptsFreeHandoff() || !held_.empty() || fileDragActive())) return;
     if (nowMs() < boundaryCooldownUntil_) return;
 
     CrossingDecision decision;
@@ -6209,7 +6228,7 @@ void Engine::handleEdgeSample(const EdgeSample& sample) {
         if (sample.leftButtonHeld) {
             // An active file drag, a text selection and a moved window all
             // arrive with the left button held. Require an actual OLE object.
-            if (!fileDragActive() && fileDragAllowed() && !roleMachine_.peerReceiverPaused()) {
+            if (!lease_ && !fileDragActive() && fileDragAllowed()) {
                 FileDrag drag;
                 drag.edge = decision;
                 drag.activity = nowMs();
@@ -6218,6 +6237,7 @@ void Engine::handleEdgeSample(const EdgeSample& sample) {
             return;
         }
         if (fileDrag_ && fileDrag_->role == FileDrag::Role::probe) endFileDrag(1);
+        if (fileDragActive() || !claimForCrossing()) return;
         startControlMac(decision.targetDisplayId, std::make_pair(decision.entryX, decision.entryY));
     }
 }
@@ -6273,7 +6293,7 @@ Engine::SavedOffset Engine::currentLayoutOffset() const {
 void Engine::restoreLayoutOffset(bool redo) {
     if (!config_.trusted || layoutHistoryPeer_ != config_.peer || !config_.peerIncludedInLayout ||
         controllerCapturing_ || controllerRequesting_ || fileDragActive() ||
-        roleMachine_.roleState(mainActive_, lease_.has_value()) != InputRoleState::activeController) return;
+        (!config_.freeHandoff && roleMachine_.roleState(mainActive_, lease_.has_value()) != InputRoleState::activeController)) return;
     auto& source = redo ? layoutRedo_ : layoutUndo_;
     auto& destination = redo ? layoutUndo_ : layoutRedo_;
     if (source.empty()) return;
@@ -6555,6 +6575,8 @@ bool Engine::hasSnapshotChanges() {
         snapshot_.groupPauseEnabled != config_.groupPauseEnabled ||
         snapshot_.inputEmergencyPaused != config_.inputEmergencyPaused ||
         snapshot_.freeHandoff != config_.freeHandoff ||
+        snapshot_.handoffReady != acceptsFreeHandoff() ||
+        snapshot_.fileDragAvailable != fileDragAllowed() ||
         snapshot_.shareLocalKeyboard != config_.shareLocalKeyboard ||
         snapshot_.shareLocalMouse != config_.shareLocalMouse ||
         snapshotMeshController_ != roleMachine_.electedMeshController() ||
@@ -6738,6 +6760,8 @@ void Engine::updateSnapshot() {
     snapshot_.groupPauseEnabled = config_.groupPauseEnabled;
     snapshot_.inputEmergencyPaused = config_.inputEmergencyPaused;
     snapshot_.freeHandoff = config_.freeHandoff;
+    snapshot_.handoffReady = acceptsFreeHandoff();
+    snapshot_.fileDragAvailable = fileDragAllowed();
     snapshot_.shareLocalKeyboard = config_.shareLocalKeyboard;
     snapshot_.shareLocalMouse = config_.shareLocalMouse;
     snapshot_.localControllerEnabled = roleMachine_.localControllerEnabled();

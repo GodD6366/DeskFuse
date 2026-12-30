@@ -52,7 +52,10 @@ public sealed class InputPage : Grid, IRefreshablePage
         var previous = _state;
         _state = state;
         // Keep open popovers, keyboard focus and the wallpaper canvas intact on each ping.
-        if (previous.FreeHandoff == state.FreeHandoff && previous.GroupPauseEnabled == state.GroupPauseEnabled &&
+        if (previous.CanControl == state.CanControl && previous.FileDragAvailable == state.FileDragAvailable &&
+            previous.HandoffReady == state.HandoffReady &&
+            previous.TransferAvailable == state.TransferAvailable &&
+            previous.FreeHandoff == state.FreeHandoff && previous.GroupPauseEnabled == state.GroupPauseEnabled &&
             previous.InputEmergencyPaused == state.InputEmergencyPaused &&
             previous.ShareLocalKeyboard == state.ShareLocalKeyboard && previous.ShareLocalMouse == state.ShareLocalMouse &&
             previous.InputRoleState == state.InputRoleState && previous.ActivePeerKey == state.ActivePeerKey &&
@@ -84,6 +87,8 @@ public sealed class InputPage : Grid, IRefreshablePage
         else _pendingRebuildAfterDrag = true;
     }
 
+    private bool ShowsLayout => _state.FreeHandoff || _state.InputRoleState == "activeController";
+
     private void Rebuild()
     {
         Children.Clear();
@@ -113,7 +118,7 @@ public sealed class InputPage : Grid, IRefreshablePage
             pause.Children.Add(resume);
             Children.Add(pause);
         }
-        else if (_state.InputRoleState == "activeController")
+        else if (ShowsLayout)
         {
             Children.Add(BuildControllerView());
         }
@@ -435,6 +440,13 @@ public sealed class InputPage : Grid, IRefreshablePage
             _shell.RefreshNow();
         };
         menu.Items.Add(handoff);
+        var crossing = new ToggleMenuFlyoutItem { Text = "允许边缘跨屏", IsChecked = _state.ScreenCrossingEnabled };
+        crossing.Click += (_, _) =>
+        {
+            _shell.Engine.SetScreenCrossing(crossing.IsChecked);
+            _shell.RefreshNow();
+        };
+        menu.Items.Add(crossing);
         var groupPause = new ToggleMenuFlyoutItem
         {
             Text = "长按 Esc 5 秒暂停同组键鼠（允许接收）",
@@ -461,7 +473,7 @@ public sealed class InputPage : Grid, IRefreshablePage
             };
             menu.Items.Add(toggle);
         }
-        if (_state.InputRoleState == "activeController")
+        if (ShowsLayout)
         {
             menu.Items.Add(new MenuFlyoutSeparator());
             foreach (var redo in new[] { false, true })
@@ -475,13 +487,13 @@ public sealed class InputPage : Grid, IRefreshablePage
                 menu.Items.Add(edit);
             }
         }
-        if (_state.InputRoleState == "activeController" && _state.ShareLocalKeyboard && !_state.ShareLocalMouse && !_state.Controlling)
+        if (ShowsLayout && _state.ShareLocalKeyboard && !_state.ShareLocalMouse && !_state.Controlling)
         {
             menu.Items.Add(new MenuFlyoutSeparator());
             var target = new MenuFlyoutItem
             {
                 Text = "将键盘切换到 " + _state.DisplayPeerName,
-                IsEnabled = _state.CanControl && _state.PeerIncludedInLayout && !_state.PeerReceiverPaused,
+                IsEnabled = (_state.CanControl || _state.HandoffReady) && _state.PeerIncludedInLayout && !_state.PeerReceiverPaused,
             };
             target.Click += (_, _) => _shell.Engine.ToggleControlMac();
             menu.Items.Add(target);
@@ -647,14 +659,17 @@ public sealed class InputPage : Grid, IRefreshablePage
         var left = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
         left.Children.Add(new TextBlock
         {
-            Text = "本机主控",
+            Text = _state.FreeHandoff ? "屏幕排布" : "本机主控",
             FontSize = 15,
             FontWeight = FontWeights.SemiBold,
             Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
         });
         left.Children.Add(new TextBlock
         {
-            Text = subtitle,
+            Text = _state.FreeHandoff && _state.InputRoleState == "controlledPaused" ? "已暂停接收键鼠" :
+                _state.ControlledByMac ? $"正在使用「{_state.InputControllerName}」的键鼠" :
+                _state.FreeHandoff && !_state.Controlling && _state.ShareLocalMouse
+                    ? "拖动屏幕调整位置，使用任一台电脑的键鼠跨屏" : subtitle,
             FontSize = 12,
             Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
             TextWrapping = TextWrapping.Wrap,
@@ -671,21 +686,34 @@ public sealed class InputPage : Grid, IRefreshablePage
             VerticalAlignment = VerticalAlignment.Center,
         };
 
+        actions.Children.Add(BuildSharingMenu());
+        bool paused = _state.InputRoleState == "controlledPaused";
+        bool receiving = _state.InputRoleState == "controlled" || paused;
         var stopBtn = new Button
         {
             Style = DFTheme.Style("DFGlassPillButton"),
-            Content = "结束主控",
+            Content = !_state.FreeHandoff ? "结束主控" :
+                receiving ? (paused ? "恢复接收" : "暂停接收") :
+                _state.ScreenCrossingEnabled ? "暂停跨屏" : "恢复跨屏",
             MinHeight = 32,
             Padding = new Thickness(14, 5, 14, 5),
             FontSize = 12.5,
         };
         stopBtn.Click += (_, _) =>
         {
-            _shell.Engine.StopLocalController();
-            _shell.ShowToast("已结束本机主控");
+            if (!_state.FreeHandoff)
+            {
+                _shell.Engine.StopLocalController();
+                _shell.ShowToast("已结束本机主控");
+            }
+            else if (receiving)
+            {
+                if (paused) _shell.Engine.ResumeIncomingControl();
+                else _shell.Engine.CloseIncomingControl();
+            }
+            else _shell.Engine.SetScreenCrossing(!_state.ScreenCrossingEnabled);
             _shell.RefreshNow();
         };
-        actions.Children.Add(BuildSharingMenu());
         actions.Children.Add(stopBtn);
         actions.Children.Add(BuildNetworkPill());
 
@@ -1248,6 +1276,22 @@ public sealed class InputPage : Grid, IRefreshablePage
     private string SessionSummary() => !_state.Connected ? (_state.Trusted ? "未连接" : "未配对") :
         _state.PingRttMs < 0 ? "会话就绪" : _state.PingRttMs == 0 ? "会话就绪 · <1 ms" : $"会话就绪 · {_state.PingRttMs} ms";
 
+    private string DragHint()
+    {
+        if (_state.Controlling) return "沿屏幕边缘移回或按 Ctrl+Alt+Esc 返回本机";
+        if (!_state.Connected) return "文件直拖 · 连接另一台电脑后可用";
+        if (!_state.PeerIncludedInLayout) return "文件直拖 · 先将对方屏幕加入排布";
+        if (_state.InputRoleState == "controlledPaused") return "文件直拖 · 已暂停接收键鼠";
+        if (_state.PeerReceiverPaused) return "文件直拖 · 对方已暂停接收键鼠";
+        if (!_state.ShareLocalMouse) return "文件直拖 · 请先开启本机鼠标共享";
+        if (!_state.ScreenCrossingEnabled) return "文件直拖 · 请先恢复跨屏";
+        if (!_state.TransferAvailable) return "文件直拖 · 文件传输通道未就绪";
+        if (!_state.FileDragAvailable) return "文件直拖 · 请确认双方在同一桌面并支持直拖";
+        if (!_state.CanControl && !_state.HandoffReady) return "文件直拖 · 等待键鼠共享就绪";
+        if (_state.ScreenLayout.Seams.Count == 0) return "文件直拖 · 请先将两台电脑的屏幕边缘对齐";
+        return "按住文件拖过相接的屏幕边缘，在对方文件夹中松开";
+    }
+
     private FrameworkElement BuildCanvasFooter()
     {
         var footer = new Grid
@@ -1262,12 +1306,11 @@ public sealed class InputPage : Grid, IRefreshablePage
             Spacing = 7,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        left.Children.Add(DFIcons.Make(DFIconKind.Keyboard, 13, DFTheme.Brush("DFSecondaryTextBrush")));
+        left.Children.Add(DFIcons.Make(_state.Controlling ? DFIconKind.Keyboard : DFIconKind.Folder,
+            13, DFTheme.Brush("DFSecondaryTextBrush")));
         left.Children.Add(new TextBlock
         {
-            Text = _state.Controlling
-                ? "返回本机：边缘移回 或 Ctrl+Alt+Esc"
-                : "边缘相接处即为真实跨屏通道 · 紧急返回：Ctrl+Alt+Esc",
+            Text = DragHint(),
             FontSize = 11.5,
             Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
             VerticalAlignment = VerticalAlignment.Center,
@@ -1756,7 +1799,7 @@ public sealed class InputPage : Grid, IRefreshablePage
 
                 double movedPx = double.Hypot(_dragLastRawDx * _dragScale, _dragLastRawDy * _dragScale);
                 if (commit && movedPx >= 3.0 && _state.ActivePeerKey == peerKey &&
-                    _state.LayoutRevision == layoutRevision && _state.InputRoleState == "activeController")
+                    _state.LayoutRevision == layoutRevision && ShowsLayout && !_state.InputEmergencyPaused && !_state.Controlling)
                 {
                     double finalDx = _dragSnap.Snapped ? _dragSnap.Dx : _dragLastRawDx;
                     double finalDy = _dragSnap.Snapped ? _dragSnap.Dy : _dragLastRawDy;

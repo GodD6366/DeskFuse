@@ -139,6 +139,8 @@ struct EngineSnapshot {
     std::string clipboardNotice;
     bool inputAllowed = false;
     bool canControl = false;
+    bool handoffReady = false;
+    bool fileDragAvailable = false;
     bool controlling = false;
     bool controlledByMac = false;
     InputRoleState inputRoleState = InputRoleState::waitingForController;
@@ -531,6 +533,7 @@ class Engine {
     bool permitCrossing(const CrossingDecision& edge);
     void pointerAction(int action);
     bool acceptsFreeHandoff() const;
+    bool claimForCrossing();
     void handleEdgeSample(const EdgeSample& sample);
     void syncEdgeMonitor();
     void rebuildScreenLayout();

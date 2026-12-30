@@ -7,6 +7,7 @@ import SwiftUI
 /// State belongs to the physical input source. A temporary override never changes the saved layout.
 @MainActor
 final class PointerControls: ObservableObject {
+    let trail = PointerTrail()
     private let defaults = UserDefaults.standard
     private var scope = "default"
     private var lastEdge = ""
@@ -227,6 +228,30 @@ extension DevicesModel {
     }
 }
 
+private struct PointerTrailSettings: View {
+    @ObservedObject var trail: PointerTrail
+
+    var body: some View {
+        DFSettingRow(title: "指针尾迹", detail: "快速来回晃动或画圈，显示约 2 秒的指针轨迹。拖动时隐藏。") {
+            Picker("指针尾迹", selection: $trail.mode) {
+                Text("关闭").tag(PointerTrail.Mode.off)
+                Text("晃动时显示").tag(PointerTrail.Mode.gesture)
+                Text("始终显示").tag(PointerTrail.Mode.always)
+            }.labelsHidden().frame(width: 132)
+        }
+        if trail.mode != .off {
+            DFDivider()
+            DFSettingRow(title: "尾迹时长") {
+                Picker("尾迹时长", selection: $trail.duration) {
+                    ForEach(1...10, id: \.self) { step in
+                        Text("\(step * 100) 毫秒").tag(step * 100)
+                    }
+                }.labelsHidden().frame(width: 132)
+            }
+        }
+    }
+}
+
 struct PointerSettings: View {
     @ObservedObject var model: DevicesModel
     @ObservedObject var controls: PointerControls
@@ -235,6 +260,8 @@ struct PointerSettings: View {
     var body: some View {
         SettingsDisclosure("跨屏与指针", icon: .sliders, summary: controls.locked ? "已锁定指针" : "边缘保护、快捷切换与速度",
                            initiallyExpanded: searching) {
+            PointerTrailSettings(trail: controls.trail)
+            DFDivider()
             DFSettingRow(title: "跨屏阻力", detail: "当前场景生效。继续向外推，或在 0.4 秒内再碰一次边缘。文件直拖不受影响。") {
                 Picker("跨屏阻力", selection: $controls.resistance) {
                     Text("无").tag(0); Text("中").tag(1); Text("高").tag(2)

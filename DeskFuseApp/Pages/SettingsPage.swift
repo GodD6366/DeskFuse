@@ -85,7 +85,7 @@ struct SettingsPageView: View {
 
     private enum GroupIndex: String, CaseIterable {
         case appearance = "外观模式 浅色 深色 系统 登录时启动 开机 自动启动 隐藏 Dock 图标 保持唤醒 常亮 睡眠 暂停新配对 附近 隐私"
-        case pointer = "键鼠共享 鼠标 指针 全屏防误触 游戏 演示 跨屏阻力 角落保护 边缘 快捷键 临时放行 锁定 跳转 切换 设备 速度 频率 Hz 键盘 交换 Command Control"
+        case pointer = "键鼠共享 鼠标 指针 指针尾迹 鼠标轨迹 鼠标晃动轨迹 晃动 画圈 拖尾 全屏防误触 游戏 演示 跨屏阻力 角落保护 边缘 快捷键 临时放行 锁定 跳转 切换 设备 速度 频率 Hz 键盘 交换 Command Control"
         case history = "剪贴板历史 收集 截图 识别 图片 文字 OCR 搜索 容量 大小 保留 天数 自动清理"
         case features = "功能管理 剪贴板同步 键鼠共享 远程桌面 远程控制 局域网传输 手机 共享文件 工作流 麦克风 音频"
         case tools = "常用工具 剪贴板浮窗 快捷键 文件暂存区 暂存抽屉 拖放 晃动"
@@ -615,7 +615,7 @@ private struct PermissionsPage: View {
         VStack(alignment: .leading, spacing: DFSpace.l) {
             if snapshot.secureInput {
                 DFNotice(tone: .warning, title: "系统安全输入已开启",
-                         message: "本机不能采集键盘输入。作为被控端时，DeskFuse 不会因此交还鼠标控制。")
+                         message: "本机不能采集键盘输入。接收其他设备的键鼠时，鼠标仍可正常使用。")
             }
 
             let core = DeskFusePermission.onboardingCore

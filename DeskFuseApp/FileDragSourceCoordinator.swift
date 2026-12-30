@@ -59,19 +59,21 @@ final class FileDragSourceCoordinator {
         }
     }
 
-    /// Stage 1, before the lease request: tell the peer, so it is armed before the pressed button reaches it, and start
-    /// snapshotting. False means nothing was started and the pointer must stay local.
+    /// Arm the callbacks before awaiting the announcement. A fast refusal may
+    /// arrive before the sending task resumes and must keep the pointer local.
     func start(_ carry: Carry, session: DevicesPeerSession) async -> Bool {
         guard !machine.isActive else { return false }
-        do { try await session.announceFileDrag(carry.summary) }
-        catch {
-            DFLog.info("filedrag", "\(session.logTag) announce failed: \(error)")
-            return false
-        }
         self.session = session; self.carry = carry
         session.onFileDragEnd = { [weak self] dragID, reason in self?.run(.peerEnded(dragID: dragID, reason)) }
         session.onFileDragRejected = { [weak self] dragID in self?.run(.snapshotFailed(dragID: dragID)) }
         run(.crossed(carry.summary, now: NativePairingClock.milliseconds))
+        do { try await session.announceFileDrag(carry.summary) }
+        catch {
+            if machine.phase.dragID == carry.summary.dragID { run(.disconnected) }
+            DFLog.info("filedrag", "\(session.logTag) announce failed: \(error)")
+            return false
+        }
+        guard machine.phase.dragID == carry.summary.dragID else { return false }
         startTicker()
         return true
     }
@@ -97,7 +99,7 @@ final class FileDragSourceCoordinator {
         guard let session else { return }
         switch effect {
         case .sendBegin:
-            break // already sent by `start`, ahead of the lease request
+            break // sent by `start`, ahead of the lease request
         case let .prepareSnapshot(dragID):
             guard let carry else { return }
             Task { [weak self] in

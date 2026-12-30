@@ -54,7 +54,7 @@ extension NativeFeature {
         case .input:
             [
                 "鼠标穿越屏幕边缘切换设备，键盘随之跟随",
-                "开启后此 Mac 可被主控控制；在键鼠所在的电脑上设为主控",
+                "配对并排好屏幕后，可用任一台电脑的键鼠跨屏操作",
             ]
         case .clipboard:
             [

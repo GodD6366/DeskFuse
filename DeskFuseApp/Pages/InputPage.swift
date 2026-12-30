@@ -23,13 +23,13 @@ struct InputPageView: View {
                         .buttonStyle(.dfGlassSecondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if model.canConfigureInputLayout {
-                controllerView
+            } else if model.showsInputLayout {
+                layoutView
             } else {
                 receiverOrWaitingView
             }
         }
-        .animation(reduceMotion ? .easeOut(duration: 0.16) : DFMotion.settle, value: model.canConfigureInputLayout)
+        .animation(reduceMotion ? .easeOut(duration: 0.16) : DFMotion.settle, value: model.showsInputLayout)
         .background(Color.clear)
         .onAppear { model.autoEnableCrossingIfReady() }
         .onChange(of: model.screenInputAvailable) { _, _ in model.autoEnableCrossingIfReady() }
@@ -40,7 +40,7 @@ struct InputPageView: View {
         }
     }
 
-    private var controllerView: some View {
+    private var layoutView: some View {
         GeometryReader { proxy in
             let canvasHeight = max(416, proxy.size.height - 118)
             ScrollView {
@@ -50,7 +50,7 @@ struct InputPageView: View {
                         .transition(.opacity.combined(with: .move(edge: .top)))
                     ScreenCanvasView(
                         model: model,
-                        session: model.primaryScreenSession,
+                        session: model.primaryScreenSession ?? model.temporaryHandoffNeighbor,
                         canvasHeight: canvasHeight,
                         navigate: navigate,
                         onAddScreen: { showAddScreenPopover = true }
@@ -97,19 +97,21 @@ struct InputPageView: View {
                 ))
             }
             .disabled(!model.canChangeLocalInput)
-            if model.canConfigureInputLayout {
+            if model.showsInputLayout {
                 Divider()
                 Button("撤销屏幕移动") { Task { await model.restoreLayoutMove(redo: false) } }
                     .disabled(!model.hasLayoutHistory || model.layoutUndo.isEmpty)
                 Button("重做屏幕移动") { Task { await model.restoreLayoutMove(redo: true) } }
                     .disabled(!model.hasLayoutHistory || model.layoutRedo.isEmpty)
             }
-            if model.canConfigureInputLayout, model.sharesLocalKeyboard, !model.sharesLocalMouse {
+            if model.showsInputLayout, model.sharesLocalKeyboard, !model.sharesLocalMouse {
                 Divider()
                 ForEach(model.onlineIncludedScreenSessions.filter(\.inputAvailable), id: \.id) { peer in
                     Button("将键盘切换到“\(peer.peer.name)”") {
-                        Task { await model.beginInputControl(session: peer) }
+                        Task { await model.selectSharedKeyboardTarget(peer) }
                     }
+                    .disabled(!model.canChangeLocalInput || model.inputEnvironment?.receiverPausedByUser == true
+                              || model.inputEnvironment?.peerReceiverPaused.contains(peer.id.fingerprint) == true)
                 }
             }
         } label: {
@@ -162,20 +164,12 @@ struct InputPageView: View {
         let connected = session?.mainActive == true
         let receiving = connected && !paused && session?.inputLeaseActive == true
         let status: (title: String, tone: DFTone, hint: String)
-        let handoffHint = model.sharesLocalMouse
-            ? (model.sharesLocalKeyboard ? "本机点击、滚动或按键可接管。" : "本机点击或滚动可接管。")
-            : "本机按键可接管，随后可在共享菜单中切换键盘。"
-        let handoff = model.freeHandoffEnabled && (model.sharesLocalMouse || model.sharesLocalKeyboard)
         if paused {
             status = ("已暂停接收", .warning, "可恢复接收，或改用本机的键鼠控制其他电脑。")
         } else if receiving {
-            status = ("正在接收键鼠", .success, handoff
-                      ? handoffHint + "对方正在按键或拖动时请先松开。"
-                      : "沿原路移回鼠标即可返回主控端。要切换主控，请先暂停接收。")
+            status = ("正在接收键鼠", .success, "沿原路移回鼠标即可返回主控端。要切换主控，请先暂停接收。")
         } else if connected {
-            status = ("等待鼠标移入", .accent, handoff
-                      ? handoffHint
-                      : "从主控端将鼠标移过相接的屏幕边缘，即可操作这台 Mac。")
+            status = ("等待鼠标移入", .accent, "从主控端将鼠标移过相接的屏幕边缘，即可操作这台 Mac。")
         } else {
             status = ("等待主控连接", .neutral, "请确认主控端已打开 DeskFuse，也可以在设备页重新连接。")
         }
@@ -407,7 +401,7 @@ struct InputPageView: View {
                 if !permission.accessibilityTrusted || !permission.postAccess {
                     Button("打开辅助功能设置") { DevicesModel.openInputPermissions() }
                 }
-                if model.canConfigureInputLayout && !permission.listenAccess {
+                if model.showsInputLayout && !permission.listenAccess {
                     Button("打开输入监控设置") { DevicesModel.openInputPermissions(monitoring: true) }
                 }
                 if model.canConfigureInputLayout {
@@ -426,23 +420,44 @@ struct InputPageView: View {
         .onDisappear { copiedInputError = nil }
     }
 
+    private var layoutHint: String {
+        if model.inputControlling {
+            return model.sharesLocalMouse ? "沿相接边缘移回，或按 ⌃⌥⌘Esc 返回" : "正在共享键盘，按 ⌃⌥⌘Esc 返回"
+        }
+        if model.inputEnvironment?.receiverPausedByUser == true { return "已暂停接收，恢复后可自由接管" }
+        if !model.sharesLocalMouse {
+            return model.sharesLocalKeyboard ? "仅共享键盘，从共享菜单选择目标设备" : "本机键盘和鼠标均已停止共享"
+        }
+        guard model.freeHandoffEnabled else { return "拖动屏幕匹配实际位置，排布会随场景保存" }
+        if model.receiveOwner != nil {
+            return model.sharesLocalKeyboard ? "用本机键鼠接管，对方按键或拖动时请先松开" : "用本机鼠标接管，对方按键或拖动时请先松开"
+        }
+        return "拖动屏幕调整位置，从任一台电脑移过相接边缘即可接管"
+    }
+
     private var header: some View {
         HStack(spacing: DFSpace.m) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("本机主控").font(DFType.title)
-                Text(model.inputControlling
-                     ? (model.sharesLocalMouse ? "沿相接边缘移回，或按 ⌃⌥⌘Esc 返回" : "正在共享键盘，按 ⌃⌥⌘Esc 返回")
-                     : model.sharesLocalMouse ? "拖动屏幕匹配实际位置，排布会随场景保存"
-                     : model.sharesLocalKeyboard ? "仅共享键盘，从共享菜单选择目标设备" : "本机键盘和鼠标均已停止共享")
+                Text(model.freeHandoffEnabled ? "屏幕排布" : "本机主控").font(DFType.title)
+                Text(layoutHint)
                     .font(DFType.detail).dfSecondaryText().lineLimit(2)
             }
             Spacer(minLength: DFSpace.s)
             HStack(spacing: DFSpace.s) {
                 freeHandoffToggle
-                Button("结束主控") {
-                    model.stopAsInputController()
+                if !model.freeHandoffEnabled {
+                    Button("结束主控") { model.stopAsInputController() }
+                        .buttonStyle(.dfGlassSecondary)
+                } else if model.inputEnvironment?.receiverPausedByUser == true {
+                    Button("恢复接收") {
+                        model.resumeIncomingInputControl()
+                        PermissionCoordinator.shared.ensurePermissions(.inputReceiver)
+                    }
+                    .buttonStyle(.dfGlassSecondary)
+                } else if model.inputEnvironment?.controlledByPeer != nil {
+                    Button("暂停接收") { model.closeIncomingInputControl() }
+                        .buttonStyle(.dfGlassSecondary)
                 }
-                .buttonStyle(.dfGlassSecondary)
                 InputWifiIdentityPill(model: model)
                 Group {
                     if model.inputControlling {
@@ -842,20 +857,62 @@ struct ScreenCanvasView: View {
     private var statusDetail: String {
         if let owner = model.controlSession { return owner.peer.name }
         if let owner = model.receiveOwner { return owner.peer.name }
+        if model.inputEnvironment?.receiverPausedByUser == true { return "接收已暂停" }
         if let transport = session?.mainSnapshot?.transport {
             return "\(transport.rawValue.uppercased()) · 就绪"
         }
         return "就绪"
     }
 
+    /// The transfer channel and drag capability are independent of the optional file shelf.
+    private var fileDragHint: String {
+        var online = model.onlineIncludedScreenSessions
+        if let neighbor = model.temporaryHandoffNeighbor { online.append(neighbor) }
+        if online.isEmpty {
+            return model.mainActive && model.includedScreenPeers.isEmpty
+                ? "文件直拖 · 先添加对方屏幕" : "文件直拖 · 尚未连接排布中的设备"
+        }
+        guard model.sharesLocalMouse else { return "文件直拖 · 请先共享本机鼠标和触控板" }
+        guard model.connectionBlocksAreEmpty, let env = model.inputEnvironment, !env.pendingTransition else {
+            return "文件直拖 · 等待当前场景就绪"
+        }
+        if env.receiverPausedByUser { return "文件直拖 · 请先恢复键鼠接收" }
+        let permissions = MacInputEnvironment.cached()
+        guard permissions.accessibilityTrusted, permissions.listenAccess else { return "文件直拖 · 请先授权辅助功能和输入监控" }
+        let nearby = online.filter { env.sameDeskPeers.contains($0.id.fingerprint) && $0.inputPeerLinkLocality != .remoteTunnel }
+        guard !nearby.isEmpty else { return "文件直拖 · 仅支持同桌设备" }
+        let available = nearby.filter { !env.peerReceiverPaused.contains($0.id.fingerprint) && !$0.isLockScreenConnection }
+        guard !available.isEmpty else { return "文件直拖 · 对方已锁屏或暂停接收" }
+        let inputs = available.filter { $0.inputAvailable && !$0.inputRemoteDisplays.isEmpty }
+        guard !inputs.isEmpty, let layout = model.routingLayout, model.routingLayoutScene == env.sceneKey else {
+            return "文件直拖 · 等待键鼠连接和屏幕信息"
+        }
+        let neighbors = Set(layout.allSeams().filter { $0.source.deviceFingerprint == layout.localDevice }.map(\.target.deviceFingerprint))
+        let adjacent = inputs.filter { neighbors.contains($0.id.fingerprint) }
+        guard !adjacent.isEmpty else { return "文件直拖 · 请将对方屏幕与本机边缘相接" }
+        let transfers = adjacent.filter(\.filesAvailable)
+        if transfers.isEmpty {
+            return "文件直拖 · " + (adjacent.first?.fileSendUnavailableReason ?? "文件传输通道未就绪")
+        }
+        let targets = transfers.filter(\.fileDragAvailable)
+        guard !targets.isEmpty else { return "文件直拖 · 对方当前版本或连接不支持" }
+        if !model.canConfigureInputLayout && !targets.contains(where: \.inputEnvironmentAvailable) {
+            return "文件直拖 · 对方不支持自由接管"
+        }
+        return targets.count == adjacent.count
+            ? "把文件拖过相接的屏幕边缘，在对方电脑上松开"
+            : "可将文件拖过相接的屏幕边缘 · \(targets.count) 台支持直拖"
+    }
+
     private func canvasFooter(_ session: DevicesPeerSession?) -> some View {
         HStack(spacing: DFSpace.m) {
             HStack(spacing: DFSpace.xs + 2) {
-                DFIcon(.command, size: 12)
+                DFIcon(model.inputControlling ? .command : .folder, size: 12)
                     .dfSecondaryText()
-                Text(model.inputControlling ? "返回本机：⌃⌥⌘Esc" : "边缘相接处即为真实跨屏通道")
+                Text(model.inputControlling ? "返回本机：⌃⌥⌘Esc" : fileDragHint)
                     .font(DFType.caption)
                     .dfSecondaryText()
+                    .lineLimit(1)
             }
             Spacer()
             if let snapshot = session?.mainSnapshot {
@@ -934,7 +991,7 @@ private struct ScreenCanvasSurface: View {
         let screens = activeDrag?.frozenScreens ?? currentScreens()
         let viewport = activeDrag?.frozenViewport ?? viewport(for: screens)
         let deviceCount = Set(screens.map(\.deviceFingerprint)).count
-        let canDrag = model.canConfigureInputLayout && !model.inputControlling && deviceCount > 1 && model.routingLayout != nil
+        let canDrag = model.canMoveInputScreens && deviceCount > 1 && model.routingLayout != nil
 
         ZStack(alignment: .top) {
             DFDotGrid()
@@ -1569,7 +1626,7 @@ private struct InputMissingPermissionBanner: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("需要开启系统权限：\(missingList)")
                             .font(DFType.bodyMedium)
-                        Text("允许后即可把鼠标移过屏幕边缘控制另一台 Mac；完整状态可在「设置 → 权限」查看。")
+                        Text("允许后即可跨屏共享键鼠，完整状态可在「设置 → 权限」查看。")
                             .font(DFType.caption)
                             .dfSecondaryText()
                     }
@@ -1623,7 +1680,7 @@ private struct ReceiverAccessibilityBanner: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("需要开启辅助功能权限")
                             .font(DFType.bodyMedium)
-                        Text("允许后主控电脑的鼠标和键盘才能操作这台 Mac。")
+                        Text("允许后，已配对电脑的鼠标和键盘才能操作这台 Mac。")
                             .font(DFType.caption)
                             .dfSecondaryText()
                     }
@@ -1728,7 +1785,7 @@ private struct InputWifiIdentityPill: View {
     }
 
     private var needsAttention: Bool {
-        if env?.conflict == true { return true }
+        if !model.freeHandoffEnabled, env?.conflict == true { return true }
         return !wifiGranted && sceneKey == .defaultScene
     }
 
@@ -1801,16 +1858,18 @@ private struct InputWifiIdentityPill: View {
                     label("场景判定")
                     sceneDecisionValue
                 }
-                GridRow {
-                    label("首选主控")
-                    HStack(spacing: DFSpace.s) {
-                        Text(preferredControllerName ?? "当前场景未保存主控")
-                            .font(DFType.detail)
-                        if let storageKey = env?.sceneKey.storageKey, preferredControllerName != nil {
-                            Button("清除记忆") {
-                                model.forgetSceneControllerRule(storageKey: storageKey)
+                if !model.freeHandoffEnabled {
+                    GridRow {
+                        label("首选主控")
+                        HStack(spacing: DFSpace.s) {
+                            Text(preferredControllerName ?? "当前场景未保存主控")
+                                .font(DFType.detail)
+                            if let storageKey = env?.sceneKey.storageKey, preferredControllerName != nil {
+                                Button("清除记忆") {
+                                    model.forgetSceneControllerRule(storageKey: storageKey)
+                                }
+                                .buttonStyle(.df(.plain, compact: true))
                             }
-                            .buttonStyle(.df(.plain, compact: true))
                         }
                     }
                 }
@@ -1837,7 +1896,7 @@ private struct InputWifiIdentityPill: View {
                 }
             }
 
-            if let message = env?.message, !message.isEmpty {
+            if let message = env?.message, !message.isEmpty, !model.freeHandoffEnabled || env?.pendingTransition == true {
                 DFDivider()
                 Text(message)
                     .font(DFType.caption)
@@ -2006,7 +2065,7 @@ private struct InputWifiIdentityPill: View {
                         .dfSecondaryText()
                 }
                 Spacer(minLength: DFSpace.s)
-                if model.canConfigureInputLayout {
+                if model.showsInputLayout {
                     Button("加入桌面") {
                         model.addPeerToScreenLayout(row.status.fingerprint)
                     }

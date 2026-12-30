@@ -48,6 +48,9 @@ public interface IAppShell
     string ThemePreference { get; }
     int KeepAwakeMode { get; }
     bool SetKeepAwakeMode(int mode);
+    int PointerTrailMode { get; }
+    int PointerTrailDurationMs { get; }
+    bool SetPointerTrail(int mode, int durationMs);
     bool HistoryHotkeyEnabled { get; }
     bool HistoryHotkeyRegistered { get; }
     bool HistoryHotkeyIsDefault { get; }

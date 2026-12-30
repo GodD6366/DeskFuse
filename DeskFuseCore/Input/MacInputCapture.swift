@@ -658,6 +658,9 @@ enum MacGestureField {
 /// requested or live, with a deadline no later than that lease's, and must revoke
 /// the lease when buffer.stopped becomes non-nil.
 public final class MacInputCapture: Sendable {
+    /// Visual effects must disappear while the local pointer is parked or hidden.
+    public static var systemCursorVisible: Bool { MacBackgroundCursor.isVisible ?? true }
+
     public let buffer: MacCaptureBuffer
     private let forwardsFn: Bool
     private let forwardsAux: Bool

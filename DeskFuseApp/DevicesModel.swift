@@ -153,6 +153,7 @@ final class DevicesModel: ObservableObject {
     var boundaryCooldown: UInt64 = 0
     var boundaryEnteredAt: UInt64 = 0
     @Published var routingLayout: ScreenLayout?
+    var routingLayoutScene: InputSceneKey?
     var lastSyncedLayoutRevision: UInt64 = 0
     var layoutUndo: [ScreenLayout] = []
     var layoutRedo: [ScreenLayout] = []
@@ -277,6 +278,8 @@ final class DevicesModel: ObservableObject {
         onlineIncludedScreenSessions.contains(where: \.inputAvailable)
     }
     var canConfigureInputLayout: Bool { inputEnvironment?.canConfigureLayout ?? false }
+    // Editing this Mac's layout does not grant an input lease or authorize a remote layout write.
+    var showsInputLayout: Bool { freeHandoffEnabled || canConfigureInputLayout }
     var inputRoleState: InputLocalRoleState { inputEnvironment?.roleState ?? .waitingForController }
     var inputControlling: Bool {
         controlSession != nil && [.requesting, .granted, .controlling, .releasing].contains(inputPhase)
@@ -359,6 +362,7 @@ final class DevicesModel: ObservableObject {
         if !mouseProfilesModel.loaded { await mouseProfilesModel.refresh() }
         if mouseProfilesModel.featureAllowsMapping { mouseHardware.startBackground() }
         observeConnectionEnvironment()
+        refreshPointerTrail()
         interfaceInventory.onInterfaces = { [weak self] interfaces in
             guard let self else { return }
             let previous = self.ipv4Interfaces
@@ -519,12 +523,18 @@ final class DevicesModel: ObservableObject {
         observer.start()
     }
 
+    func refreshPointerTrail() {
+        pointerControls.trail.setEnabled(!ephemeral && !stopping && connectionBlocks.isEmpty &&
+            runtime?.preferences.isFeatureEnabled(.input) == true)
+    }
+
     func connectionEnvironmentChanged(_ blocks: Set<NativeConnectionEnvironmentObserver.Block>) {
         guard !stopping else { return }
         let wasBlocked = !connectionBlocks.isEmpty
         let locking = !wasBlocked && blocks == [.lockedScreen]
         let unlocking = connectionBlocks == [.lockedScreen] && blocks.isEmpty
         connectionBlocks = blocks
+        refreshPointerTrail()
         if locking {
             if NativePairingClock.milliseconds >= suppressScreenLockBroadcastUntil {
                 for session in sessions where session.screenLinkEnabled { session.requestScreenAction(.lock) }
@@ -1596,6 +1606,7 @@ final class DevicesModel: ObservableObject {
 
     func close() async {
         stopping = true; generation += 1
+        pointerControls.trail.setEnabled(false)
         pointerControls.stop()
         inputGeneration += 1
         pendingClipboardCapture = nil

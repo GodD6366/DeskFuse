@@ -286,6 +286,8 @@ DFW_API char* dfw_get_state_json(DfwHandle* handle) {
         root["inputRoleState"] = Json(roleStateName(s.inputRoleState));
         root["inputControllerName"] = Json(s.inputControllerName);
         root["freeHandoff"] = Json(s.freeHandoff);
+        root["handoffReady"] = Json(s.handoffReady);
+        root["fileDragAvailable"] = Json(s.fileDragAvailable);
         root["groupPauseEnabled"] = Json(s.groupPauseEnabled);
         root["inputEmergencyPaused"] = Json(s.inputEmergencyPaused);
         root["shareLocalKeyboard"] = Json(s.shareLocalKeyboard);

@@ -30,7 +30,7 @@ final class FileDragTargetCoordinator: NSObject {
         files = connection
         connection.onDragBegin = { [weak self] summary in self?.begin(summary) }
         connection.dragAdmitted = { [weak self] dragID, manifest in
-            guard let self, self.isAllowed(), self.transferID == nil,
+            guard let self, self.isAllowed(), self.transferID == nil || self.transferID == manifest.transferID,
                   let summary = self.machine.phase.summary, summary.dragID == dragID else { return false }
             let roots = manifest.entries.filter { !$0.path.contains("/") }
             return roots.count == summary.items.count && summary.items.allSatisfy { item in
@@ -223,12 +223,12 @@ final class FileDragTargetCoordinator: NSObject {
                     if item.progress?.savedToDownloads == true { break }
                     try await Task.sleep(for: .milliseconds(100))
                 }
-                guard let self else { return }
+                guard let self, self.transferID == transferID else { return }
                 self.pullFinished()
             } catch is CancellationError {
                 return
             } catch {
-                guard let self else { return }
+                guard !Task.isCancelled, let self, self.transferID == transferID else { return }
                 self.run(.pullFailed(FinderPasteFailure.message(error)))
             }
         }
@@ -272,7 +272,7 @@ final class FileDragTargetCoordinator: NSObject {
     private func cancelPull() {
         downloadTask?.cancel(); downloadTask = nil
         graceTask?.cancel(); graceTask = nil
-        if let transferID, let files, files.items.contains(where: { $0.id == transferID && $0.active }) { try? files.cancel(transferID) }
+        if let transferID, let files { try? files.cancel(transferID) }
         // Promises still waiting must be answered or the drop target hangs on them.
         for (_, promise) in promises { promise.completion(FileDragError.notActive) }
         promises = [:]

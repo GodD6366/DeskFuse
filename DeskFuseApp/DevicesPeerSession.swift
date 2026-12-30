@@ -257,7 +257,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     var fileSendUnavailableReason: String? {
         guard mainActive else { return reconnecting ? "正在重新连接" : "设备未连接" }
         if isLockScreenConnection {
-            return coordinator?.connectionBlocksAreEmpty == true ? "请先将鼠标移回主控端，重新连接后再发送" : "请先解锁设备"
+            return coordinator?.connectionBlocksAreEmpty == true ? "请先将指针移回键鼠所在的电脑，重新连接后再发送" : "请先解锁设备"
         }
         if runtime?.transfers == nil { return "本机文件缓存不可用" }
         if transfer == nil { return "本机文件通道尚未就绪，请重新连接" }
@@ -1011,7 +1011,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         // Preserve the live receiver across unlock, without upgrading the input-only binding.
         if isLockScreenConnection, prepareForScreenLockChange(),
            let target = inputTarget, let leaseID = target.lease?.id {
-            recoveryMessage = "键鼠仍由主控端控制。移回主控端后将按原设置恢复连接。"
+            recoveryMessage = "正在使用另一台电脑的键鼠。将指针移回后会按原设置恢复连接。"
             target.onLeaseReleased = { [weak self, weak target] releasedID in
                 guard let self, let target, self.inputTarget === target, releasedID == leaseID,
                       !self.stopping, self.coordinator?.connectionBlocksAreEmpty == true,
@@ -2795,9 +2795,15 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     var wallpaperPullAvailable: Bool { main?.wallpaperPullAvailable == true }
     var inputEnvironmentAvailable: Bool { main?.inputEnvironmentAvailable == true }
 
+    // A physical handoff can dispatch selection, presence and a lease in the same
+    // event. Serialize those announcements before the lease or file-drag preflight.
+    private(set) var inputEnvironmentDelivery: Task<Void, Never>?
+
     func sendInputEnvironment(_ message: InputLeaseWireMessage) {
         guard let opened = main, opened.isActive, opened.inputEnvironmentAvailable else { return }
-        Task { [weak self, weak opened] in
+        let previous = inputEnvironmentDelivery
+        inputEnvironmentDelivery = Task { [weak self, weak opened] in
+            await previous?.value
             guard let self, let opened, self.main === opened, opened.isActive else { return }
             let outgoing: InputLeaseWireMessage
             if self.coordinator?.inputEmergencyPaused == true,

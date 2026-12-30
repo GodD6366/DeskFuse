@@ -1238,6 +1238,14 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
     private (string Headline, string Detail) LocalInputSummary()
     {
         var peer = _state.DisplayPeerName;
+        if (_state.FreeHandoff)
+        {
+            if (_state.InputEmergencyPaused || _state.InputRoleState == "controlledPaused")
+                return ("键鼠已暂停", "可在键鼠共享页恢复。");
+            if (_state.Controlling) return ("正在发送键鼠", $"正在操作「{peer}」。");
+            if (_state.ControlledByMac) return ("正在接收键鼠", $"正在使用「{_state.InputControllerName}」的键鼠。");
+            return ("键鼠在本机", "在键鼠共享页排列屏幕，沿相接的边缘跨屏。");
+        }
         return _state.InputRoleState switch
         {
             "activeController" => ($"控制 {peer}", "当前正将本机键鼠输入发送至对端设备。"),

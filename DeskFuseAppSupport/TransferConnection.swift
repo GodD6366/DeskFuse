@@ -127,13 +127,14 @@ public final class TransferConnection {
         case dragRelease(UUID)
         case removeSource(UUID)
         case removeReceived(UUID)
-        case start(UUID)
+        case start(UUID, retryOpening: Bool = true)
         case cancel(UUID)
         case revoke
         case bulkClosed
         case tick
     }
     private struct Pending { let work: Work; let cost: Int; let completion: CheckedContinuation<Void, any Error>? }
+    private struct InterruptedOpening: Error { let id: UUID }
     private struct Sending {
         let transfer: UUID
         let file: Int
@@ -495,6 +496,12 @@ public final class TransferConnection {
             }
         }
     }
+    private var nextAutomaticDownload: Int? {
+        // A drop already accepted by another app waits behind the current receive,
+        // but takes precedence over ordinary offers that have not started yet.
+        items.firstIndex { $0.isDrag && $0.isOffered && $0.awaitingAutomaticDownload }
+            ?? items.firstIndex { $0.isOffered && $0.awaitingAutomaticDownload }
+    }
     private func run() async {
         defer { worker = nil }
         while !isStopped {
@@ -503,7 +510,7 @@ public final class TransferConnection {
                 pending = reliableQueue.removeFirst(); reliableBytes -= pending.cost
             } else if !bulkQueue.isEmpty {
                 pending = bulkQueue.removeFirst(); bulkBytes -= pending.cost
-            } else if receiveAllowed, receiving == nil, let index = items.firstIndex(where: { $0.isOffered && $0.awaitingAutomaticDownload }) {
+            } else if receiveAllowed, receiving == nil, let index = nextAutomaticDownload {
                 items[index].awaitingAutomaticDownload = false
                 pending = Pending(work: .start(items[index].id), cost: 0, completion: nil)
             } else { break }
@@ -525,6 +532,12 @@ public final class TransferConnection {
                     publish()
                 }
                 pending.completion?.resume()
+            }
+            catch let retry as InterruptedOpening {
+                // Drain the old connection's close before opening a new one. The caller
+                // still awaits the same start, including drag and clipboard consumers.
+                do { try enqueue(.start(retry.id, retryOpening: false), cost: pending.cost, completion: pending.completion) }
+                catch { pending.completion?.resume(throwing: error) }
             }
             catch is StaleGeneration {
                 // 代际号被撤销/断链/停止推进过；推进方已排队自己的处理，过期结果直接丢弃，不能再暂停新一代任务。
@@ -558,7 +571,7 @@ public final class TransferConnection {
     private func finishFailedShelfEntries() async {
         for entry in items {
             guard entry.shelfItem != nil, let failure = entry.failure, !entry.active,
-                  !reliableQueue.contains(where: { if case .start(entry.id) = $0.work { true } else { false } }) else { continue }
+                  !reliableQueue.contains(where: { if case .start(entry.id, _) = $0.work { true } else { false } }) else { continue }
             await failShelfEntry(entry, reason: failure)
         }
     }
@@ -684,7 +697,8 @@ public final class TransferConnection {
         case let .dataStream(message, id): try await dataStreamReceived(message, on: id)
         case let .streamReady(id): try await streamReady(id)
         case let .streamClosed(id, reason): try await streamClosed(id, reason: reason)
-        case let .start(id):
+        case let .start(id, retryOpening):
+            let generation = epoch
             do { try await beginDownload(id) }
             catch is StaleGeneration {
                 if let index = items.firstIndex(where: { $0.id == id && $0.shelfItem != nil }), !items[index].active {
@@ -694,19 +708,32 @@ public final class TransferConnection {
                 throw StaleGeneration()
             }
             catch {
+                // A failed first handshake has no receiving job for .bulkClosed to
+                // resume yet. Retry only that closure, once, with no intervening work.
+                if retryOpening, error as? BulkProtocolError == .closed, generation != epoch,
+                   !isStopped, main.isActive, main.transferLinkAvailable, receiveAllowed, receiving == nil,
+                   reliableQueue.count == 1, case .bulkClosed = reliableQueue[0].work {
+                    throw InterruptedOpening(id: id)
+                }
                 if receiving?.transfer == id { try await cancelReceiving(reason: Self.recovery(error)) }
                 try await recordDownloadFailure(id, error: error)
                 throw error
             }
         case let .cancel(id):
             if receiving?.transfer == id { try await cancelReceiving(reason: "已暂停，可继续下载") }
-            else if let manifest = outgoing.removeValue(forKey: id) {
+            else if let index = items.firstIndex(where: { $0.id == id && $0.isDrag }) {
+                items[index].awaitingAutomaticDownload = false
+                items[index].failure = "已取消"
+            } else if let manifest = outgoing.removeValue(forKey: id) {
                 await releaseReaders(id); try await control(.withdraw(transferID: id, manifestHash: manifest.sha256))
                 if outgoingClipboard.contains(id) { outgoingClipboard.removeAll { $0 == id } }
                 else { updateOutgoingStatus(.receipt(.cancelled), for: id) }
             }
         case .revoke:
-            for index in items.indices { items[index].awaitingAutomaticDownload = false }
+            for index in items.indices {
+                if items[index].isDrag && items[index].awaitingAutomaticDownload { items[index].failure = "本机已关闭文件接收" }
+                items[index].awaitingAutomaticDownload = false
+            }
             try await cancelReceiving(reason: "本机已关闭文件接收")
             for index in items.indices where items[index].shelfItem != nil && items[index].shelfProtection == nil {
                 items[index].failure = "本机已关闭文件接收"
@@ -797,7 +824,7 @@ public final class TransferConnection {
             let fromClipboard = if case .clipboardOffer = message { true } else { false }
             let id = manifest.transferID
             let index = items.firstIndex(where: { $0.id == id })
-            if let index, items[index].shelfItem != nil { return }
+            if let index, items[index].shelfItem != nil || items[index].isDrag { return }
             if let index, items[index].manifest != manifest { throw TransferError.bindingMismatch }
             let status: TransferWireStatus
             if !receiveAllowed || (fromClipboard && (generation == nil || !clipboardFilesAdmitted)) { status = .denied }
@@ -899,7 +926,15 @@ public final class TransferConnection {
         }
     }
     private func beginDownload(_ id: UUID) async throws {
-        try live(); guard receiveAllowed, receiving == nil, let index = items.firstIndex(where: { $0.id == id && $0.isOffered }) else { throw TransferError.inUse }
+        try live(); guard receiveAllowed, let index = items.firstIndex(where: { $0.id == id && $0.isOffered }) else { throw TransferError.inUse }
+        if let dragID = items[index].dragID {
+            guard items[index].destination != nil, dragAdmitted(dragID, items[index].manifest) else { throw TransferError.paused }
+            if let receiving {
+                if receiving.transfer != id { items[index].awaitingAutomaticDownload = true }
+                return
+            }
+        }
+        guard receiving == nil else { throw TransferError.inUse }
         guard !items[index].isClipboard || clipboardFilesAdmitted else { throw TransferError.paused }
         let generation = epoch, manifest = items[index].manifest
         let shelfVersion = shelfEpoch
@@ -919,6 +954,7 @@ public final class TransferConnection {
         try receiveLive(generation); items[index].progress = restored
         try await bulk.ensureActive(); try receiveLive(generation)
         guard !fromClipboard || clipboardFilesAdmitted else { throw TransferError.paused }
+        if let dragID = items[index].dragID, !dragAdmitted(dragID, manifest) { throw TransferError.paused }
         if items[index].shelfItem != nil { try requireShelf(shelfVersion) }
         receiving = Receiving(transfer: id, lastActivity: now())
         items[index].active = true

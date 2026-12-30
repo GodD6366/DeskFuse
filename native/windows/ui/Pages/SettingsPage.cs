@@ -79,6 +79,11 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         var refresh = _tab switch
         {
             SettingsTab.General => peerChanged || _state.Controlling != state.Controlling ||
+                _state.FreeHandoff != state.FreeHandoff || _state.ControlledByMac != state.ControlledByMac ||
+                _state.InputEmergencyPaused != state.InputEmergencyPaused || _state.InputControllerName != state.InputControllerName ||
+                _state.PeerIncludedInLayout != state.PeerIncludedInLayout || _state.PeerReceiverPaused != state.PeerReceiverPaused ||
+                _state.Connected != state.Connected || _state.OnlinePeerCount != state.OnlinePeerCount ||
+                _state.ShareLocalMouse != state.ShareLocalMouse || _state.ShareLocalKeyboard != state.ShareLocalKeyboard ||
                 _state.NewPairingPaused != state.NewPairingPaused ||
                 _state.PointerFullScreenGuard != state.PointerFullScreenGuard ||
                 _state.PointerShortcuts != state.PointerShortcuts || _state.PointerLocked != state.PointerLocked ||
@@ -242,12 +247,14 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
             MakeSettingRow("登录时启动", startup.HasValue ? "当前用户登录 Windows 时自动打开 DeskFuse。" : "无法读取系统启动项。", loginSwitch),
             MakeSettingRow("暂停新配对", "停止向附近设备公开配对，暂停加入新设备。已配对设备仍可发现和自动重连。",
                 MakeSwitch(_state.NewPairingPaused, _shell.Engine.SetNewPairingPaused)),
-            MakeSettingRow("保持唤醒", "控制时包括共享键鼠的控制端和被控端。仅阻止自动休眠，退出应用即解除。", awake),
+            MakeSettingRow("保持唤醒", _state.FreeHandoff
+                ? "选择「控制时」后，跨屏发送或接收键鼠期间会阻止自动休眠。退出应用即解除。"
+                : "控制时包括共享键鼠的控制端和被控端。仅阻止自动休眠，退出应用即解除。", awake),
         }));
 
         if (Matches("剪贴板历史 收集 内容 搜索 识别 图片 文字 OCR 容量 大小 保留 天数 清理")) BuildHistory();
-        if (Matches("键鼠共享 跨屏与指针 全屏防误触 游戏 演示 边缘 角落保护 跨屏阻力 频率 速度 快捷键 跳转 锁定 鼠标 交换 Windows Ctrl 键盘")) BuildPointerControls();
-        var roleSummary = _state.InputRoleState switch
+        if (Matches("键鼠共享 跨屏与指针 指针尾迹 尾迹时长 鼠标轨迹 鼠标晃动轨迹 晃动 画圈 拖尾 毫秒 全屏防误触 游戏 演示 边缘 角落保护 跨屏阻力 频率 速度 快捷键 跳转 锁定 鼠标 交换 Windows Ctrl 键盘")) BuildPointerControls();
+        var roleSummary = _state.FreeHandoff ? HandoffSummary() : _state.InputRoleState switch
         {
             "activeController" => "当前为主控端（边缘跨屏" + (_state.ScreenCrossingEnabled ? "已开启" : "已暂停") + "）",
             "controlled" => $"当前为被控端（由 {_state.DisplayPeerName} 主控）",
@@ -274,12 +281,28 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
             MakeSettingRow("远程控制", "查看可用屏幕和应用。", OpenPage("查看屏幕与应用", NavPage.RemoteControl)),
             MakeSettingRow("局域网传输", "管理文件传输与手机扫码快传。", OpenPage("打开传输", NavPage.Files)),
         });
-        if (Matches("功能管理 剪贴板同步 键鼠共享 远程桌面 远程控制 局域网传输 文件 手机"))
+        if (Matches("功能管理 剪贴板同步 键鼠共享 自由接管 远程桌面 远程控制 局域网传输 文件 手机"))
             _contentStack.Children.Add(Disclosure(DFIconKind.Settings, "功能管理", "剪贴板、键鼠共享、远程控制与局域网传输",
             _featuresExpanded, value => _featuresExpanded = value, features));
         if (Matches("常用工具 文件暂存区 暂存抽屉 快捷键 剪贴板浮窗 晃动 拖动")) BuildTools();
         if (_contentStack.Children.Count == 0)
             _contentStack.Children.Add(new TextBlock { Text = "未找到匹配的通用设置", FontSize = 13 });
+    }
+
+    private string HandoffSummary()
+    {
+        if (_state.InputEmergencyPaused) return "键鼠共享已暂停，可在键鼠共享页恢复。";
+        if (_state.ControlledByMac)
+            return string.IsNullOrWhiteSpace(_state.InputControllerName)
+                ? "正在接收其他设备的键鼠输入。" : $"正在接收「{_state.InputControllerName}」的键鼠输入。";
+        if (_state.Controlling) return $"键鼠去向 · 本机 → 「{_state.DisplayPeerName}」";
+        if (_state.InputRoleState == "controlledPaused") return "本机已暂停接收键鼠输入。";
+        if (!_state.Connected && _state.OnlinePeerCount == 0)
+            return _state.Trusted ? "等待已配对设备上线。" : "添加电脑后即可安排屏幕位置。";
+        if (_state.Connected && _state.PeerReceiverPaused) return $"「{_state.DisplayPeerName}」已暂停接收。";
+        if (_state.Connected && !_state.PeerIncludedInLayout) return $"可将「{_state.DisplayPeerName}」加入屏幕排布。";
+        if (!_state.ShareLocalMouse) return _state.ShareLocalKeyboard ? "本机仅共享键盘。" : "本机已关闭键鼠发送。";
+        return _state.ScreenCrossingEnabled ? "自由接管 · 按屏幕排布移过边缘即可切换。" : "自由接管 · 边缘跨屏已暂停。";
     }
 
     private void BuildPointerControls()
@@ -304,7 +327,40 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
             .Select((peer, i) => $"{i + 1} {peer.DisplayName}"));
         var swap = Toggle("交换 Windows 和 Ctrl", NativeBridge.PointerOption.SwapModifiers, _state.PointerSwapModifiers);
         swap.IsEnabled = !_state.Controlling;
+        var trail = new ComboBox
+        {
+            ItemsSource = new[] { "关闭", "晃动时显示", "始终显示" },
+            SelectedIndex = _shell.PointerTrailMode, MinWidth = 132,
+        };
+        var duration = new ComboBox
+        {
+            ItemsSource = Enumerable.Range(1, 10).Select(i => $"{i * 100} 毫秒").ToArray(),
+            SelectedIndex = _shell.PointerTrailDurationMs / 100 - 1, MinWidth = 132,
+        };
+        AutomationProperties.SetName(trail, "指针尾迹");
+        AutomationProperties.SetName(duration, "尾迹时长");
+        var durationRow = new StackPanel();
+        durationRow.Children.Add(new Border { Height = 1, Background = DFTheme.Brush("DFDividerBrush") });
+        durationRow.Children.Add(MakeSettingRow("尾迹时长", "", duration));
+        durationRow.Visibility = trail.SelectedIndex == 0 ? Visibility.Collapsed : Visibility.Visible;
+        void SaveTrail()
+        {
+            if (trail.SelectedIndex < 0 || duration.SelectedIndex < 0) return;
+            if (!_shell.SetPointerTrail(trail.SelectedIndex, (duration.SelectedIndex + 1) * 100))
+            {
+                _shell.ShowToast("无法保存指针尾迹设置，已恢复原选项");
+                Rebuild();
+                return;
+            }
+            durationRow.Visibility = trail.SelectedIndex == 0 ? Visibility.Collapsed : Visibility.Visible;
+        }
+        trail.SelectionChanged += (_, _) => SaveTrail();
+        duration.SelectionChanged += (_, _) => SaveTrail();
+        var trailSettings = new StackPanel();
+        trailSettings.Children.Add(MakeSettingRow("指针尾迹", "快速来回晃动或画圈，显示约 2 秒的指针轨迹。拖动时隐藏。", trail));
+        trailSettings.Children.Add(durationRow);
         var controls = MakeRows(new UIElement[] {
+            trailSettings,
             MakeSettingRow("跨屏阻力", "继续向外推，或在 0.4 秒内再碰一次边缘。文件直拖不受影响。",
                 Pick("跨屏阻力", NativeBridge.PointerOption.Resistance, _state.PointerResistance, [0, 1, 2], ["无", "中", "高"])),
             MakeSettingRow("角落保护", "从每条边的两端留出保护区，短接缝仍保留通道。",
@@ -317,7 +373,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
                 Toggle("全屏防误触", NativeBridge.PointerOption.FullScreenGuard, _state.PointerFullScreenGuard)),
             MakeSettingRow("锁定指针", "临时停留在当前设备，Ctrl + Alt + Esc 仍可紧急返回。",
                 Toggle("锁定指针", NativeBridge.PointerOption.Locked, _state.PointerLocked)),
-            MakeSettingRow("指针快捷键", "本机主控时按 Ctrl + Alt + Shift 加 L 锁定或解锁、P 放行 5 秒、H 召回、0 切换本机与当前对端。数字直达已加入布局的在线设备。" + jumps,
+            MakeSettingRow("指针快捷键", (_state.FreeHandoff ? "本机可跨屏时" : "本机主控时") + "按 Ctrl + Alt + Shift 加 L 锁定或解锁、P 放行 5 秒、H 召回、0 切换本机与当前对端。数字直达已加入布局的在线设备。" + jumps,
                 Toggle("指针快捷键", NativeBridge.PointerOption.Shortcuts, _state.PointerShortcuts)),
             MakeSettingRow("交换 Windows 和 Ctrl", "控制其他设备时交换左右两侧修饰键，返回本机后可更改。", swap),
         });
