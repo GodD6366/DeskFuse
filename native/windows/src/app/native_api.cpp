@@ -1004,6 +1004,19 @@ DFW_API void dfw_send_explorer_files(DfwHandle* handle, const char* paths_json, 
     if (paths_json && peer_key && *peer_key)
         fileCommand(handle, EngineCommand::Kind::sendExplorerFiles, paths_json, peer_key);
 }
+DFW_API char* dfw_take_download_reveal(DfwHandle* handle) {
+    if (!handle || !handle->engine) return nullptr;
+    try {
+        const auto paths = handle->engine->takeDownloadReveal();
+        if (paths.empty()) return nullptr;
+        Json::Array roots;
+        roots.reserve(paths.size());
+        for (const auto& path : paths) roots.emplace_back(pathToUtf8(path));
+        return dupString(Json(std::move(roots)).dump());
+    } catch (...) {
+        return nullptr;
+    }
+}
 DFW_API void dfw_set_clipboard_files_enabled(DfwHandle* handle, const char* peer, int enabled) {
     if (handle && handle->engine && peer && *peer)
         handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::setClipboardFiles, .enabled = enabled != 0, .itemId = peer});

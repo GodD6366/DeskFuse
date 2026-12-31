@@ -18,6 +18,8 @@ public enum TransferWireStatus: UInt8, Sendable { case accepted = 1, denied, una
 public enum TransferControlMessage: Equatable, Sendable {
     public static let maximumBodyBytes = TransferManifest.maximumEncodedBytes + 64
     case offer(TransferManifest)
+    /// A context-menu send. Only the receiving system chooses the local save paths.
+    case revealOffer(TransferManifest)
     case clipboardOffer(TransferManifest)
     case clipboardAvailability(Bool)
     case receipt(transferID: UUID, manifestHash: Data, status: TransferWireStatus)
@@ -77,6 +79,7 @@ public enum TransferControlMessage: Equatable, Sendable {
         case let .shelfConsumed(item): data.append(8); data.append(item.transferBytes)
         case let .shelfWithdraw(item): data.append(9); data.append(item.transferBytes)
         case let .offer(manifest): data.append(1); data.append(try manifest.encoded())
+        case let .revealOffer(manifest): data.append(16); data.append(try manifest.encoded())
         case let .clipboardOffer(manifest): data.append(4); data.append(try manifest.encoded())
         case let .clipboardAvailability(enabled): data.append(5); data.append(enabled ? 1 : 0)
         case let .receipt(id, hash, status):
@@ -112,6 +115,7 @@ public enum TransferControlMessage: Equatable, Sendable {
         case 8 where data.count == 25: return .shelfConsumed(data.transferUUID(9))
         case 9 where data.count == 25: return .shelfWithdraw(data.transferUUID(9))
         case 1: return .offer(try TransferManifest.decode(Data(data.dropFirst(9))))
+        case 16: return .revealOffer(try TransferManifest.decode(Data(data.dropFirst(9))))
         case 4: return .clipboardOffer(try TransferManifest.decode(Data(data.dropFirst(9))))
         case 5:
             guard data.count == 10, data[9] <= 1 else { throw TransferError.invalidManifest }

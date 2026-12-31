@@ -72,7 +72,7 @@ final class FinderMenuController {
             Task { [weak self] in
                 guard self?.onlinePeers.contains(where: { $0 === peer }) == true else { return }
                 do {
-                    try await peer.sendFiles(urls)
+                    try await peer.sendFiles(urls, revealInDownloads: true)
                     FileDragToast.show("在「局域网传输」中查看进度。", title: "已向「\(peer.peer.name)」发送请求", success: true)
                 } catch {
                     FileDragToast.show(peer.fileSendUnavailableReason ?? "请检查文件读取权限、大小和连接状态。", title: "未能发送文件")

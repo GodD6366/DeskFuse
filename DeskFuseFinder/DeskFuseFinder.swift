@@ -33,6 +33,16 @@ final class DeskFuseFinderSync: FIFinderSync {
         Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
     }
 
+    private lazy var menuIcon: NSImage = {
+        // The extension's own bundle has no app icon. Use the enclosing app,
+        // including its actual icon when multiple builds are installed.
+        let icon = NSWorkspace.shared.icon(forFile: appURL.path)
+        let image = (icon.copy() as? NSImage) ?? icon
+        image.size = NSSize(width: 16, height: 16)
+        image.isTemplate = false
+        return image
+    }()
+
     private func request(_ request: FinderMenuRequest) -> FinderMenuState? {
         guard let url = FinderMenuSocket.endpoint else { return nil }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -125,7 +135,9 @@ final class DeskFuseFinderSync: FIFinderSync {
         guard !menu.items.isEmpty else { return nil }
         let top = NSMenu()
         top.autoenablesItems = false
-        let root = item("DeskFuse", action: nil, icon: "display.2")
+        let root = NSMenuItem(title: "DeskFuse", action: nil, keyEquivalent: "")
+        root.target = self
+        root.image = menuIcon
         root.submenu = menu
         top.addItem(root)
         return top

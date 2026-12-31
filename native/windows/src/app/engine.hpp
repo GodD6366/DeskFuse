@@ -349,6 +349,7 @@ class Engine {
     }
     std::string historyJson() const;
     std::string historyItemText(const std::string& itemId) const;
+    std::vector<std::filesystem::path> takeDownloadReveal();
     std::deque<Bytes> takeRemoteData(std::uint64_t& disconnects);
     // Deterministic single-step clipboard poll entry point for unit tests.
     void stepClipboardPollForTest(std::uint64_t now);
@@ -693,6 +694,8 @@ class Engine {
         std::uint64_t expires;
     };
     std::optional<MeshOffer> meshOffer_;
+    std::mutex revealMutex_;
+    std::deque<std::pair<std::uint64_t, std::vector<std::filesystem::path>>> downloadReveals_;
     FileTransfer clipboardFiles_;
     struct FileDrag {
         enum class Role { probe, source, target } role = Role::probe;

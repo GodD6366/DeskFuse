@@ -121,6 +121,8 @@ DFW_API void dfw_send_files(DfwHandle* handle, const char* paths_json);
 DFW_API void dfw_send_files_to(DfwHandle* handle, const char* paths_json, const char* peer_key);
 // Explorer sends to the selected connected peer, even when it is not the current peer.
 DFW_API void dfw_send_explorer_files(DfwHandle* handle, const char* paths_json, const char* peer_key);
+// Consume one completed batch as a UTF-8 JSON array of local paths. Null if none. Free with dfw_free_string.
+DFW_API char* dfw_take_download_reveal(DfwHandle* handle);
 DFW_API void dfw_set_clipboard_files_enabled(DfwHandle* handle, const char* peer, int enabled);
 DFW_API void dfw_send_file(DfwHandle* handle, const char* source_path_utf8);
 DFW_API void dfw_resend_transfer(DfwHandle* handle, const char* record_id, const char* peer_key);

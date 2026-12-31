@@ -1,11 +1,37 @@
 using System.Linq;
+using System.Threading;
 
 namespace DeskFuse.Windows;
 
 public sealed partial class MainWindow
 {
     private readonly ExplorerMenu? _explorer;
+    private volatile bool _sessionLocked;
+    private Thread? _downloadReveal;
     public bool PasteAsFileEnabled { get; private set; } = true;
+
+    // GetCursorPos also guards startup on a locked desktop, before the first WTS notification.
+    private bool CanRevealDownload() =>
+        !_sessionLocked && !_allowRealClose && ShelfDragShakeMonitor.GetCursorPos(out _);
+
+    private void PollDownloadReveal()
+    {
+        // Only the interactive primary instance integrates with Explorer. Consume a
+        // completed batch once, independently of page visibility and state revisions.
+        if (_explorer == null || _allowRealClose || _downloadReveal?.IsAlive == true) return;
+        if (_engine.TakeDownloadReveal() is not { Length: > 0 } paths || !CanRevealDownload()) return;
+        var queue = DispatcherQueue;
+        _downloadReveal = new Thread(() =>
+        {
+            if (!ExplorerDownloads.Select(paths, CanRevealDownload))
+                queue.TryEnqueue(() =>
+                {
+                    if (CanRevealDownload()) NotifyClipboardAction("文件已保存，无法自动定位。请在下载文件夹中查看。");
+                });
+        }) { IsBackground = true };
+        _downloadReveal.SetApartmentState(ApartmentState.STA);
+        _downloadReveal.Start();
+    }
 
     public void SetPasteAsFileEnabled(bool enabled)
     {

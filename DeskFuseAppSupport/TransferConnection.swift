@@ -18,6 +18,7 @@ public struct IncomingTransfer: Sendable, Identifiable {
     fileprivate var destination: URL?
     public fileprivate(set) var clipboardHistoryProcessed = false
     fileprivate var awaitingAutomaticDownload = false
+    fileprivate var revealInDownloads = false
     public var failure: String?
     public var title: String { manifest.entries.filter { !$0.path.contains("/") }.map(\.path).joined(separator: "、") }
 }
@@ -107,6 +108,7 @@ public final class TransferConnection {
     private var shelfOffers: [UUID: TransferManifest] = [:]
     private var shelfActive: Bool { !isStopped && main.isActive && localShelf && remoteShelf && shelfAdmitted() }
     public var onVerifiedClipboardFiles: @MainActor (TransferManifest) async -> Void = { _ in }
+    public var onRevealDownloads: @MainActor ([URL]) -> Void = { _ in }
     public private(set) var peerAllowsClipboardFiles = false
     public private(set) var isStopped = false
     public private(set) var receiveAllowed = false
@@ -120,7 +122,7 @@ public final class TransferConnection {
         case shelfParticipation(Bool, remote: Bool, version: UInt64)
         case shelfAction(TransferControlMessage, UInt64)
         case shelfShare(UUID, URL, UInt64)
-        case share([URL])
+        case share([URL], revealInDownloads: Bool)
         case announce(UUID)
         case announceClipboard(TransferManifest, @MainActor () -> Bool)
         case clipboardAvailability(Bool)
@@ -280,7 +282,9 @@ public final class TransferConnection {
     public func offerSharedShelf(itemID: UUID, url: URL) async throws { try await submit(.shelfShare(itemID, url, shelfEpoch)) }
     public func consumeSharedShelf(itemID: UUID) async throws { try await submit(.shelfAction(.shelfConsumed(itemID), shelfEpoch)) }
     public func withdrawSharedShelf(itemID: UUID) async throws { try await submit(.shelfAction(.shelfWithdraw(itemID), shelfEpoch)) }
-    public func share(_ urls: [URL]) async throws { try await submit(.share(urls)) }
+    public func share(_ urls: [URL], revealInDownloads: Bool = false) async throws {
+        try await submit(.share(urls, revealInDownloads: revealInDownloads))
+    }
     public func announce(_ id: UUID) async throws { try await submit(.announce(id)) }
     public func announceClipboard(_ manifest: TransferManifest, admitted: @escaping @MainActor () -> Bool) async throws {
         try await submit(.announceClipboard(manifest, admitted))
@@ -312,6 +316,7 @@ public final class TransferConnection {
     public func download(_ id: UUID) async throws { try await submit(.start(id)) }
     func checkTimeouts() async throws { try await submit(.tick) }
     public func cancel(_ id: UUID) throws {
+        if let index = items.firstIndex(where: { $0.id == id }) { items[index].revealInDownloads = false }
         if receiving?.transfer == id { epoch += 1 }
         try enqueue(.cancel(id), cost: 1)
     }
@@ -333,6 +338,11 @@ public final class TransferConnection {
                 // Don't leave a cancelled drag armed ahead of the next begin.
                 onDragEnd(dragID, reason)
                 return
+            case let .withdraw(id, hash):
+                // The receiver may be publishing files while the worker queues this withdrawal.
+                if let index = items.firstIndex(where: { $0.id == id && $0.manifest.sha256 == hash }) {
+                    items[index].revealInDownloads = false
+                }
             default: break
             }
         }
@@ -662,7 +672,7 @@ public final class TransferConnection {
                 try await sendShelf(message, version: version)
             default: try await sendShelf(message, version: version)
             }
-        case let .share(urls):
+        case let .share(urls, revealInDownloads):
             if ordinaryOutgoingCount >= 8 { _ = try await releaseDeliveredSources() }
             guard ordinaryOutgoingCount < 8 else { throw TransferError.announcementLimit }
             let manifest: TransferManifest
@@ -672,7 +682,7 @@ public final class TransferConnection {
                 manifest = try await library.source.prepare(urls, chunkBytes: manifestChunkBytes)
             }
             try live(); onOutgoing(try await library.source.list())
-            try await sendOffer(manifest)
+            try await sendOffer(manifest, revealInDownloads: revealInDownloads)
         case let .announce(id):
             guard let manifest = try await library.source.list().first(where: { $0.transferID == id }) else { throw TransferError.missingTransfer }
             try await sendOffer(manifest)
@@ -777,6 +787,7 @@ public final class TransferConnection {
             }
         case .revoke:
             for index in items.indices {
+                items[index].revealInDownloads = false
                 if items[index].isDrag && items[index].awaitingAutomaticDownload { items[index].failure = "本机已关闭文件接收" }
                 items[index].awaitingAutomaticDownload = false
             }
@@ -826,13 +837,13 @@ public final class TransferConnection {
         }
     }
     private var ordinaryOutgoingCount: Int { outgoing.count - outgoingClipboard.count - outgoingDrag.count }
-    private func sendOffer(_ manifest: TransferManifest) async throws {
+    private func sendOffer(_ manifest: TransferManifest, revealInDownloads: Bool = false) async throws {
         let id = manifest.transferID
         guard outgoing[id] != nil || ordinaryOutgoingCount < 8 else { throw TransferError.announcementLimit }
         try live()
         outgoing[id] = manifest
         updateOutgoingStatus(.awaitingReceipt, for: id)
-        do { try await control(.offer(manifest)) }
+        do { try await control(revealInDownloads ? .revealOffer(manifest) : .offer(manifest)) }
         catch {
             outgoing.removeValue(forKey: id)
             outgoingStatus.removeValue(forKey: id); onOutgoingStatus(outgoingStatus)
@@ -875,8 +886,9 @@ public final class TransferConnection {
             guard shelfActive, let entry = items.first(where: { $0.shelfItem == item }) else { return }
             try await removeShelfEntry(entry)
             if shelfActive { onShelfEvent(.withdrawn(item)) }
-        case let .offer(manifest), let .clipboardOffer(manifest):
+        case let .offer(manifest), let .revealOffer(manifest), let .clipboardOffer(manifest):
             let fromClipboard = if case .clipboardOffer = message { true } else { false }
+            let reveal = if case .revealOffer = message { true } else { false }
             let id = manifest.transferID
             let index = items.firstIndex(where: { $0.id == id })
             if let index, items[index].shelfItem != nil || items[index].isDrag { return }
@@ -892,8 +904,10 @@ public final class TransferConnection {
                     items[index].isClipboard = fromClipboard
                     let completed = fromClipboard ? items[index].progress?.phase == .verified : items[index].progress?.savedToDownloads == true
                     status = completed ? .complete : .accepted
+                    if receiving?.transfer != id { items[index].revealInDownloads = reveal && !completed }
                 } else {
-                    items.append(IncomingTransfer(manifest: manifest, isOffered: true, isClipboard: fromClipboard))
+                    items.append(IncomingTransfer(manifest: manifest, isOffered: true, isClipboard: fromClipboard,
+                                                  revealInDownloads: reveal))
                     status = .accepted
                 }
             }
@@ -964,6 +978,7 @@ public final class TransferConnection {
             guard items[index].shelfItem == nil else { return }
             guard items[index].manifest.sha256 == hash else { throw TransferError.bindingMismatch }
             guard items[index].isOffered else { return }
+            items[index].revealInDownloads = false
             if receiving?.transfer == id { try await cancelReceiving(reason: "发送方取消了任务") }
             if let progress = items[index].progress {
                 items[index].isOffered = false
@@ -1189,8 +1204,12 @@ public final class TransferConnection {
             await onVerifiedClipboardFiles(manifest)
             items[index].clipboardHistoryProcessed = true
         } else {
+            let roots: [URL]
             do {
-                items[index].progress = try await library.receiver.saveToDownloads(transferID: manifest.transferID, source: main.peer, manifestHash: manifest.sha256, directory: items[index].destination ?? downloadsDirectory)
+                let batch = try await library.receiver.saveDownloadBatch(transferID: manifest.transferID, source: main.peer,
+                    manifestHash: manifest.sha256, directory: items[index].destination ?? downloadsDirectory)
+                items[index].progress = batch.status
+                roots = batch.newRoots
             } catch {
                 DFLog.warning("transfer", "save failed transfer=\(DFLog.tag(manifest.transferID.uuidString)) reason=\(Self.failureCode(error))")
                 if let dragID = items[index].dragID {
@@ -1202,6 +1221,12 @@ public final class TransferConnection {
                 return
             }
             try receiveLive(generation)
+            if items[index].revealInDownloads {
+                items[index].revealInDownloads = false
+                if items[index].isOffered, !items[index].isDrag, items[index].destination == nil, !roots.isEmpty {
+                    onRevealDownloads(roots)
+                }
+            }
         }
         DFLog.info("transfer", "download complete transfer=\(DFLog.tag(manifest.transferID.uuidString))")
         try await control(.receipt(transferID: manifest.transferID, manifestHash: manifest.sha256, status: .complete))

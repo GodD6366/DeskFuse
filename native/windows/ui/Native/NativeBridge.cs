@@ -440,6 +440,8 @@ public sealed class NativeBridge : IDisposable
     private static extern void dfw_send_explorer_files(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string paths,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string peer);
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dfw_take_download_reveal(IntPtr handle);
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_set_clipboard_files_enabled(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string peer, int enabled);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
@@ -478,6 +480,15 @@ public sealed class NativeBridge : IDisposable
     {
         if (_handle != IntPtr.Zero && paths.Length > 0 && !string.IsNullOrEmpty(peer))
             dfw_send_explorer_files(_handle, JsonSerializer.Serialize(paths), peer);
+    }
+
+    internal string[]? TakeDownloadReveal()
+    {
+        if (_handle == IntPtr.Zero) return null;
+        var json = TakeString(dfw_take_download_reveal(_handle));
+        if (json.Length == 0) return null;
+        try { return JsonSerializer.Deserialize<string[]>(json); }
+        catch (JsonException) { return null; }
     }
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]

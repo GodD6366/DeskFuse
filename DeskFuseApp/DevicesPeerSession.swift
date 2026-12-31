@@ -1495,6 +1495,15 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             }
             try? files.setReceiveAllowed(true)
             receiveFiles = files.receiveAllowed
+            files.onRevealDownloads = { [weak self, weak files] roots in
+                guard let self, let files, self.transfer === files, files.receiveAllowed,
+                      self.main?.downloadRevealAvailable == true,
+                      let runtime = self.runtime, runtime.isReady, !runtime.ephemeral,
+                      runtime.preferences.isFeatureEnabled(.files),
+                      self.coordinator?.connectionBlocks.isEmpty == true,
+                      self.coordinator?.peers.contains(where: { $0.deviceID == self.id }) == true else { return }
+                NSWorkspace.shared.activateFileViewerSelecting(roots)
+            }
             files.onUpdate = { [weak self, weak files] items in
                 guard let self, self.transfer === files else { return }; self.transferItems = items
             }
@@ -1869,11 +1878,15 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     func sendFiles(_ urls: [URL]) async throws {
+        try await sendFiles(urls, revealInDownloads: false)
+    }
+
+    func sendFiles(_ urls: [URL], revealInDownloads: Bool) async throws {
         guard filesAvailable, let files = transfer else { throw TransferError.closed }
         guard !transferBusy else { throw TransferError.inUse }
         transferBusy = true; transferError = nil
         defer { transferBusy = false }
-        try await files.share(urls)
+        try await files.share(urls, revealInDownloads: revealInDownloads && main?.downloadRevealAvailable == true)
         guard transfer === files else { throw TransferError.closed }
         transferStatus = "已发送文件任务"
     }

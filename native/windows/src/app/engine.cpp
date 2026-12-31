@@ -149,6 +149,7 @@ Bytes screenActionFrame(const Binding& binding, ScreenAction kind, const Uuid& r
 }
 
 const ControlHelloExtension fileDragHello{0x4644, {2}};
+const ControlHelloExtension downloadRevealHello{0x5246, {1}};
 const ControlHelloExtension layoutPreviewHello{0x4C50, {1}};
 constexpr std::uint64_t projectionIntervalMs = 50;
 constexpr std::uint64_t projectionTimeoutMs = 1800;
@@ -182,6 +183,7 @@ std::uint32_t negotiatedCapabilities(const ControlHello& hello) {
 
 void appendPlatformExtensions(ControlHello& hello, Platform& platform) {
     hello.extensions.push_back(fileDragHello);
+    hello.extensions.push_back(downloadRevealHello);
     hello.extensions.push_back(layoutPreviewHello);
     hello.extensions.push_back(concealedHello);
     hello.extensions.push_back(trendHello);
@@ -496,6 +498,12 @@ struct Engine::Link {
     bool groupPauseAvailable = false;
     bool fileDragNegotiated = false;
     bool transferAvailable = false;
+    bool revealNegotiated = false;
+    void negotiateTransfer(const ControlHello& hello, std::uint32_t capabilities) {
+        transferAvailable = (capabilities & transferCapabilities) == transferCapabilities;
+        revealNegotiated = transferAvailable &&
+            std::find(hello.extensions.begin(), hello.extensions.end(), downloadRevealHello) != hello.extensions.end();
+    }
     std::uint64_t lastInputPresenceAt = 0;
     std::optional<std::string> sharedDeskSsid;
     bool screenLinkAvailable = false;
@@ -594,6 +602,17 @@ Engine::Engine(Platform& platform, std::string dataDirectory)
           .reserveBulk = [this](std::size_t size) { return reserveBulk(size); },
           .log = [this](const std::string& message, const char* level, const char* category) {
               appendLog(message, level, category);
+          },
+          .revealDownloads = [this](const Binding& binding, std::vector<std::filesystem::path> paths) {
+              if (!supportsTransfer() || !mainLink_->revealNegotiated || mainBinding_ != binding ||
+                  !config_.trusted || !trustStore_.findTrusted(config_.peer) || sessionLocked_ ||
+                  !platform_.inputDesktopAvailable() || paths.empty()) return;
+              const auto downloads = platform_.downloadsDirectory();
+              for (const auto& path : paths)
+                  if (!path.is_absolute() || path.parent_path() != downloads) return;
+              std::lock_guard lock(revealMutex_);
+              if (downloadReveals_.size() >= 8) downloadReveals_.pop_front();
+              downloadReveals_.emplace_back(nowMs() + 15000, std::move(paths));
           },
       }), transfer_(transferCallbacks_), clipboardFiles_(transferCallbacks_),
       dragFiles_(dragCallbacks()), shelf_(transferCallbacks_, toPath(directory_) / "Shelf") {
@@ -731,6 +750,16 @@ std::string Engine::historyJson() const {
 std::string Engine::historyItemText(const std::string& itemId) const {
     std::lock_guard lock(historyMutex_);
     return history_.loadText(itemId);
+}
+
+std::vector<std::filesystem::path> Engine::takeDownloadReveal() {
+    std::lock_guard lock(revealMutex_);
+    const auto now = nowMs();
+    while (!downloadReveals_.empty() && downloadReveals_.front().first <= now) downloadReveals_.pop_front();
+    if (downloadReveals_.empty()) return {};
+    auto paths = std::move(downloadReveals_.front().second);
+    downloadReveals_.pop_front();
+    return paths;
 }
 
 std::deque<Bytes> Engine::takeRemoteData(std::uint64_t& disconnects) {
@@ -1510,7 +1539,8 @@ void Engine::handleCommand(const EngineCommand& command) {
                         for (const auto& item : command.itemIds) paths->push_back(toPath(item));
                         sources = std::move(paths);
                     }
-                    if (transfer_.sendMany(*sources)) {
+                    const bool fromExplorer = command.kind == EngineCommand::Kind::sendExplorerFiles;
+                    if (transfer_.sendMany(*sources, false, {}, fromExplorer)) {
                         manualOffer_ = transfer_.snapshot().offerId;
                         manualRecipient_ = command.itemId;
                         manualSources_ = std::move(sources);
@@ -1870,6 +1900,10 @@ void Engine::handleCommand(const EngineCommand& command) {
             if (sessionLocked_ == command.enabled) break;
             sessionLocked_ = command.enabled;
             if (sessionLocked_) {
+                {
+                    std::lock_guard lock(revealMutex_);
+                    downloadReveals_.clear();
+                }
                 endFileDrag(1);
                 stopControlMac(true, "session-locked");
                 if (lease_) revokeLease(3);
@@ -3425,7 +3459,7 @@ void Engine::receiveMeshOffer(MeshPeerSession& session, Link& link, Bytes payloa
     const auto* sender = trustStore_.findTrusted(session.peerId);
     if (!sender) return;
     try {
-        auto offer = FileTransfer::inspectOffer(std::move(payload));
+        auto offer = FileTransfer::inspectOffer(std::move(payload), link.revealNegotiated);
         if (!offer) return;
         if (meshOffer_ && meshOffer_->peer == session.peerId && meshOffer_->binding == session.binding &&
             meshOffer_->offer.withdraw == offer->withdraw) return;
@@ -4094,7 +4128,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
             std::find(hello.extensions.begin(), hello.extensions.end(), trendHello) != hello.extensions.end();
         const auto capabilities = negotiatedCapabilities(hello);
         link.fileDragNegotiated = supportsFileDrag(hello);
-        link.transferAvailable = (capabilities & transferCapabilities) == transferCapabilities;
+        link.negotiateTransfer(hello, capabilities);
         link.layoutPreviewAvailable =
             std::find(hello.extensions.begin(), hello.extensions.end(), layoutPreviewHello) != hello.extensions.end();
         link.groupPauseAvailable = (hello.capabilities & capInput) && (hello.capabilities & capInputEnvironment) &&
@@ -4281,7 +4315,7 @@ void Engine::activateMain() {
         saveConfig();
     }
     if (supportsTransfer()) {
-        transfer_.connect(mainBinding_);
+        transfer_.connect(mainBinding_, mainLink_->revealNegotiated);
         clipboardFiles_.connect(mainBinding_);
         dragFiles_.connect(mainBinding_);
         announceClipboardFiles();
@@ -8769,7 +8803,7 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
             std::find(hello.extensions.begin(), hello.extensions.end(), trendHello) != hello.extensions.end();
         const auto capabilities = negotiatedCapabilities(hello);
         link.fileDragNegotiated = supportsFileDrag(hello);
-        link.transferAvailable = (capabilities & transferCapabilities) == transferCapabilities;
+        link.negotiateTransfer(hello, capabilities);
         link.layoutPreviewAvailable =
             std::find(hello.extensions.begin(), hello.extensions.end(), layoutPreviewHello) != hello.extensions.end();
         link.groupPauseAvailable = (hello.capabilities & capInput) && (hello.capabilities & capInputEnvironment) &&
@@ -8880,7 +8914,8 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
             if (session.active && (session.capabilities & capClipboardFiles) && envelope.payload.size() == 10 &&
                 std::memcmp(envelope.payload.data(), "DF2XFER1", 8) == 0 && envelope.payload[8] == 5 && envelope.payload[9] <= 1)
                 session.peerClipboardFiles = envelope.payload[9] != 0;
-            if (envelope.payload.size() >= 9 && (envelope.payload[8] == 1 || envelope.payload[8] == 3))
+            if (envelope.payload.size() >= 9 &&
+                (FileTransfer::isOfferTag(envelope.payload[8], link.revealNegotiated) || envelope.payload[8] == 3))
                 receiveMeshOffer(session, link, std::move(envelope.payload));
             break;
         case 16: {
@@ -9235,7 +9270,7 @@ bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
         meshSessions_.erase(it);
         if (mainActive_) {
             if (supportsTransfer()) {
-                transfer_.connect(mainBinding_);
+                transfer_.connect(mainBinding_, mainLink_->revealNegotiated);
                 clipboardFiles_.connect(mainBinding_);
                 dragFiles_.connect(mainBinding_);
                 announceClipboardFiles();

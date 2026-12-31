@@ -67,7 +67,7 @@ public sealed partial class MainWindow : Window, IAppShell
     private bool _shelfEnabled;
     private bool? _pendingShelfEnabled;
     private TrayIconController? _trayIcon;
-    private bool _allowRealClose;
+    private volatile bool _allowRealClose;
 
     private NavPage _currentPage = NavPage.Clipboard;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _retentionTimer;
@@ -409,6 +409,7 @@ public sealed partial class MainWindow : Window, IAppShell
         if (_observingSession && msg == WmWtsSessionChange && wParam.ToInt32() is WtsSessionLock or WtsSessionUnlock)
         {
             bool locked = wParam.ToInt32() == WtsSessionLock;
+            _sessionLocked = locked;
             if (locked) CancelLayoutEdit();
             _layoutProjection?.SessionLocked(locked);
             _pointerTrail?.SessionLocked(locked);
@@ -626,6 +627,7 @@ public sealed partial class MainWindow : Window, IAppShell
 
     private void PollEngine(bool force = false)
     {
+        PollDownloadReveal();
         if (!_observingClipboard) _explorer?.RefreshClipboard(CurrentState, _shelfEnabled);
         var rev = _engine.GetStateRevision();
         if (!force && rev != 0 && rev == _lastStateRevision) return;

@@ -27,6 +27,8 @@ struct FileTransferCallbacks {
     std::function<bool(const Bytes&)> sendBulk;       // 入队一条 Bulk 文件消息；队列满返回 false
     std::function<bool(std::size_t)> reserveBulk;     // 为一条分块消息预留队列空间与限速额度（成功即扣费）
     std::function<void(const std::string&, const char*, const char*)> log;
+    // Final local roots only, once the entire accepted download has been published.
+    std::function<void(const Binding&, std::vector<std::filesystem::path>)> revealDownloads{};
 };
 
 enum class FileTransferPhase {
@@ -57,13 +59,17 @@ class FileTransfer {
   public:
     explicit FileTransfer(FileTransferCallbacks callbacks);
     ~FileTransfer();
-    void connect(Binding binding);
+    void connect(Binding binding, bool revealNegotiated = false);
     void disconnect();
     // 成功表示已接受准备任务，文件枚举或校验失败由后续 tick 更新到快照。
     bool send(std::filesystem::path source, std::optional<Uuid> shelfItem = {});
     bool sendMany(const std::vector<std::filesystem::path>& paths, bool clipboard = false,
-                  std::optional<Uuid> shelfItem = {});
-    static std::optional<PendingFileOffer> inspectOffer(Bytes data);
+                  std::optional<Uuid> shelfItem = {}, bool fromExplorer = false);
+    static constexpr std::uint8_t revealOfferTag = 16;
+    static bool isOfferTag(std::uint8_t tag, bool revealNegotiated) {
+        return tag == 1 || (tag == revealOfferTag && revealNegotiated);
+    }
+    static std::optional<PendingFileOffer> inspectOffer(Bytes data, bool revealNegotiated = false);
     bool ownsBulk(const Bytes& payload) const;
     bool ownsStream(std::uint32_t stream) const;
     void cancel();
