@@ -113,6 +113,7 @@ final class AppRuntime: ObservableObject {
     private var automationWarnings: [String] = []
     private(set) var manualWorkflowRunActive = false
     let fileShelf = FileShelfController()
+    private let finderMenu = FinderMenuController()
     lazy var lanWeb = LanWebSharingModel(runtime: self)
     lazy var aiIntegration = AIIntegrationModel(runtime: self)
     // Creating the model also creates a persistent key in the active directory.
@@ -220,6 +221,7 @@ final class AppRuntime: ObservableObject {
                 if !stopping { monitorOwnership(); startHistoryMaintenance(); scheduleAutomaticOCR() }
                 if !stopping, !ephemeral {
                     if loaded.fileShelfAvailable { fileShelf.start(runtime: self) }
+                    finderMenu.start(runtime: self)
                     devicesModel().mouseProfilesModel.setFeatureAllowsMapping(loaded.isFeatureEnabled(.mouse))
                     await devicesModel().start()
                 }
@@ -1175,6 +1177,7 @@ final class AppRuntime: ObservableObject {
     }
     func close() async throws {
         stopping = true
+        finderMenu.stop()
         fileShelf.stop()
         // Restore hardware mouse button diversion first so an update timeout or
         // slow network/OCR teardown never leaves physical buttons diverted.
@@ -1226,6 +1229,7 @@ final class AppRuntime: ObservableObject {
         } catch {
             stopping = false
             remoteClipboardPaste.resumeAfterCancelledQuit()
+            if !ephemeral, isReady { finderMenu.start(runtime: self) }
             // Device resources have already closed. A cancelled quit may open
             // a fresh Devices model instead of reusing its terminal owner.
             devices = nil

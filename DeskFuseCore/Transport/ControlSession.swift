@@ -48,6 +48,8 @@ public struct ControlSession: Sendable {
     static let layoutPreviewHello = ControlHelloExtension(type: 0x4C50, value: Data([1]))
     private static let layoutPreviewRequirements: ControlCapabilities = [.input, .screenLayoutSync]
     private(set) var layoutPreviewNegotiated = false
+    static let openFileHello = ControlHelloExtension(type: 0x4F46, value: Data([1]))
+    private(set) var openFileNegotiated = false
     static let fileDragHello = ControlHelloExtension(type: 0x4644, value: Data([2]))
     static let concealedHello = ControlHelloExtension(type: 0x4343, value: Data([1]))
     private(set) var fileDragNegotiated = false
@@ -146,6 +148,7 @@ public struct ControlSession: Sendable {
                     remote.capabilities.contains(.input) && remote.extensions.contains(PeerScreenAction.hello)
                 binding = remote.binding
                 negotiated = options.capabilities.intersection(remote.capabilities)
+                openFileNegotiated = negotiated.contains([.transfer, .bulk]) && remote.extensions.contains(Self.openFileHello)
                 layoutPreviewNegotiated = negotiated.contains(Self.layoutPreviewRequirements) &&
                     remote.extensions.contains(Self.layoutPreviewHello)
                 fileDragNegotiated = negotiated.contains(.fileDragRequirements) &&
@@ -210,6 +213,7 @@ public struct ControlSession: Sendable {
                 if message.requiresSharedShelfSync, !negotiated.contains(.sharedShelfSync) { throw ControlProtocolError.unsupportedCapability }
                 if message.requiresClipboardFiles, !negotiated.contains([.clipboard, .clipboardFiles]) { throw ControlProtocolError.unsupportedCapability }
                 if message.requiresFileDrag, !fileDragNegotiated { throw ControlProtocolError.unsupportedCapability }
+                if case .openOffer = message, !openFileNegotiated { throw ControlProtocolError.unsupportedCapability }
                 return ControlEffects(transfer: message)
             case let .mouseProfile(remote, message):
                 try validateInputBinding(remote)
@@ -399,6 +403,7 @@ public struct ControlSession: Sendable {
         if message.requiresSharedShelfSync, !negotiated.contains(.sharedShelfSync) { throw ControlProtocolError.unsupportedCapability }
         if message.requiresClipboardFiles, !negotiated.contains([.clipboard, .clipboardFiles]) { throw ControlProtocolError.unsupportedCapability }
         if message.requiresFileDrag, !fileDragNegotiated { throw ControlProtocolError.unsupportedCapability }
+        if case .openOffer = message, !openFileNegotiated { throw ControlProtocolError.unsupportedCapability }
         guard try message.encoded().count <= sendMaximum - 25 else { throw ControlProtocolError.tooLarge }
         return .transfer(binding, message)
     }
@@ -523,6 +528,7 @@ public struct ControlSession: Sendable {
         if options.capabilities.contains(.fileDragRequirements) { extensions.append(Self.fileDragHello) }
         if options.capabilities.contains(.clipboardConcealed) { extensions.append(Self.concealedHello) }
         if options.capabilities.contains(Self.layoutPreviewRequirements) { extensions.append(Self.layoutPreviewHello) }
+        if options.capabilities.contains([.transfer, .bulk]) { extensions.append(Self.openFileHello) }
         return ControlHello(device: local, initiator: initiator, binding: binding, capabilities: options.capabilities,
                             required: options.required, receiveMaximum: options.receiveMaximum, extensions: extensions)
     }

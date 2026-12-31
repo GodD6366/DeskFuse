@@ -156,5 +156,8 @@ Section "Uninstall"
   StrCmp $0 '"$INSTDIR\${APP_EXE}"' 0 +2
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "DeskFuse"
   DeleteRegValue HKCU "Software\DeskFuse" "InstallDir"
+  DeleteRegKey HKCU "Software\Classes\*\shell\DeskFuse"
+  DeleteRegKey HKCU "Software\Classes\Directory\shell\DeskFuse"
+  DeleteRegKey HKCU "Software\Classes\Directory\Background\shell\DeskFuse"
   ; %APPDATA%\DeskFuse (history, pairing, logs) is intentionally kept.
 SectionEnd

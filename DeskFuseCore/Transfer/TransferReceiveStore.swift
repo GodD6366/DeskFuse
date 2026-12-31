@@ -259,11 +259,12 @@ public actor TransferReceiveStore {
         let roots = job.manifest.entries.filter { !$0.path.contains("/") }.map { url.appendingPathComponent($0.path, isDirectory: $0.kind == .directory) }
         return TransferMaterialization(transferID: transferID, protection: token, roots: roots)
     }
-    public func deliver(transferID: UUID, source: DeviceID, manifestHash: Data, to destination: TransferDeliveryTarget) throws {
+    @discardableResult
+    public func deliver(transferID: UUID, source: DeviceID, manifestHash: Data, to destination: TransferDeliveryTarget) throws -> DeliveredTransferFile? {
         let job = try authorized(transferID, source: source, hash: manifestHash)
         guard job.status.phase == .verified else { throw TransferError.integrityFailure }
         let tree = job.materialized ? try job.directory.child("files") : nil
-        try TransferDelivery.write(job.manifest, to: destination) { index, components in
+        return try TransferDelivery.write(job.manifest, to: destination) { index, components in
             if let tree, let name = components.last {
                 return try Self.directory(in: tree, components: Array(components.dropLast())).openFile(name)
             }
@@ -272,14 +273,20 @@ public actor TransferReceiveStore {
     }
 
     public func saveToDownloads(transferID: UUID, source: DeviceID, manifestHash: Data, directory: URL) throws -> TransferReceiveStatus {
+        try saveWithReceipt(transferID: transferID, source: source, manifestHash: manifestHash, directory: directory).status
+    }
+
+    public func saveWithReceipt(transferID: UUID, source: DeviceID, manifestHash: Data, directory: URL) throws
+        -> (status: TransferReceiveStatus, file: DeliveredTransferFile?) {
         let job = try authorized(transferID, source: source, hash: manifestHash)
+        var file: DeliveredTransferFile?
         if !job.savedToDownloads {
             let target = try TransferDeliveryTarget(directory, for: job.manifest)
-            try deliver(transferID: transferID, source: source, manifestHash: manifestHash, to: target)
+            file = try deliver(transferID: transferID, source: source, manifestHash: manifestHash, to: target)
             try job.directory.atomicWrite("downloads.saved", data: Data())
             job.savedToDownloads = true
         }
-        return job.status
+        return (job.status, file)
     }
 
     /// Startup-only reconciliation after reading this app's current file marker.

@@ -32,6 +32,8 @@ public interface IAppShell
 
     void Navigate(NavPage page);
     void SetFileShelfEnabled(bool enabled);
+    bool PasteAsFileEnabled { get; }
+    void SetPasteAsFileEnabled(bool enabled);
     void NavigateSettings(SettingsTab tab);
     void ShowSupportLinks(FrameworkElement anchor);
     void ShowToast(string message);

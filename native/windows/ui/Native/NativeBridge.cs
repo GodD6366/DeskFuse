@@ -437,6 +437,11 @@ public sealed class NativeBridge : IDisposable
     private static extern void dfw_send_files_to(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string paths,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string peer);
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_send_shell_files(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string paths,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string peer, int openAfter);
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dfw_take_open_file(IntPtr handle);
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_set_clipboard_files_enabled(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string peer, int enabled);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
@@ -471,6 +476,14 @@ public sealed class NativeBridge : IDisposable
             dfw_send_files_to(_handle, JsonSerializer.Serialize(paths), expectedPeerKey);
     }
 
+    internal void SendShellFiles(string[] paths, string peer, bool openAfter)
+    {
+        if (_handle != IntPtr.Zero && paths.Length > 0 && (!openAfter || paths.Length == 1))
+            dfw_send_shell_files(_handle, JsonSerializer.Serialize(paths), peer, openAfter ? 1 : 0);
+    }
+
+    internal string TakeOpenFile() => _handle == IntPtr.Zero ? "" : TakeString(dfw_take_open_file(_handle));
+
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_set_clipboard_direction(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string peer, int sending, int receiving);
 
@@ -494,13 +507,13 @@ public sealed class NativeBridge : IDisposable
     public void AcceptFileToDownloads(string offerId)
     {
         if (_handle == IntPtr.Zero || string.IsNullOrEmpty(offerId)) return;
-        var current = GetState().Transfer;
-        if (current.Phase == "offered" && current.OfferId == offerId) dfw_accept_file_to_downloads(_handle);
+        dfw_respond_to_file_offer(_handle, offerId, 1);
     }
 
-    public void DeclineFile()
+    public void DeclineFile(string offerId)
     {
-        if (_handle != IntPtr.Zero) dfw_decline_file(_handle);
+        if (_handle == IntPtr.Zero || string.IsNullOrEmpty(offerId)) return;
+        dfw_respond_to_file_offer(_handle, offerId, 0);
     }
 
     public void CopyHistoryItem(string itemId)
@@ -823,10 +836,7 @@ public sealed class NativeBridge : IDisposable
     private static extern void dfw_send_file(IntPtr handle, IntPtr sourcePathUtf8);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    private static extern void dfw_accept_file_to_downloads(IntPtr handle);
-
-    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    private static extern void dfw_decline_file(IntPtr handle);
+    private static extern void dfw_respond_to_file_offer(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string offerId, int accept);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_copy_history_item(IntPtr handle, IntPtr itemId);

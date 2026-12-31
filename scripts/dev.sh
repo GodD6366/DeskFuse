@@ -36,7 +36,7 @@ WATCH_PATHS=(
   Package.swift
   COpus CSQLite CAudioRing
   DeskFuseCore DeskFuseAppSupport DeskFuseOCR DeskFuseOCRWorker DeskFuseClipboardWorker
-  DeskFuseApp DeskFuseHIDRecoveryHelper DeskFuseUpdateHelper DeskFuseRemoteAppDock
+  DeskFuseApp DeskFuseFinder DeskFuseHIDRecoveryHelper DeskFuseUpdateHelper DeskFuseRemoteAppDock
   AudioBroker AudioDriver resources config
 )
 POLL_INTERVAL="${DESKFUSE_DEV_POLL_INTERVAL:-1}"

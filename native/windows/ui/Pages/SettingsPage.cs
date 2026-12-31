@@ -678,6 +678,13 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
 
     private void BuildFiles()
     {
+        var paste = MakeSwitch(_shell.PasteAsFileEnabled, _shell.SetPasteAsFileEnabled);
+        AutomationProperties.SetName(paste, "粘贴为文件");
+        GeneralSection(GeneralGroup.Files, "资源管理器右键菜单",
+            MakeSettingRow("粘贴为文件", "在文件夹中右键选择 DeskFuse，将剪贴板内容保存到这里。Windows 11 可在“显示更多选项”中找到。",
+                paste, keywords: "右键 菜单 图片 另存为"),
+            MakeSettingRow("发送到其他电脑", "右键选中的文件或文件夹，展开 DeskFuse 后选择在线电脑。接收方确认后可打开支持的文件。",
+                OpenPage("查看传输", NavPage.Files), keywords: "右键 在其他电脑打开"));
         GeneralSection(GeneralGroup.Files, "跨设备传递",
             MakeSettingRow("文件直拖", "在键鼠共享中对齐两台电脑的屏幕边缘。双方支持直拖时，可按住文件拖过边缘。",
                 OpenPage("查看屏幕排布", NavPage.Input), keywords: "跨屏拖放 跨屏拖动 跨屏拖拽 文件拖拽 文件拖动 文件拖放"),
@@ -687,7 +694,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         AutomationProperties.SetName(shelfToggle, "文件暂存抽屉");
         AutomationProperties.SetAutomationId(shelfToggle, "FileShelfEnabled");
         GeneralSection(GeneralGroup.Files, "文件暂存",
-            MakeSettingRow("文件暂存抽屉", "开启后，拖住文件或文件夹快速左右晃动 3 个来回即可打开。关闭后仍可直接跨屏拖放。",
+            MakeSettingRow("文件暂存抽屉", "开启后可通过右键菜单添加到暂存区，或拖住文件快速左右晃动 3 个来回。关闭后仍可直接跨屏拖放。",
                 shelfToggle, keywords: "常用工具 暂存区 文件暂存区 拖动 鼠标"));
     }
 

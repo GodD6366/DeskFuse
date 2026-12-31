@@ -178,6 +178,7 @@ public sealed partial class MainWindow
                     cap.TryGetUInt32(out var capacity) && capacity is 256 or 512 or 1024 or 2048 or 4096)
                     HistoryCapacityMiB = capacity;
                 ImageOcrEnabled = root.TryGetProperty("imageOcr", out var ocr) && ocr.ValueKind == JsonValueKind.True;
+                PasteAsFileEnabled = !root.TryGetProperty("pasteAsFile", out var paste) || paste.ValueKind != JsonValueKind.False;
                 if (root.TryGetProperty("historyHotkeyEnabled", out var enabled) && enabled.ValueKind is JsonValueKind.True or JsonValueKind.False)
                     _historyHotkeyEnabled = enabled.GetBoolean();
                 if (root.TryGetProperty("historyModifiers", out var mods) && mods.ValueKind == JsonValueKind.Number && mods.TryGetUInt32(out var modifiers) &&
@@ -231,6 +232,7 @@ public sealed partial class MainWindow
                 pointerTrailMode = PointerTrailMode,
                 pointerTrailDurationMs = PointerTrailDurationMs,
                 historyHotkeyEnabled = _historyHotkeyEnabled,
+                pasteAsFile = PasteAsFileEnabled,
                 historyModifiers = _historyModifiers,
                 historyKey = (uint)_historyKey,
                 historyDays = HistoryDays,

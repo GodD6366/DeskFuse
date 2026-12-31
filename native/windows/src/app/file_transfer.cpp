@@ -70,6 +70,14 @@ struct File {
     std::uint64_t size = 0, chunk = transferChunkSmall;
     std::size_t roots = 0;
 
+    FileTransferSnapshot offered(bool openAfter) const {
+        // A recycled wire id must not turn acceptance of an ordinary download
+        // into consent to open another document. Keep the wire id in File.
+        return {.phase = FileTransferPhase::offered, .offerId = openAfter ? randomUuid() : id,
+                .filename = roots == 1 ? entries.front().name : std::to_string(roots) + " 个项目",
+                .totalBytes = size, .openAfter = openAfter};
+    }
+
     void validate() {
         if (entries.empty() || entries.size() > 4096) throw WireError("文件项目数超限");
         std::ranges::sort(entries, {}, &Entry::name);
@@ -156,6 +164,7 @@ std::optional<File> readOffer(const Bytes& data, File& identity) {
             (kind == 2 && (!content || content->size() != 32))) return {};
         file.entries.push_back({name, kind == 1, static_cast<std::uint64_t>(size), content.value_or(Bytes{})});
     }
+    if (data[8] == 15 && (file.entries.size() != 1 || file.entries.front().directory)) return {};
     try { file.validate(); } catch (const WireError&) { return {}; }
     return file.canonical() == file.hash ? std::optional(std::move(file)) : std::nullopt;
 }
@@ -271,6 +280,7 @@ struct FileTransfer::Impl {
             if (GetFileAttributesW(path.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) throw WireError("不支持链接文件");
 #endif
             const bool directory = is_directory(type);
+            if (state.openAfter && !is_regular_file(type)) throw WireError("只能请求打开单个普通文件");
             if (root || !is_regular_file(type) || path.filename() != ".DS_Store") {
                 if ((!is_regular_file(type) && !directory) || file->entries.size() >= 4096)
                     throw WireError("只支持普通文件和最多 4096 项的文件夹");
@@ -460,7 +470,13 @@ struct FileTransfer::Impl {
                 state.savedPath = destination;
             }
             callbacks.sendControl(file->control(2, 4));
-            end(FileTransferPhase::completed); return;
+            const bool notifyOpen = downloads && state.openAfter && callbacks.onOpenFile && binding;
+            end(FileTransferPhase::completed);
+            if (notifyOpen) {
+                try { callbacks.onOpenFile(*binding, state.savedPath); }
+                catch (const std::exception&) { report("open-unavailable", "WARN"); }
+            }
+            return;
         }
         output.clear(); output.open(stagingPath(fileIndex), std::ios::binary | std::ios::trunc);
         if (!output) throw WireError("无法写入接收文件");
@@ -605,15 +621,16 @@ bool FileTransfer::send(std::filesystem::path path, std::optional<Uuid> shelfIte
 }
 
 bool FileTransfer::sendMany(const std::vector<std::filesystem::path>& paths, bool clipboard,
-                            std::optional<Uuid> shelfItem) {
+                            std::optional<Uuid> shelfItem, bool openAfter) {
     auto& job = *impl_;
     if (!job.binding || job.file || paths.empty() || paths.size() > 4096) return false;
+    if (openAfter && (paths.size() != 1 || clipboard || shelfItem)) return false;
     try {
         const auto utf8 = paths.front().filename().u8string();
         std::string name(utf8.begin(), utf8.end());
         if (paths.size() > 1) name = std::to_string(paths.size()) + " 个项目";
         job.clipboard = clipboard;
-        job.state = {.phase = FileTransferPhase::preparing, .outgoing = true, .filename = name};
+        job.state = {.phase = FileTransferPhase::preparing, .outgoing = true, .filename = name, .openAfter = openAfter};
         job.linkMode = job.linkNegotiated();
         File manifest; manifest.id = randomUuid();
         manifest.chunk = job.linkMode && job.callbacks.largeChunks && job.callbacks.largeChunks() ? transferChunkLarge : transferChunkSmall;
@@ -653,6 +670,7 @@ bool FileTransfer::receive(std::filesystem::path path, bool downloads) {
         }
         job.output.rdbuf()->pubsetbuf(job.outputBuf.data(), static_cast<std::streamsize>(job.outputBuf.size()));
         if (!job.callbacks.sendControl(job.file->control(2, 1))) throw WireError("已断开连接");
+        job.state.offerId = job.file->id;
         job.state.error.clear(); job.state.phase = FileTransferPhase::receiving; job.activity = nowMs();
         job.report("accepted");
         job.nextFile();
@@ -667,13 +685,22 @@ bool FileTransfer::decline() {
     job.end(FileTransferPhase::declined); return true;
 }
 
+std::optional<PendingFileOffer> FileTransfer::inspectOffer(Bytes data, bool allowOpen) {
+    if (!matches(data, controlMagic) || data.size() > transferMaximumBody ||
+        (data[8] != 1 && !(allowOpen && data[8] == 15))) return {};
+    File identity;
+    const auto file = readOffer(data, identity);
+    if (!file) return {};
+    return PendingFileOffer{file->offered(data[8] == 15), std::move(data), file->control(3), file->control(2, 2)};
+}
+
 void FileTransfer::onControl(Bytes data, bool singleRootOnly,
-                             const std::map<std::string, bool>* expectedRoots) {
+                             const std::map<std::string, bool>* expectedRoots, bool allowOpen) {
     auto& job = *impl_;
-    if (!job.binding || !matches(data, controlMagic)) return;
+    if (!job.binding || !matches(data, controlMagic) || data.size() > transferMaximumBody) return;
     try {
         const auto tag = data[8];
-        if (tag == 1) {
+        if (tag == 1 || (tag == 15 && allowOpen)) {
             File identity;
             auto file = readOffer(data, identity);
             if (file && singleRootOnly && file->roots != 1) file.reset();
@@ -689,8 +716,7 @@ void FileTransfer::onControl(Bytes data, bool singleRootOnly,
                     job.callbacks.sendControl(identity.control(2, file ? 3 : 2));
                 return;
             }
-            job.state = {.phase = FileTransferPhase::offered, .offerId = file->id,
-                         .filename = file->roots == 1 ? file->entries.front().name : std::to_string(file->roots) + " 个项目", .totalBytes = file->size};
+            job.state = file->offered(tag == 15);
             job.file = std::move(file); job.activity = nowMs();
             job.linkMode = job.linkNegotiated();
             job.report("offered");
@@ -733,6 +759,8 @@ void FileTransfer::onBulkClosed() {
     auto& job = *impl_;
     if (!job.file || !job.linkMode) return;
     if (job.state.phase == FileTransferPhase::receiving) {
+        // A resumed download must not replay an earlier open action.
+        job.state.openAfter = false;
         // 已落盘的连续进度保留，未落盘的乱序块丢弃；换新请求 ID 从 nextExpectedChunk 重新拉取。
         job.request = randomUuid();
         job.outOfOrderChunks.clear();
@@ -830,6 +858,7 @@ void FileTransfer::tick(std::uint64_t now) {
             if (job.fileIndex == job.file->entries.size()) {
                 job.file->hash = job.file->canonical();
                 auto offer = job.file->offer();
+                if (job.state.openAfter) offer[8] = 15;
                 if (job.clipboard) offer[8] = 4;
                 if (job.shelfItem) { offer[8] = 7; offer.insert(offer.begin() + 9, job.shelfItem->begin(), job.shelfItem->end()); }
                 if (offer.size() > transferMaximumBody || !job.callbacks.sendControl(offer)) throw WireError("无法发送文件请求");

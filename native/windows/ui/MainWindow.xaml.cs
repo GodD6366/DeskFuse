@@ -95,7 +95,7 @@ public sealed partial class MainWindow : Window, IAppShell
     public IntPtr WindowHandle => _hwnd;
     public string ThemePreference => _themePreference;
 
-    public MainWindow(string[] cmdArgs)
+    public MainWindow(string[] cmdArgs, bool integrateExplorer = true)
     {
         InitializeComponent();
 
@@ -142,6 +142,13 @@ public sealed partial class MainWindow : Window, IAppShell
         ApplyFileShelfAvailability(CurrentState.FileShelfEnabled);
         _cardOrder = new HistoryCardOrder(() => CurrentHistory, HistoryOrderChanged);
         LoadUiPreferences(dataDirOverride, hadExistingInstall, persistInitialDefault: !isCaptureMode);
+        if (integrateExplorer && !isCaptureMode && string.IsNullOrEmpty(dataDirOverride) &&
+            string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DESKFUSE_DATA_DIR")))
+        {
+            _explorer = new ExplorerMenu(DispatcherQueue, HandleExplorerAction);
+            _explorer.Update(CurrentState, _shelfEnabled, PasteAsFileEnabled);
+            _observingClipboard = _prevWndProc != 0 && AddClipboardFormatListener(_hwnd);
+        }
         if (!isCaptureMode)
         {
             _pointerTrail = new PointerTrail(DispatcherQueue,
@@ -377,6 +384,9 @@ public sealed partial class MainWindow : Window, IAppShell
     }
 
     private bool _observingSession;
+    private readonly bool _observingClipboard;
+    [DllImport("user32.dll")] private static extern bool AddClipboardFormatListener(nint window);
+    [DllImport("user32.dll")] private static extern bool RemoveClipboardFormatListener(nint window);
     private const uint WmWtsSessionChange = 0x02B1;
     private const int WtsSessionLock = 7;
     private const int WtsSessionUnlock = 8;
@@ -394,6 +404,8 @@ public sealed partial class MainWindow : Window, IAppShell
 
     private IntPtr WindowProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
     {
+        if (_observingClipboard && msg == 0x031D) // WM_CLIPBOARDUPDATE, including delayed formats
+            DispatcherQueue.TryEnqueue(() => _explorer?.RefreshClipboard(CurrentState, _shelfEnabled, force: true));
         if (_observingSession && msg == WmWtsSessionChange && wParam.ToInt32() is WtsSessionLock or WtsSessionUnlock)
         {
             bool locked = wParam.ToInt32() == WtsSessionLock;
@@ -478,6 +490,8 @@ public sealed partial class MainWindow : Window, IAppShell
             _trackedXamlRoot = null;
         }
         RootGrid.ActualThemeChanged -= RootThemeChanged;
+        if (_observingClipboard) RemoveClipboardFormatListener(_hwnd);
+        _explorer?.Dispose();
         CancelLayoutEdit();
         _layoutProjection?.Dispose();
         _pointerTrail?.Dispose();
@@ -587,6 +601,7 @@ public sealed partial class MainWindow : Window, IAppShell
     {
         _pendingShelfEnabled = enabled;
         ApplyFileShelfAvailability(enabled);
+        _explorer?.Update(CurrentState, enabled, PasteAsFileEnabled);
         _engine.SetFileShelfEnabled(enabled);
     }
 
@@ -611,6 +626,9 @@ public sealed partial class MainWindow : Window, IAppShell
 
     private void PollEngine(bool force = false)
     {
+        if (!_observingClipboard) _explorer?.RefreshClipboard(CurrentState, _shelfEnabled);
+        var received = _engine.TakeOpenFile();
+        if (received.Length != 0) OpenReceivedDocument(received);
         var rev = _engine.GetStateRevision();
         if (!force && rev != 0 && rev == _lastStateRevision) return;
         var state = _engine.GetState();
@@ -618,6 +636,7 @@ public sealed partial class MainWindow : Window, IAppShell
         _lastStateRevision = rev;
         if (_pendingShelfEnabled == state.FileShelfEnabled) _pendingShelfEnabled = null;
         ApplyFileShelfAvailability(_pendingShelfEnabled ?? state.FileShelfEnabled);
+        _explorer?.Update(state, _shelfEnabled, PasteAsFileEnabled);
         if (!_shelfEnabled)
         {
             _shelfRevealSerial = state.Shelf.RevealSerial;
@@ -656,11 +675,16 @@ public sealed partial class MainWindow : Window, IAppShell
             _historyWindow?.UpdateHistory(CurrentHistory);
         }
 
+        stateSig += $"|{state.Transfer.OpenAfter}|{state.Transfer.SenderName}";
+        if (state.Transfer.Phase == "offered" && state.Transfer.OfferId != CurrentState.Transfer.OfferId)
+            NotifyClipboardAction(state.Transfer.OpenAfter ? "收到文件打开请求，请到局域网传输页确认。" : "收到文件，请到局域网传输页确认。");
         if (state.ClipboardNoticeRevision > CurrentState.ClipboardNoticeRevision)
             ShowToast(state.ClipboardNotice);
         stateSig += $"|{state.PointerFullScreenGuard}|{state.PointerLocked}|{state.PointerShortcuts}|{state.PointerGain}|{state.PointerSwapModifiers}|{state.PointerResistance}|{state.PointerPollLimit}|{state.PointerCorners}";
         stateSig += $"|{state.GroupPauseEnabled}|{state.InputEmergencyPaused}|{state.FreeHandoff}|{state.ShareLocalMouse}|{state.ShareLocalKeyboard}|{state.HandoffReady}|{state.FileDragAvailable}";
         if (!force && !historyChanged && stateSig == _lastStateSignature &&
+            state.Peers.Select(p => (p.TransferAvailable, p.OpenFileAvailable))
+                .SequenceEqual(CurrentState.Peers.Select(p => (p.TransferAvailable, p.OpenFileAvailable))) &&
             state.Peers.Select(p => (p.PlaybackVolume, p.ShareTrend, p.TrendAvailable, p.ShortTrend, p.LongTrend, p.ClipboardSend, p.ClipboardReceive))
                 .SequenceEqual(CurrentState.Peers.Select(p => (p.PlaybackVolume, p.ShareTrend, p.TrendAvailable, p.ShortTrend, p.LongTrend, p.ClipboardSend, p.ClipboardReceive))) &&
             state.Log.LastOrDefault() == CurrentState.Log.LastOrDefault() &&

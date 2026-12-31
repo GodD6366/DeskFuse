@@ -118,6 +118,7 @@ public final class NativeControlPeer {
     public var largeTransferChunksAvailable: Bool {
         dataStreamsAvailable && session?.negotiated.contains(.largeTransferChunks) == true
     }
+    public var openFileAvailable: Bool { fileTransferAvailable && session?.openFileNegotiated == true }
     public var fileDragAvailable: Bool {
         isActive && session?.fileDragNegotiated == true
     }

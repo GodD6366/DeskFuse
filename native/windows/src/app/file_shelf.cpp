@@ -154,6 +154,11 @@ Json FileShelf::snapshot() const {
         {"receivingCount", static_cast<std::int64_t>(std::ranges::count_if(jobs_, [this](const auto& job) { return reservations_.contains(job.first); }))},
         {"entries", std::move(entries)}, {"error", error_}};
 }
+bool FileShelf::hasActiveTransfers() const {
+    for (const auto& item : jobs_) if (item.second->isActiveTransfer()) return true;
+    return false;
+}
+
 bool FileShelf::onControl(const Bytes& payload) {
     if (payload.size() < 9 || std::memcmp(payload.data(), "DF2XFER1", 8)) return false;
     const auto kind = payload[8];

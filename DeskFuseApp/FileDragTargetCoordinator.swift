@@ -931,13 +931,13 @@ enum FileDragToast {
     private static var panel: NSPanel?
     private static var dismissal: Task<Void, Never>?
 
-    static func show(_ text: String) {
+    static func show(_ text: String, title: String = "文件拖放未完成", success: Bool = false) {
         dismissal?.cancel(); panel?.orderOut(nil)
         guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main else { return }
         let content = HStack(spacing: DFSpace.m) {
-            DFIconTile(icon: .alert, tone: .warning)
+            DFIconTile(icon: success ? .checkCircle : .alert, tone: success ? .success : .warning)
             VStack(alignment: .leading, spacing: DFSpace.xxs) {
-                Text("文件拖放未完成").font(DFType.bodyMedium)
+                Text(title).font(DFType.bodyMedium)
                 Text(text).font(DFType.detail).dfSecondaryText().lineLimit(3)
             }
             .frame(maxWidth: .infinity, alignment: .leading)

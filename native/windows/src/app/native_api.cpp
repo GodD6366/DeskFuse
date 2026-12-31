@@ -350,6 +350,8 @@ DFW_API char* dfw_get_state_json(DfwHandle* handle) {
         transfer["phase"] = Json(transferPhaseName(s.transfer.phase));
         transfer["offerId"] = Json(uuidString(s.transfer.offerId));
         transfer["outgoing"] = Json(s.transfer.outgoing);
+        transfer["openAfter"] = Json(s.transfer.openAfter);
+        transfer["senderName"] = Json(s.transfer.senderName);
         transfer["filename"] = Json(s.transfer.filename);
         transfer["totalBytes"] = Json(static_cast<std::int64_t>(s.transfer.totalBytes));
         transfer["transferredBytes"] = Json(static_cast<std::int64_t>(s.transfer.transferredBytes));
@@ -378,6 +380,8 @@ DFW_API char* dfw_get_state_json(DfwHandle* handle) {
             for (const auto& p : s.peers) {
                 Json::Object item;
                 item["deviceKey"] = Json(p.deviceKey);
+                item["transferAvailable"] = Json(p.transferAvailable);
+                item["openFileAvailable"] = Json(p.openFileAvailable);
                 item["systemAudioAvailable"] = Json(p.systemAudioAvailable);
                 item["playbackVolume"] = Json(static_cast<std::int64_t>(p.playbackVolume));
                 item["systemAudioMode"] = Json(static_cast<std::int64_t>(p.systemAudioMode));
@@ -960,13 +964,15 @@ DFW_API int dfw_pump_remote_desktop(DfwHandle* handle) {
     }
 }
 
-static void fileCommand(DfwHandle* handle, EngineCommand::Kind kind, const char* array, const char* peer = nullptr) {
+static void fileCommand(DfwHandle* handle, EngineCommand::Kind kind, const char* array,
+                        const char* peer = nullptr, bool openAfter = false) {
     if (!handle || !handle->engine) return;
-    EngineCommand command{.kind = kind};
+    EngineCommand command{.kind = kind, .enabled = openAfter};
     if (peer) command.itemId = peer;
     if (array) {
         auto json = Json::parse(array);
-        if (!json || !json->isArray() || json->asArray().size() > (kind == EngineCommand::Kind::sendFile ? 4096u : 128u)) return;
+        const bool sending = kind == EngineCommand::Kind::sendFile || kind == EngineCommand::Kind::sendShellFiles;
+        if (!json || !json->isArray() || json->asArray().size() > (sending ? 4096u : 128u)) return;
         for (const auto& value : json->asArray()) {
             if (!value.isString() || value.asString().empty()) return;
             command.itemIds.push_back(value.asString());
@@ -997,6 +1003,19 @@ DFW_API void dfw_send_files_to(DfwHandle* handle, const char* paths_json, const 
     if (paths_json && peer_key && *peer_key)
         fileCommand(handle, EngineCommand::Kind::sendFile, paths_json, peer_key);
 }
+DFW_API void dfw_send_shell_files(DfwHandle* handle, const char* paths_json, const char* peer_key, int open_after) {
+    if (paths_json && peer_key && *peer_key)
+        fileCommand(handle, EngineCommand::Kind::sendShellFiles, paths_json, peer_key, open_after != 0);
+}
+DFW_API char* dfw_take_open_file(DfwHandle* handle) {
+    if (!handle || !handle->engine) return nullptr;
+    try {
+        auto path = handle->engine->takeOpenFile();
+        return path.empty() ? nullptr : dupString(path);
+    } catch (...) {
+        return nullptr;
+    }
+}
 DFW_API void dfw_set_clipboard_files_enabled(DfwHandle* handle, const char* peer, int enabled) {
     if (handle && handle->engine && peer && *peer)
         handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::setClipboardFiles, .enabled = enabled != 0, .itemId = peer});
@@ -1026,6 +1045,15 @@ DFW_API void dfw_cancel_transfer(DfwHandle* handle, const char* offer_id) {
         handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::cancelTransfer, .offerId = *id});
 }
 
+DFW_API void dfw_respond_to_file_offer(DfwHandle* handle, const char* offer_id, int accept) {
+    if (!handle || !handle->engine || !offer_id) return;
+    if (const auto id = parseUuid(offer_id); id && *id != Uuid{}) {
+        handle->engine->post(EngineCommand{
+            .kind = accept ? EngineCommand::Kind::acceptToDownloads : EngineCommand::Kind::declineFile,
+            .offerId = *id});
+    }
+}
+
 DFW_API void dfw_accept_file_to_downloads(DfwHandle* handle) {
     if (!handle || !handle->engine) return;
     std::lock_guard lock(handle->offerMutex);
@@ -1044,7 +1072,9 @@ DFW_API void dfw_accept_file(DfwHandle* handle, const char* dest_path_utf8) {
 
 DFW_API void dfw_decline_file(DfwHandle* handle) {
     if (!handle || !handle->engine) return;
-    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::declineFile});
+    std::lock_guard lock(handle->offerMutex);
+    if (handle->displayedOffer != Uuid{})
+        handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::declineFile, .offerId = handle->displayedOffer});
 }
 
 DFW_API void dfw_copy_history_item(DfwHandle* handle, const char* item_id) {

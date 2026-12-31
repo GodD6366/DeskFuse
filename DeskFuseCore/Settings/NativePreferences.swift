@@ -51,6 +51,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
     public var historyPanelHotKeyEnabled = true
     public var historyPanelHotKey: WorkflowHotKey? = try? WorkflowHotKey(keyCode: 0x09, modifiers: [.control, .option])
     public var fileShelfEnabled = false
+    public var pasteAsFileEnabled = true
     public var fileShelfAvailable: Bool { fileShelfEnabled && isFeatureEnabled(.files) }
     public var shelfHotKey: WorkflowHotKey?
     /// nil preserves the existing count/byte-only policy until explicitly set.
@@ -269,6 +270,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case schema, automaticHistory, automaticImageOCR, historyPanelHotKeyEnabled, historyPanelHotKey, fileShelfEnabled, shelfHotKey
+        case pasteAsFileEnabled
         case clipboardPausedPeers, clipboardDirections
         case screenRemovalsByScene, legacyScreenSelections
         case historyRetentionDays, historyExcludedBundleIDs
@@ -289,6 +291,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         historyPanelHotKeyEnabled = try values.decodeIfPresent(Bool.self, forKey: .historyPanelHotKeyEnabled) ?? false
         historyPanelHotKey = try values.decodeIfPresent(WorkflowHotKey.self, forKey: .historyPanelHotKey)
         fileShelfEnabled = try values.decodeIfPresent(Bool.self, forKey: .fileShelfEnabled) ?? false
+        pasteAsFileEnabled = try values.decodeIfPresent(Bool.self, forKey: .pasteAsFileEnabled) ?? true
         shelfHotKey = try values.decodeIfPresent(WorkflowHotKey.self, forKey: .shelfHotKey)
         historyRetentionDays = try values.decodeIfPresent(UInt32.self, forKey: .historyRetentionDays)
         historyExcludedBundleIDs = try values.decodeIfPresent([String].self, forKey: .historyExcludedBundleIDs) ?? []

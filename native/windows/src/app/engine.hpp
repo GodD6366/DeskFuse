@@ -64,6 +64,8 @@ struct PendingPairRequest {
 };
 
 struct PeerStateSnapshot {
+    bool transferAvailable = false;
+    bool openFileAvailable = false;
     bool systemAudioAvailable = false;
     int systemAudioMode = 0;
     int playbackVolume = 75;
@@ -202,6 +204,7 @@ struct EngineCommand {
         closeRemote,
         setClipboardFiles, setFileShelf, shelfReveal, shelfHide, shelfAdd, shelfRemove, shelfSend,
         sendFile,
+        sendShellFiles,
         acceptFile,
         acceptToDownloads,
         cancelTransfer,
@@ -346,6 +349,7 @@ class Engine {
         return projectionRevision_.load(std::memory_order_acquire);
     }
     std::string historyJson() const;
+    std::string takeOpenFile();
     std::string historyItemText(const std::string& itemId) const;
     std::deque<Bytes> takeRemoteData(std::uint64_t& disconnects);
     // Deterministic single-step clipboard poll entry point for unit tests.
@@ -512,6 +516,12 @@ class Engine {
     void sendInputPacket(const InputPacket& packet);
     void activateMain();
     bool supportsTransfer() const;
+    bool transferBusy() const;
+    bool selectTransferPeer(const DeviceId& peer, bool openAfter);
+    void receiveMeshOffer(MeshPeerSession& session, Link& link, Bytes payload);
+    Link* pendingOfferLink();
+    bool resolveMeshOffer(const Uuid& offerId, bool accept);
+    FileTransferSnapshot displayedTransfer() const;
     bool supportsRemoteView() const;
     void stopRemoteView(bool flush = false);
     void closeMainFeatures();
@@ -678,6 +688,15 @@ class Engine {
     void tickShelfDirect();
     FileTransferCallbacks transferCallbacks_;
     FileTransfer transfer_;
+    struct MeshOffer {
+        DeviceId peer;
+        Binding binding;
+        PendingFileOffer offer;
+        std::uint64_t expires;
+    };
+    std::optional<MeshOffer> meshOffer_;
+    std::mutex openFileMutex_;
+    std::deque<std::pair<std::uint64_t, std::string>> openFiles_;
     FileTransfer clipboardFiles_;
     struct FileDrag {
         enum class Role { probe, source, target } role = Role::probe;

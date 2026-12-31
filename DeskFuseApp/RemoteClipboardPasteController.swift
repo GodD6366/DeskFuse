@@ -42,7 +42,11 @@ final class RemoteClipboardPasteController: ObservableObject {
     private let board: NSPasteboard
     private let isInputControlling: @MainActor () -> Bool
     private var placeholder: Placeholder?
-    private var pendingPasteTarget: NativeWorkflowPasteTarget?
+    private enum PendingPaste {
+        case application(NativeWorkflowPasteTarget)
+        case saveFile(@MainActor (Int) -> Void)
+    }
+    private var pendingPasteTarget: PendingPaste?
     private var panel: NSPanel?
     private var dismissTask: Task<Void, Never>?
     private var tap: CFMachPort?
@@ -135,8 +139,13 @@ final class RemoteClipboardPasteController: ObservableObject {
             return
         }
         dismissPanel()
+        if case let .saveFile(save) = target {
+            save(copiedGeneration)
+            return
+        }
+        guard case let .application(application) = target else { return }
         let failure = NativeWorkflowPasteController.paste(
-            into: target,
+            into: application,
             expectedChangeCount: copiedGeneration,
             pasteboard: board
         )
@@ -146,7 +155,7 @@ final class RemoteClipboardPasteController: ObservableObject {
         case .clipboardChanged:
             return
         case .targetNotFrontmost:
-            showTransientNotice("已下载到剪贴板，切回「\(target.localizedName)」后按 ⌘V 粘贴。", isFailure: false)
+            showTransientNotice("已下载到剪贴板，切回「\(application.localizedName)」后按 ⌘V 粘贴。", isFailure: false)
         case .accessibilityDenied:
             showTransientNotice("已下载到剪贴板，请再按一次 ⌘V 粘贴。", isFailure: false)
             if board.name == .general {
@@ -377,9 +386,23 @@ final class RemoteClipboardPasteController: ObservableObject {
     /// here only completion, a real failure, or the user's cancel ends it.
     @discardableResult
     func commitPaste(into target: NativeWorkflowPasteTarget) -> Bool {
+        commit(.application(target))
+    }
+
+    /// Bind a Finder click to this particular remote offer, without replaying
+    /// a keystroke into whichever window happens to be frontmost later.
+    func commitFilePaste(_ save: @escaping @MainActor (Int) -> Void) -> Bool {
+        guard !active, !stopped, let placeholder,
+              placeholder.marker.shouldIntercept(changeCount: board.changeCount,
+                  payload: RemoteClipboardPasteMarker.readPlaceholder(from: board),
+                  online: placeholder.offer.online()) else { return false }
+        return commit(.saveFile(save))
+    }
+
+    private func commit(_ target: PendingPaste) -> Bool {
         guard let placeholder else { return false }
         if active {
-            pendingPasteTarget = target
+            if case .application = pendingPasteTarget { pendingPasteTarget = target }
             showPanel()
             return true
         }

@@ -119,6 +119,10 @@ DFW_API void dfw_shelf_remove(DfwHandle* handle, const char* ids_json);
 DFW_API void dfw_shelf_send(DfwHandle* handle, const char* peer_key, const char* ids_json);
 DFW_API void dfw_send_files(DfwHandle* handle, const char* paths_json);
 DFW_API void dfw_send_files_to(DfwHandle* handle, const char* paths_json, const char* peer_key);
+// Shell commands always bind the selected peer; open_after requires exactly one ordinary file.
+DFW_API void dfw_send_shell_files(DfwHandle* handle, const char* paths_json, const char* peer_key, int open_after);
+// Consumes one completed download, or returns null. Free the UTF-8 path with dfw_free_string.
+DFW_API char* dfw_take_open_file(DfwHandle* handle);
 DFW_API void dfw_set_clipboard_files_enabled(DfwHandle* handle, const char* peer, int enabled);
 DFW_API void dfw_send_file(DfwHandle* handle, const char* source_path_utf8);
 DFW_API void dfw_resend_transfer(DfwHandle* handle, const char* record_id, const char* peer_key);
@@ -127,6 +131,7 @@ DFW_API void dfw_cancel_transfer(DfwHandle* handle, const char* offer_id);
 DFW_API void dfw_accept_file_to_downloads(DfwHandle* handle);
 DFW_API void dfw_accept_file(DfwHandle* handle, const char* dest_path_utf8);
 DFW_API void dfw_decline_file(DfwHandle* handle);
+DFW_API void dfw_respond_to_file_offer(DfwHandle* handle, const char* offer_id, int accept);
 
 // Clipboard history mutations
 DFW_API void dfw_copy_history_item(DfwHandle* handle, const char* item_id);

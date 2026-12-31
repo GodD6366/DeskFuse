@@ -18,6 +18,8 @@ public enum TransferWireStatus: UInt8, Sendable { case accepted = 1, denied, una
 public enum TransferControlMessage: Equatable, Sendable {
     public static let maximumBodyBytes = TransferManifest.maximumEncodedBytes + 64
     case offer(TransferManifest)
+    /// A one-shot request on a new, single-file transfer. Never inferred from a filename.
+    case openOffer(TransferManifest)
     case clipboardOffer(TransferManifest)
     case clipboardAvailability(Bool)
     case receipt(transferID: UUID, manifestHash: Data, status: TransferWireStatus)
@@ -77,6 +79,9 @@ public enum TransferControlMessage: Equatable, Sendable {
         case let .shelfConsumed(item): data.append(8); data.append(item.transferBytes)
         case let .shelfWithdraw(item): data.append(9); data.append(item.transferBytes)
         case let .offer(manifest): data.append(1); data.append(try manifest.encoded())
+        case let .openOffer(manifest):
+            guard manifest.entries.count == 1, manifest.entries[0].kind == .file else { throw TransferError.invalidManifest }
+            data.append(15); data.append(try manifest.encoded())
         case let .clipboardOffer(manifest): data.append(4); data.append(try manifest.encoded())
         case let .clipboardAvailability(enabled): data.append(5); data.append(enabled ? 1 : 0)
         case let .receipt(id, hash, status):
@@ -112,6 +117,10 @@ public enum TransferControlMessage: Equatable, Sendable {
         case 8 where data.count == 25: return .shelfConsumed(data.transferUUID(9))
         case 9 where data.count == 25: return .shelfWithdraw(data.transferUUID(9))
         case 1: return .offer(try TransferManifest.decode(Data(data.dropFirst(9))))
+        case 15:
+            let manifest = try TransferManifest.decode(Data(data.dropFirst(9)))
+            guard manifest.entries.count == 1, manifest.entries[0].kind == .file else { throw TransferError.invalidManifest }
+            return .openOffer(manifest)
         case 4: return .clipboardOffer(try TransferManifest.decode(Data(data.dropFirst(9))))
         case 5:
             guard data.count == 10, data[9] <= 1 else { throw TransferError.invalidManifest }

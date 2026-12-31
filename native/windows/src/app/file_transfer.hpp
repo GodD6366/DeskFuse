@@ -27,6 +27,8 @@ struct FileTransferCallbacks {
     std::function<bool(const Bytes&)> sendBulk;       // 入队一条 Bulk 文件消息；队列满返回 false
     std::function<bool(std::size_t)> reserveBulk;     // 为一条分块消息预留队列空间与限速额度（成功即扣费）
     std::function<void(const std::string&, const char*, const char*)> log;
+    // Only an explicitly accepted, verified single-file download can request opening.
+    std::function<void(const Binding&, const std::filesystem::path&)> onOpenFile{};
 };
 
 enum class FileTransferPhase {
@@ -43,6 +45,15 @@ struct FileTransferSnapshot {
     std::uint64_t transferredBytes = 0;
     std::filesystem::path savedPath;
     std::string error;
+    bool openAfter = false;
+    std::string senderName{};
+};
+
+// Inactive peers can offer files, but the primary data stream must not switch
+// until the user accepts. Keep the validated manifest and its bound responses.
+struct PendingFileOffer {
+    FileTransferSnapshot display;
+    Bytes payload, withdraw, decline;
 };
 
 class FileTransfer {
@@ -54,7 +65,8 @@ class FileTransfer {
     // 成功表示已接受准备任务，文件枚举或校验失败由后续 tick 更新到快照。
     bool send(std::filesystem::path source, std::optional<Uuid> shelfItem = {});
     bool sendMany(const std::vector<std::filesystem::path>& paths, bool clipboard = false,
-                  std::optional<Uuid> shelfItem = {});
+                  std::optional<Uuid> shelfItem = {}, bool openAfter = false);
+    static std::optional<PendingFileOffer> inspectOffer(Bytes data, bool allowOpen);
     bool ownsBulk(const Bytes& payload) const;
     bool ownsStream(std::uint32_t stream) const;
     void cancel();
@@ -62,7 +74,7 @@ class FileTransfer {
     bool acceptToDownloads(std::filesystem::path directory);
     bool decline();
     void onControl(Bytes payload, bool singleRootOnly = false,
-                   const std::map<std::string, bool>* expectedRoots = nullptr);
+                   const std::map<std::string, bool>* expectedRoots = nullptr, bool allowOpen = false);
     void onBulk(const Bytes& payload);
     // Bulk 连接已断开：接收端按已落盘进度自动续传，发送端等待对端重新拉取。
     void onBulkClosed();

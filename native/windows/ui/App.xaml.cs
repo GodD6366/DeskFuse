@@ -31,6 +31,13 @@ public partial class App : Application
         base.OnLaunched(args);
 
         var cmdArgs = Environment.GetCommandLineArgs();
+        // Never activate the main window or interpret selected paths as options.
+        if (cmdArgs.Length > 1 && cmdArgs[1] == ExplorerMenu.Argument)
+        {
+            ExplorerMenu.Invoke(cmdArgs);
+            Exit();
+            return;
+        }
         var allowMultiple = cmdArgs.Any(a =>
             a.Equals("--allow-multiple", StringComparison.OrdinalIgnoreCase) ||
             a.StartsWith("--capture-dir=", StringComparison.OrdinalIgnoreCase) ||
@@ -52,7 +59,7 @@ public partial class App : Application
         }
 
         var dispatcher = DispatcherQueue.GetForCurrentThread();
-        _window = new MainWindow(cmdArgs);
+        _window = new MainWindow(cmdArgs, integrateExplorer: !allowMultiple);
         _window.Closed += (_, _) => Cleanup();
 
         if (_activateEvent is not null && _quitEvent is not null)

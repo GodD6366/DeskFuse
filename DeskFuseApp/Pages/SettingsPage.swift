@@ -25,7 +25,7 @@ enum SettingsGroup: String, CaseIterable {
     case panel = "剪贴板浮窗快捷键 剪贴板快捷键 剪贴板历史快捷键 热键 唤起 录制 组合键 恢复默认"
     case history = "历史与存储 剪贴板历史 收集 截图 自动识别图片文字 OCR 搜索 容量 大小 保存时间 保留 天数 自动清理 同步缓存上限 GB"
     case drag = "跨屏拖动 跨屏拖放 跨屏拖拽 跨屏文件拖动 文件直拖 文件拖拽 文件拖动 文件拖放 拖文件 Finder 访达 导出拖动日志 传输 诊断"
-    case shelf = "传输与暂存 文件暂存区 文件暂存抽屉 暂存抽屉快捷键 热键 拖放 晃动 局域网传输"
+    case shelf = "传输与暂存 文件暂存区 文件暂存抽屉 暂存抽屉快捷键 热键 拖放 晃动 局域网传输 访达 Finder 右键菜单 扩展 粘贴为文件 发送到其他电脑 在其他电脑打开"
     case features = "功能管理 开启 关闭 后台"
     case permissions = "权限 授权 输入监控 辅助功能 录屏 屏幕录制 屏幕与系统音频 麦克风 定位服务 Wi-Fi WIFI 安全输入"
     case updates = "关于 版本 更新 升级 检查更新 推送 官网 发行说明 许可 隐私 声明 支持"
@@ -330,6 +330,16 @@ struct SettingsPageView: View {
         let prefs = runtime.preferences
         let filesEnabled = prefs.isFeatureEnabled(.files)
         return DFSection("传输与暂存", icon: .tray, padding: DFSpace.m) {
+            DFSettingRow(title: "访达右键菜单", detail: "右键展开「DeskFuse」，可发送文件或在其他电脑打开。若菜单未出现，请启用访达扩展。") {
+                Button("管理访达扩展") { FinderMenuBridge.manageExtension() }
+                    .buttonStyle(.df(.secondary, compact: true))
+            }
+            DFDivider()
+            DFToggleRow("粘贴为文件", detail: "将剪贴板中的图片、文本或文件保存到右键选定的文件夹。", isOn: Binding(
+                get: { runtime.preferences.pasteAsFileEnabled },
+                set: { enabled in runtime.updatePreferences { $0.pasteAsFileEnabled = enabled } }
+            ))
+            DFDivider()
             DFSettingRow(title: "局域网传输", detail: filesEnabled ? "发送文件或文件夹，查看传输进度。" : "已关闭，暂存抽屉也会暂停使用。") {
                 Button(filesEnabled ? "查看传输" : "管理功能") {
                     if filesEnabled { openPage(.files) } else { showFeatures() }
@@ -337,7 +347,7 @@ struct SettingsPageView: View {
                 .buttonStyle(.df(.secondary, compact: true))
             }
             DFDivider()
-            DFToggleRow("文件暂存抽屉", detail: "拖住文件左右快速晃动 3 个来回可打开。关闭抽屉不影响跨屏直拖。", isOn: Binding(
+            DFToggleRow("文件暂存抽屉", detail: "开启后可右键添加到暂存区，或拖住文件左右快速晃动 3 个来回。关闭抽屉不影响跨屏直拖。", isOn: Binding(
                 get: { runtime.preferences.fileShelfEnabled },
                 set: { enabled in runtime.updatePreferences { $0.fileShelfEnabled = enabled } }
             ))

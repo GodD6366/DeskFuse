@@ -256,6 +256,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     func consumeSharedShelf(itemID: UUID) async throws { try await shelfConnection().consumeSharedShelf(itemID: itemID) }
     func withdrawSharedShelf(itemID: UUID) async throws { try await shelfConnection().withdrawSharedShelf(itemID: itemID) }
     var filesAvailable: Bool { main?.fileTransferAvailable == true && transfer?.isStopped == false }
+    var openFileAvailable: Bool { filesAvailable && main?.openFileAvailable == true }
 
     var fileSendUnavailableReason: String? {
         guard mainActive else { return reconnecting ? "正在重新连接" : "设备未连接" }
@@ -1495,6 +1496,13 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             }
             try? files.setReceiveAllowed(true)
             receiveFiles = files.receiveAllowed
+            files.onOpenFile = { [weak self, weak files] file in
+                guard let self, let files, self.transfer === files, self.openFileAvailable, files.receiveAllowed,
+                      self.runtime?.preferences.isFeatureEnabled(.files) == true,
+                      self.coordinator?.connectionBlocks.isEmpty == true,
+                      self.coordinator?.peers.contains(where: { $0.deviceID == self.id }) == true else { return }
+                FinderMenuController.openReceivedFile(file)
+            }
             files.onUpdate = { [weak self, weak files] items in
                 guard let self, self.transfer === files else { return }; self.transferItems = items
             }
@@ -1869,11 +1877,16 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     func sendFiles(_ urls: [URL]) async throws {
+        try await sendFiles(urls, openAfterDownload: false)
+    }
+
+    func sendFiles(_ urls: [URL], openAfterDownload: Bool) async throws {
         guard filesAvailable, let files = transfer else { throw TransferError.closed }
+        guard !openAfterDownload || (openFileAvailable && urls.count == 1) else { throw TransferError.invalidManifest }
         guard !transferBusy else { throw TransferError.inUse }
         transferBusy = true; transferError = nil
         defer { transferBusy = false }
-        try await files.share(urls)
+        try await files.share(urls, openAfterDownload: openAfterDownload)
         guard transfer === files else { throw TransferError.closed }
         transferStatus = "已发送文件任务"
     }
