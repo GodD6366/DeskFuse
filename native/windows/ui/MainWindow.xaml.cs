@@ -621,8 +621,9 @@ public sealed partial class MainWindow : Window, IAppShell
 
     private void RevealLocalShelf()
     {
-        if (!_shelfEnabled || !_engine.GetState().FileShelfEnabled) return;
-        (_shelf ??= new FileShelfCluster(_engine)).RevealLocal(_engine.GetState().Shelf);
+        if (!_shelfEnabled) return;
+        var state = _engine.GetState();
+        if (state.FileShelfEnabled) (_shelf ??= new FileShelfCluster(_engine)).RevealLocal(state.Shelf);
     }
 
     private void PollEngine(bool force = false)

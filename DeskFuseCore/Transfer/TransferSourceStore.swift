@@ -8,6 +8,7 @@ import Foundation
 public actor TransferSourceStore {
     public static let maximumJobs = 8
     public static let maximumReaders = 4
+    public static let defaultRootLimit = 16
     private let root: TransferDirectory
     private let quotaBytes: UInt64
     private var manifests: [UUID: TransferManifest]
@@ -51,9 +52,11 @@ public actor TransferSourceStore {
             }
         }
     }
-    public func prepare(_ sources: [URL], chunkBytes: Int = TransferManifest.chunkBytes) throws -> TransferManifest {
+    public func prepare(_ sources: [URL], chunkBytes: Int = TransferManifest.chunkBytes,
+                        rootLimit: Int = TransferSourceStore.defaultRootLimit) throws -> TransferManifest {
         try live(); try Task.checkCancellation()
-        guard (1...16).contains(sources.count), manifests.count < Self.maximumJobs else { throw TransferError.tooLarge }
+        guard !sources.isEmpty, sources.count <= min(rootLimit, TransferManifest.maximumEntries),
+              manifests.count < Self.maximumJobs else { throw TransferError.tooLarge }
         var names: [String: URL] = [:]
         for source in sources {
             guard source.isFileURL else { throw TransferError.unsafeFile }

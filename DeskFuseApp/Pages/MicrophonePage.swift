@@ -671,22 +671,18 @@ struct MicrophonePageView: View {
         let menu = NSMenu()
         if side == .receiver {
             let online = onlineSessions
-            for (index, item) in online.enumerated() {
+            let selectedID = selectedPeer?.deviceID.fingerprint
+            for item in online {
                 let peer = item.peer
                 let fp = peer.deviceID.fingerprint
-                let suffix: String = if index == 0 {
-                    (item.audioSnapshot?.playback == .active && item.audioSnapshot?.playbackReaderAttached == true) ? " · 正在使用" : " · 当前"
-                } else if index == 1 {
-                    " · 刚刚使用"
-                } else {
-                    ""
-                }
+                let playing = item.audioSnapshot?.playback == .active && item.audioSnapshot?.playbackReaderAttached == true
+                let suffix = playing ? " · 正在使用" : (fp == selectedID ? " · 当前" : "")
                 let itemMenu = NSMenuItem(
                     title: "\(peer.name)\(suffix)",
                     action: nil,
                     keyEquivalent: ""
                 )
-                itemMenu.state = (fp == selectedPeer?.deviceID.fingerprint) ? .on : .off
+                itemMenu.state = fp == selectedID ? .on : .off
                 itemMenu.representedObject = MenuActionBox { [weak model] in
                     selectedPeerID = fp
                     model?.selectMicrophoneSourcePeer(fp)

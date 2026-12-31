@@ -688,6 +688,21 @@ public actor HistorySession {
         return result
     }
 
+    public func previewBytes(_ id: UUID, format: NativeHistoryExportFormat) async throws -> Data {
+        try requireOpen()
+        let data = try await store.previewBytes(id, type: format.uti)
+        try Task.checkCancellation()
+        try requireOpen()
+        return data
+    }
+
+    public func recognizedText(_ id: UUID) async throws -> HistoryRecognizedText? {
+        try requireOpen()
+        let result = try await store.recognizedText(id)
+        try requireOpen()
+        return result
+    }
+
     public func recognizeText(_ id: UUID) async throws -> HistoryRecognizedText {
         guard !closed else { throw LocalOCRError.unavailable }
         guard !recognizing else { throw LocalOCRError.busy }

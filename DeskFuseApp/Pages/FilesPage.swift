@@ -442,15 +442,8 @@ struct FilesPageView: View {
         .scaleEffect(highlighted && !reduceMotion ? 1.012 : 1)
         .animation(reduceMotion ? nil : DFMotion.snappy, value: highlighted)
         .onDrop(of: [UTType.fileURL], isTargeted: $dropTargeted) { providers in
-            guard canSend, let session else { return false }
-            for provider in providers {
-                _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                    guard let url else { return }
-                    Task { @MainActor in
-                        await session.shareFiles([url])
-                    }
-                }
-            }
+            guard canSend, let session, !providers.isEmpty else { return false }
+            session.shareDroppedFiles(providers)
             return true
         }
     }

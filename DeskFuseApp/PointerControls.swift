@@ -251,14 +251,6 @@ private struct PointerTrailSettings: View {
                 .frame(width: 264)
                 .accessibilityLabel("指针尾迹")
             }
-            if trail.mode != .off {
-                DFDivider()
-                DFSettingRow(title: "尾迹时长", detail: "每段轨迹从出现到消失的时间。") {
-                    DFMenuPicker(accessibilityLabel: "尾迹时长",
-                                 options: (1...10).map { ($0 * 100, "\($0 * 100) 毫秒") },
-                                 selection: $trail.duration)
-                }
-            }
         }
     }
 }
@@ -279,18 +271,6 @@ struct PointerSettings: View {
 
     private var crossingSection: some View {
         DFSection("跨屏保护", icon: .monitor, padding: DFSpace.m) {
-            DFSettingRow(title: "跨屏阻力", detail: "继续向外推或在 0.4 秒内再碰一次边缘。文件直拖不受影响。") {
-                DFSegmented(options: [(0, "无"), (1, "中"), (2, "高")], selection: $controls.resistance)
-                    .frame(width: 200)
-                    .accessibilityLabel("跨屏阻力")
-            }
-            DFDivider()
-            DFSettingRow(title: "角落保护", detail: "屏幕边缘两端不跨屏，较短的相邻边会保留通道。") {
-                DFMenuPicker(accessibilityLabel: "角落保护",
-                             options: [0, 3, 5, 10, 15, 20].map { ($0, $0 == 0 ? "关闭" : "\($0)%") },
-                             selection: $controls.corners)
-            }
-            DFDivider()
             DFToggleRow("全屏防误触", detail: "全屏游戏或演示时阻止跨屏，可用快捷键临时放行。", isOn: $controls.fullScreenGuard)
             DFDivider()
             DFToggleRow("锁定指针", detail: "临时停留在当前设备，紧急返回仍然可用。", isOn: $controls.locked)
@@ -319,21 +299,6 @@ struct PointerSettings: View {
 
     private var inputSection: some View {
         DFSection("键鼠输入", icon: .keyboard, padding: DFSpace.m) {
-            ForEach(model.routingLayout?.displays.filter { !$0.isLocal } ?? [], id: \.key) { display in
-                DFSettingRow(title: display.name, detail: "指针速度仅在这块屏幕上生效。") {
-                    DFMenuPicker<Double>(accessibilityLabel: "\(display.name) 指针速度",
-                                 options: [0.5, 0.75, 1, 1.25, 1.5, 2].map { ($0, "\(Int($0 * 100))%") },
-                                 selection: Binding(get: { controls.gain(for: display.key) },
-                                                    set: { controls.setGain($0, for: display.key) }))
-                }
-                DFDivider()
-            }
-            DFSettingRow(title: "鼠标发送频率", detail: "仅合并移动事件，点击和按键即时发送。下次跨屏时生效。") {
-                DFMenuPicker(accessibilityLabel: "鼠标发送频率",
-                             options: [0, 125, 250, 500].map { ($0, $0 == 0 ? "自动" : "\($0) Hz") },
-                             selection: $controls.rateLimit)
-            }
-            DFDivider()
             DFToggleRow("交换 Command 和 Control", detail: "仅在从这台 Mac 向其他电脑发送按键时生效。", isOn: $controls.swapCommand)
                 .disabled(model.inputControlling)
         }

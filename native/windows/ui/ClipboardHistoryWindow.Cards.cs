@@ -324,15 +324,11 @@ internal sealed partial class ClipboardHistoryWindow
         var flyout = new MenuFlyout();
         AttachFlyoutAutoDismissGuard(flyout);
 
-        var viewAll = new MenuFlyoutItem { Text = "查看全部" };
+        var viewAll = new MenuFlyoutItem { Text = "查看全部历史" };
         viewAll.Click += (_, _) => { Dismiss(); _host.OpenMainWindow(); };
         flyout.Items.Add(viewAll);
 
         flyout.Items.Add(new MenuFlyoutSeparator());
-
-        var toggleLayout = new MenuFlyoutItem { Text = _isDockMode ? "切换为竖版面板" : "切换为横版面板" };
-        toggleLayout.Click += (_, _) => ToggleLayout();
-        flyout.Items.Add(toggleLayout);
 
         var currentTheme = _host.GetTheme();
         var themeSub = new MenuFlyoutSubItem { Text = "外观" };
@@ -348,12 +344,6 @@ internal sealed partial class ClipboardHistoryWindow
             themeSub.Items.Add(item);
         }
         flyout.Items.Add(themeSub);
-
-        flyout.Items.Add(new MenuFlyoutSeparator());
-
-        var openApp = new MenuFlyoutItem { Text = "打开 DeskFuse" };
-        openApp.Click += (_, _) => { Dismiss(); _host.OpenMainWindow(); };
-        flyout.Items.Add(openApp);
 
         var settings = new MenuFlyoutItem { Text = "设置…" };
         settings.Click += (_, _) => { Dismiss(); _host.OpenSettings(); };

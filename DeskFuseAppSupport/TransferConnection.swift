@@ -122,7 +122,7 @@ public final class TransferConnection {
         case shelfParticipation(Bool, remote: Bool, version: UInt64)
         case shelfAction(TransferControlMessage, UInt64)
         case shelfShare(UUID, URL, UInt64)
-        case share([URL], revealInDownloads: Bool)
+        case share([URL], revealInDownloads: Bool, rootLimit: Int)
         case announce(UUID)
         case announceClipboard(TransferManifest, @MainActor () -> Bool)
         case clipboardAvailability(Bool)
@@ -251,6 +251,16 @@ public final class TransferConnection {
         main.onTransfer = { [weak self] message in guard let self else { throw TransferError.closed }; try self.receive(message) }
         main.onDataStream = { [weak self] event in guard let self else { throw TransferError.closed }; try self.receive(event) }
         bulk.onTransfer = { [weak self] message in guard let self else { throw TransferError.closed }; try self.receive(message) }
+        startMaintenanceIfNeeded()
+    }
+
+    // Once attached and restored, only active readers and downloads have deadlines.
+    private var needsMaintenance: Bool {
+        closeToken == nil || !restored || !readers.isEmpty || receiving != nil
+    }
+
+    private func startMaintenanceIfNeeded() {
+        guard !isStopped, timer == nil, needsMaintenance else { return }
         timer = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
@@ -258,6 +268,7 @@ public final class TransferConnection {
                 if self.main.isActive, self.closeToken == nil {
                     self.closeToken = try? self.main.observeClose { [weak self] _ in self?.stop() }
                 }
+                if !self.needsMaintenance { self.timer = nil; return }
                 if self.main.isActive, !self.hasQueuedWork { try? self.enqueue(.tick, cost: 1) }
             }
         }
@@ -282,8 +293,9 @@ public final class TransferConnection {
     public func offerSharedShelf(itemID: UUID, url: URL) async throws { try await submit(.shelfShare(itemID, url, shelfEpoch)) }
     public func consumeSharedShelf(itemID: UUID) async throws { try await submit(.shelfAction(.shelfConsumed(itemID), shelfEpoch)) }
     public func withdrawSharedShelf(itemID: UUID) async throws { try await submit(.shelfAction(.shelfWithdraw(itemID), shelfEpoch)) }
-    public func share(_ urls: [URL], revealInDownloads: Bool = false) async throws {
-        try await submit(.share(urls, revealInDownloads: revealInDownloads))
+    public func share(_ urls: [URL], revealInDownloads: Bool = false,
+                      rootLimit: Int = TransferSourceStore.defaultRootLimit) async throws {
+        try await submit(.share(urls, revealInDownloads: revealInDownloads, rootLimit: rootLimit))
     }
     public func announce(_ id: UUID) async throws { try await submit(.announce(id)) }
     public func announceClipboard(_ manifest: TransferManifest, admitted: @escaping @MainActor () -> Bool) async throws {
@@ -559,7 +571,10 @@ public final class TransferConnection {
             ?? items.firstIndex { $0.isOffered && $0.awaitingAutomaticDownload }
     }
     private func run() async {
-        defer { worker = nil }
+        defer {
+            worker = nil
+            startMaintenanceIfNeeded()
+        }
         while !isStopped {
             let pending: Pending
             if !reliableQueue.isEmpty {
@@ -672,14 +687,14 @@ public final class TransferConnection {
                 try await sendShelf(message, version: version)
             default: try await sendShelf(message, version: version)
             }
-        case let .share(urls, revealInDownloads):
+        case let .share(urls, revealInDownloads, rootLimit):
             if ordinaryOutgoingCount >= 8 { _ = try await releaseDeliveredSources() }
             guard ordinaryOutgoingCount < 8 else { throw TransferError.announcementLimit }
             let manifest: TransferManifest
-            do { manifest = try await library.source.prepare(urls, chunkBytes: manifestChunkBytes) }
+            do { manifest = try await library.source.prepare(urls, chunkBytes: manifestChunkBytes, rootLimit: rootLimit) }
             catch TransferError.tooLarge {
                 guard try await releaseDeliveredSources() else { throw TransferError.tooLarge }
-                manifest = try await library.source.prepare(urls, chunkBytes: manifestChunkBytes)
+                manifest = try await library.source.prepare(urls, chunkBytes: manifestChunkBytes, rootLimit: rootLimit)
             }
             try live(); onOutgoing(try await library.source.list())
             try await sendOffer(manifest, revealInDownloads: revealInDownloads)

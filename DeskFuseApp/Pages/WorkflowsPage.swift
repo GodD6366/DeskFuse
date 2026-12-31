@@ -439,7 +439,12 @@ struct WorkflowsPageView: View {
     }
 
     private func stepRow(_ step: WorkflowStep, index: Int, processingCount: Int) -> some View {
-        HStack(spacing: DFSpace.m) {
+        let isShortcut = step.kind == .systemShortcut
+        let edit = {
+            if isShortcut { shortcutStep = index }
+            else { editingStep = StepEditor(index: index, step: step) }
+        }
+        return HStack(spacing: DFSpace.m) {
             Text(String(format: "%02d", index + 1))
                 .font(DFType.tiny.weight(.semibold))
                 .monospacedDigit()
@@ -449,14 +454,15 @@ struct WorkflowsPageView: View {
                 .foregroundStyle(DFPalette.accent)
             VStack(alignment: .leading, spacing: 2) {
                 Text(WorkflowPresentation.stepKind(step.kind)).font(DFType.bodyMedium)
-                Text(summary(step))
-                    .font(DFType.caption).dfSecondaryText().lineLimit(1)
+                if isShortcut {
+                    Button(summary(step), action: edit)
+                        .buttonStyle(.df(.plain, compact: true))
+                } else {
+                    Text(summary(step))
+                        .font(DFType.caption).dfSecondaryText().lineLimit(1)
+                }
             }
             Spacer(minLength: DFSpace.s)
-            if step.kind == .systemShortcut {
-                Button("绑定快捷指令…") { shortcutStep = index }
-                    .buttonStyle(.df(.plain, compact: true))
-            }
             Button {
                 Task { await model.moveStep(at: index, by: -1) }
             } label: {
@@ -476,11 +482,10 @@ struct WorkflowsPageView: View {
             .disabled(index >= processingCount - 1 || model.running)
             .accessibilityLabel("下移")
             Menu {
-                Button("编辑…") { editingStep = StepEditor(index: index, step: step) }
-                if step.kind == .systemShortcut {
-                    Button("绑定快捷指令…") { shortcutStep = index }
+                if !isShortcut {
+                    Button("编辑…", action: edit)
+                    Divider()
                 }
-                Divider()
                 Button("删除", role: .destructive) { Task { await model.removeStep(at: index) } }
                     .disabled(model.draft?.steps.count == 1)
             } label: {
@@ -497,7 +502,7 @@ struct WorkflowsPageView: View {
         .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
         .modifier(DFHoverCard())
         .contentShape(RoundedRectangle(cornerRadius: DFRadius.card, style: .continuous))
-        .onTapGesture { editingStep = StepEditor(index: index, step: step) }
+        .onTapGesture(perform: edit)
     }
 
     /// 流水线末端：结果去向（只保留 / 复制 / 粘贴，三选一）；自动运行共用这一设置。
@@ -570,7 +575,7 @@ struct WorkflowsPageView: View {
 
     private func shortcutName(_ step: WorkflowStep) -> String {
         if let binding = model.binding(for: step.shortcutID) { return binding.name }
-        return step.shortcutName.isEmpty ? "尚未绑定" : "\(step.shortcutName)（本机未绑定）"
+        return step.shortcutName.isEmpty ? "选择快捷指令…" : "选择快捷指令…（\(step.shortcutName) 本机未绑定）"
     }
 
     private var inputOptions: [(value: WorkflowInputMode, title: String)] {

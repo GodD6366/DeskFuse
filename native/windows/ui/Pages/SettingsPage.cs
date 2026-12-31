@@ -212,8 +212,6 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
                 _state.NewPairingPaused != state.NewPairingPaused ||
                 _state.PointerFullScreenGuard != state.PointerFullScreenGuard ||
                 _state.PointerShortcuts != state.PointerShortcuts || _state.PointerLocked != state.PointerLocked ||
-                _state.PointerGain != state.PointerGain || _state.PointerPollLimit != state.PointerPollLimit ||
-                _state.PointerResistance != state.PointerResistance || _state.PointerCorners != state.PointerCorners ||
                 _state.PointerSwapModifiers != state.PointerSwapModifiers || _state.FileShelfEnabled != state.FileShelfEnabled ||
                 _state.InputRoleState != state.InputRoleState || _state.ScreenCrossingEnabled != state.ScreenCrossingEnabled ||
                 ((Searching || _group == GeneralGroup.Clipboard) && !ReferenceEquals(_history, history)),
@@ -448,17 +446,6 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
 
     private void BuildPointerControls()
     {
-        const double pickerWidth = 132;
-        ComboBox Pick(string name, NativeBridge.PointerOption option, int value, int[] choices, string[] labels)
-        {
-            var control = new ComboBox { ItemsSource = labels, SelectedIndex = Array.IndexOf(choices, value), MinWidth = pickerWidth };
-            AutomationProperties.SetName(control, name);
-            control.SelectionChanged += (_, _) =>
-            {
-                if (control.SelectedIndex >= 0) _shell.Engine.SetPointerOption(option, choices[control.SelectedIndex]);
-            };
-            return control;
-        }
         ToggleSwitch Toggle(string name, NativeBridge.PointerOption option, bool value)
         {
             var control = MakeSwitch(value, enabled => _shell.Engine.SetPointerOption(option, enabled ? 1 : 0));
@@ -475,56 +462,25 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         var trail = new ComboBox
         {
             ItemsSource = new[] { "关闭", "晃动时显示", "始终显示" },
-            SelectedIndex = _shell.PointerTrailMode, MinWidth = pickerWidth,
-        };
-        var duration = new ComboBox
-        {
-            ItemsSource = Enumerable.Range(1, 10).Select(i => $"{i * 100} 毫秒").ToArray(),
-            SelectedIndex = _shell.PointerTrailDurationMs / 100 - 1, MinWidth = pickerWidth,
+            SelectedIndex = _shell.PointerTrailMode, MinWidth = 132,
         };
         AutomationProperties.SetName(trail, "指针尾迹");
-        AutomationProperties.SetName(duration, "尾迹时长");
-        var durationRow = new StackPanel();
-        durationRow.Children.Add(new Border { Height = 1, Background = DFTheme.Brush("DFDividerBrush") });
-        durationRow.Children.Add(MakeSettingRow("尾迹时长", "每段轨迹从出现到消失的时间。", duration));
-        durationRow.Visibility = trail.SelectedIndex == 0 ? Visibility.Collapsed : Visibility.Visible;
-        void SaveTrail()
+        trail.SelectionChanged += (_, _) =>
         {
-            if (trail.SelectedIndex < 0 || duration.SelectedIndex < 0) return;
-            if (!_shell.SetPointerTrail(trail.SelectedIndex, (duration.SelectedIndex + 1) * 100))
-            {
-                _shell.ShowToast("无法保存指针尾迹设置，已恢复原选项");
-                Rebuild();
-                return;
-            }
-            durationRow.Visibility = trail.SelectedIndex == 0 ? Visibility.Collapsed : Visibility.Visible;
-        }
-        trail.SelectionChanged += (_, _) => SaveTrail();
-        duration.SelectionChanged += (_, _) => SaveTrail();
-        var trailSettings = new StackPanel
-        {
-            Tag = "指针尾迹 尾迹时长 鼠标轨迹 鼠标晃动轨迹 快速晃动 来回晃动 拖尾 毫秒",
+            if (trail.SelectedIndex < 0 || _shell.SetPointerTrail(trail.SelectedIndex, _shell.PointerTrailDurationMs)) return;
+            _shell.ShowToast("无法保存指针尾迹设置，已恢复原选项");
+            Rebuild();
         };
-        trailSettings.Children.Add(MakeSettingRow("指针尾迹", "快速连续晃动 3 个来回后显示约 2 秒。拖动时隐藏。", trail));
-        trailSettings.Children.Add(durationRow);
         GeneralSection(GeneralGroup.Input, "屏幕排布",
             MakeSettingRow("键鼠共享", InputSummary(), OpenPage("排列屏幕", NavPage.Input), keywords: "自由接管 排列屏幕"));
         GeneralSection(GeneralGroup.Input, "跨屏保护",
-            MakeSettingRow("跨屏阻力", "继续向外推，或在 0.4 秒内再碰一次边缘。文件直拖不受影响。",
-                Pick("跨屏阻力", NativeBridge.PointerOption.Resistance, _state.PointerResistance, [0, 1, 2], ["无", "中", "高"])),
-            MakeSettingRow("角落保护", "从每条边的两端留出保护区，短接缝仍保留通道。",
-                Pick("角落保护", NativeBridge.PointerOption.Corners, _state.PointerCorners, [0, 3, 5, 10, 15, 20], ["关闭", "3%", "5%", "10%", "15%", "20%"]),
-                keywords: "边缘"),
             MakeSettingRow("全屏防误触", "全屏游戏或演示时阻止本机指针越界，可用快捷键临时放行。",
                 Toggle("全屏防误触", NativeBridge.PointerOption.FullScreenGuard, _state.PointerFullScreenGuard)),
             MakeSettingRow("锁定指针", "临时停留在当前设备，Ctrl + Alt + Esc 仍可紧急返回。",
                 Toggle("锁定指针", NativeBridge.PointerOption.Locked, _state.PointerLocked)));
         GeneralSection(GeneralGroup.Input, "指针移动",
-            trailSettings,
-            MakeSettingRow("远程指针速度", "仅在使用本机鼠标控制其他设备时生效。",
-                Pick("远程指针速度", NativeBridge.PointerOption.Gain, _state.PointerGain, [50, 75, 100, 125, 150, 200], ["50%", "75%", "100%", "125%", "150%", "200%"])),
-            MakeSettingRow("指针发送频率", "正常移动时的发送上限，实际频率取决于输入设备和链路。",
-                Pick("指针发送频率", NativeBridge.PointerOption.PollLimit, _state.PointerPollLimit, [0, 125, 250, 500], ["默认", "125 Hz", "250 Hz", "500 Hz"])));
+            MakeSettingRow("指针尾迹", "快速连续晃动 3 个来回后显示约 2 秒。拖动时隐藏。", trail,
+                keywords: "鼠标轨迹 鼠标晃动轨迹 拖尾"));
         GeneralSection(GeneralGroup.Input, "键盘与设备切换",
             MakeSettingRow("指针快捷键", shortcuts,
                 Toggle("指针快捷键", NativeBridge.PointerOption.Shortcuts, _state.PointerShortcuts), keywords: "跳转"),

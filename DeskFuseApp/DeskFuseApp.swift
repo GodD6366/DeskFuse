@@ -296,7 +296,11 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             statusItem?.menu = nil
             return
         }
-        toggleHistoryPanel(atPointer: false, statusButton: sender)
+        if runtime.preferences.isFeatureEnabled(.clipboard) {
+            toggleHistoryPanel(atPointer: false, statusButton: sender)
+        } else {
+            showMainWindow()
+        }
     }
 
     @objc private func showMainWindow() { presentMain(nil) }
@@ -326,7 +330,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         if historyPanelController == nil {
             let next = HistoryPanelController(
                 runtime: runtime,
-                onOpenMainWindow: { [weak self] in self?.presentMain(nil) },
+                onOpenMainWindow: { [weak self] in self?.showHistory() },
                 onOpenSettings: { [weak self] in self?.presentMain(.settings, settingsTopic: .clipboard) },
                 onFeedback: { DeskFuseSupport.feedback() },
                 onQuit: { MainRunLoopTerminationScheduler.scheduleDefaultTerminate() }

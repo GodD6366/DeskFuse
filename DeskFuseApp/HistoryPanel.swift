@@ -237,9 +237,7 @@ final class HistoryPanelModel: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             do {
-                let detail = try? await session.detail(entry.id)
-                let text = detail?.recognized?.text ?? entry.recognizedPreview ?? ""
-                guard !text.isEmpty else {
+                guard let text = try await session.recognizedText(entry.id)?.text, !text.isEmpty else {
                     self.showStatus("没有识别到可复制的图片文字。", error: true)
                     return
                 }
@@ -1844,14 +1842,11 @@ struct HistoryPanelView: View {
 
     private var moreMenu: some View {
         Menu {
-            Button("查看全部") {
+            Button("查看全部历史") {
                 onClose()
                 onOpenMainWindow()
             }
             Divider()
-            Button(model.isDockMode ? "切换为竖版面板" : "切换为横版面板") {
-                onToggleLayout()
-            }
             Menu("外观") {
                 Picker("外观", selection: Binding(
                     get: { model.appearance },
@@ -1866,10 +1861,6 @@ struct HistoryPanelView: View {
                 .labelsHidden()
             }
             Divider()
-            Button("打开 DeskFuse") {
-                onClose()
-                onOpenMainWindow()
-            }
             Button("设置…") {
                 onClose()
                 onOpenSettings()

@@ -18,12 +18,12 @@ enum SettingsGroup: String, CaseIterable {
     case appearance = "外观与启动 外观模式 浅色 深色 主题 跟随系统 登录时启动 开机 自动启动 隐藏 Dock 图标 菜单栏"
     case operation = "连接与电源 运行 保持唤醒 常亮 睡眠 休眠 暂停新配对 附近 隐私"
     case layout = "键鼠共享 屏幕排列与自由接管 屏幕布局 屏幕摆放 排布 排列屏幕"
-    case trail = "指针尾迹 尾迹时长 毫秒 鼠标轨迹 鼠标晃动轨迹 快速晃动 来回晃动 拖尾"
-    case crossing = "跨屏保护 跨屏阻力 角落保护 边缘 全屏防误触 游戏 演示 锁定指针"
-    case input = "键鼠输入 鼠标发送频率 Hz 指针速度 键盘 交换 Command Control Cmd Ctrl"
+    case trail = "指针尾迹 鼠标轨迹 鼠标晃动轨迹 快速晃动 来回晃动 拖尾"
+    case crossing = "跨屏保护 全屏防误触 游戏 演示 锁定指针"
+    case input = "键鼠输入 键盘 交换 Command Control Cmd Ctrl"
     case shortcuts = "设备切换 指针快捷键 临时放行 锁定 解锁 召回 跳转 轮换"
     case panel = "剪贴板浮窗快捷键 剪贴板快捷键 剪贴板历史快捷键 热键 唤起 录制 组合键 恢复默认"
-    case history = "历史与存储 剪贴板历史 收集 截图 自动识别图片文字 OCR 搜索 容量 大小 保存时间 保留 天数 自动清理 同步缓存上限 GB"
+    case history = "历史与存储 剪贴板历史 收集 截图 自动识别图片文字 OCR 搜索 历史容量上限 大小 保存时间 保留 天数 自动清理 GB"
     case drag = "跨屏拖动 跨屏拖放 跨屏拖拽 跨屏文件拖动 文件直拖 文件拖拽 文件拖动 文件拖放 拖文件 Finder 访达 导出拖动日志 传输 诊断"
     case shelf = "传输与暂存 文件暂存区 文件暂存抽屉 暂存抽屉快捷键 热键 拖放 晃动 局域网传输 访达 Finder 右键菜单 扩展 粘贴为文件 发送到其他电脑"
     case features = "功能管理 开启 关闭 后台"
@@ -469,20 +469,9 @@ struct SettingsPageView: View {
     }
 
     private static let historyRetentionOptions: [UInt32] = [0, 7, 14, 30, 90, 180, 365]
-    private static let syncBufferOptions: [Int] = [
-        0,
-        256 * 1_048_576,
-        512 * 1_048_576,
-        1_073_741_824,
-        2 * 1_073_741_824,
-        4 * 1_073_741_824,
-    ]
 
     @ViewBuilder private var clipboardHistorySection: some View {
         let currentRetention = runtime.preferences.historyRetentionDays ?? 0
-        let currentSyncBuffer = runtime.preferences.clipboardSyncBufferUnlimited
-            ? 0
-            : runtime.preferences.clipboardSyncBufferBytes
 
         DFSection(footer: "达到保存时间或容量上限时，优先清理最久未使用的记录。收藏与列表不受影响。", padding: DFSpace.m) {
             DFToggleRow("自动识别图片文字",
@@ -546,38 +535,6 @@ struct SettingsPageView: View {
                     }
                 }
             }
-            DFDivider()
-            DFSettingRow(title: "同步缓存上限",
-                         detail: runtime.preferences.clipboardSyncBufferUnlimited
-                            ? "仅受同步过期时间与磁盘可用空间限制。"
-                            : "跨设备同步的缓存超出上限时，优先释放较旧的内容。") {
-                Picker("同步缓存上限", selection: Binding(
-                    get: {
-                        runtime.preferences.clipboardSyncBufferUnlimited
-                            ? 0
-                            : runtime.preferences.clipboardSyncBufferBytes
-                    },
-                    set: { value in
-                        runtime.updatePreferences { prefs in
-                            if value == 0 {
-                                prefs.clipboardSyncBufferUnlimited = true
-                            } else {
-                                prefs.clipboardSyncBufferUnlimited = false
-                                prefs.clipboardSyncBufferBytes = value
-                            }
-                        }
-                    }
-                )) {
-                    ForEach(Self.syncBufferOptions, id: \.self) { bytes in
-                        Text(Self.byteSizeLabel(bytes)).tag(bytes)
-                    }
-                    if !Self.syncBufferOptions.contains(currentSyncBuffer) {
-                        Text(Self.byteSizeLabel(currentSyncBuffer)).tag(currentSyncBuffer)
-                    }
-                }
-                .labelsHidden()
-                .fixedSize()
-            }
         }
         .disabled(!runtime.preferencesLoaded)
     }
@@ -619,19 +576,6 @@ struct SettingsPageView: View {
         case 365: "最近 1 年"
         default: "最近 \(days) 天"
         }
-    }
-
-    private static func byteSizeLabel(_ bytes: Int) -> String {
-        if bytes == 0 {
-            return "不限"
-        }
-        if bytes >= 1_073_741_824, bytes % 1_073_741_824 == 0 {
-            return "\(bytes / 1_073_741_824) GB"
-        }
-        if bytes >= 1_048_576, bytes % 1_048_576 == 0 {
-            return "\(bytes / 1_048_576) MB"
-        }
-        return ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .binary)
     }
 
     // MARK: - 关于

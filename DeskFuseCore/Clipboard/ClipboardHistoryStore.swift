@@ -1040,15 +1040,24 @@ public actor ClipboardHistoryStore {
         if source == visible.first { moved.append(moved.removeFirst()) }
         else { moved.insert(moved.removeLast(), at: 0) }
 
-        if let listID {
-            let members = try db.rows("SELECT history_id FROM history_list_members WHERE list_id=? ORDER BY position,history_id",
-                                      [.text(listID)]).compactMap { $0["history_id"]?.text.flatMap(UUID.init(uuidString:)) }
-            let included = Set(visible)
-            let indices = members.indices.filter { included.contains(members[$0]) }
-            guard indices.map({ members[$0] }) == visible else { throw HistoryError.missingEntry }
-            var updated = members
-            for (index, id) in zip(indices, moved) { updated[index] = id }
-            try reorderListMembers(listID, historyIDs: updated)
+        let visibleIDs = visible.map(\.uuidString)
+        if let rawListID = listID {
+            let listID = try HistoryCollectionValidation.listID(rawListID, limits: limits.collections)
+            let now = try instant()
+            try db.transaction {
+                let slots = try db.rows("""
+                    SELECT history_id,position FROM history_list_members
+                    WHERE list_id=? AND history_id IN (SELECT value FROM json_each(?))
+                    ORDER BY position,history_id
+                    """, [.text(listID), try Self.jsonText(visibleIDs)])
+                guard slots.compactMap({ $0["history_id"]?.text }) == visibleIDs else { throw HistoryError.missingEntry }
+                for (slot, id) in zip(slots, moved) {
+                    guard let position = slot["position"]?.int else { throw HistoryError.invalidData }
+                    try setListMemberPosition(id.uuidString, in: listID, position: position)
+                }
+                try syncChangedListPositions(listID, now: now.wallMilliseconds)
+            }
+            bestEffortPostWriteMaintenance()
             return
         }
 
@@ -1060,8 +1069,8 @@ public actor ClipboardHistoryStore {
                 FROM history h LEFT JOIN text_pairs pair ON pair.rich_id=h.id\(Self.displayOrderJoin(used: used))
                 WHERE h.id IN (SELECT value FROM json_each(?)) AND h.id NOT IN (SELECT plain_id FROM text_pairs)
                 ORDER BY slot_time DESC,slot_id,h.id
-                """, [try Self.jsonText(visible.map(\.uuidString))])
-            guard slots.compactMap({ $0["id"]?.text }) == visible.map(\.uuidString) else { throw HistoryError.missingEntry }
+                """, [try Self.jsonText(visibleIDs)])
+            guard slots.compactMap({ $0["id"]?.text }) == visibleIDs else { throw HistoryError.missingEntry }
             let timestamps = Dictionary(uniqueKeysWithValues: zip(visible, slots))
             for (slot, id) in zip(slots, moved) {
                 guard let time = timestamps[id]?["used"], let slotTime = slot["slot_time"], let tie = slot["slot_id"] else {
@@ -1087,14 +1096,33 @@ public actor ClipboardHistoryStore {
             ).compactMap { $0["history_id"]?.text })
             guard existing == Set(values) else { throw HistoryError.missingEntry }
             for (position, id) in values.enumerated() {
-                try db.execute(
-                    "UPDATE history_list_members SET position=? WHERE list_id=? AND history_id=?",
-                    [.integer(Int64(position)), .text(listID), .text(id)]
-                )
+                try setListMemberPosition(id, in: listID, position: Int64(position))
                 try recordSyncMembership(historyID: id, listID: listID, present: true, position: Int64(position), now: now.wallMilliseconds)
             }
         }
         bestEffortPostWriteMaintenance()
+    }
+
+    private func setListMemberPosition(_ id: String, in listID: String, position: Int64) throws {
+        try db.execute(
+            "UPDATE history_list_members SET position=? WHERE list_id=? AND history_id=?",
+            [.integer(position), .text(listID), .text(id)]
+        )
+    }
+
+    // Earlier inserts and removals can shift local positions without updating their sync rows.
+    private func syncChangedListPositions(_ listID: String, now: Int64) throws {
+        let changes = try db.rows("""
+            SELECT m.history_id,m.position FROM history_list_members m
+            JOIN history h ON h.id=m.history_id
+            LEFT JOIN history_member_sync s ON s.list_id=m.list_id AND s.content_hash=h.content_hash AND s.present=1
+            WHERE m.list_id=? AND s.position IS NOT m.position
+              AND NOT EXISTS (SELECT 1 FROM finder_history f WHERE f.history_id=m.history_id)
+            """, [.text(listID)])
+        for row in changes {
+            guard let id = row["history_id"]?.text, let position = row["position"]?.int else { throw HistoryError.invalidData }
+            try recordSyncMembership(historyID: id, listID: listID, present: true, position: position, now: now)
+        }
     }
 
     public func recognizedText(_ id: UUID) throws -> HistoryRecognizedText? {
@@ -1242,11 +1270,16 @@ public actor ClipboardHistoryStore {
         deadlines.removeValue(forKey: offerID)
     }
 
+    private func firstOfferID(for historyID: UUID) throws -> UUID {
+        guard let row = try db.rows("SELECT id FROM offers WHERE history_id=? ORDER BY id LIMIT 1", [.text(historyID.uuidString)]).first,
+              let id = row["id"]?.text.flatMap(UUID.init(uuidString:)) else { throw HistoryError.missingEntry }
+        return id
+    }
+
     /// Local history access remains valid after the remote Offer's retention. A
     /// network BlobPull must instead use an authorized beginOfferRead token.
     public func prepare(_ historyID: UUID) throws -> PreparedClipboard {
-        guard let row = try db.rows("SELECT id FROM offers WHERE history_id=? ORDER BY id LIMIT 1", [.text(historyID.uuidString)]).first,
-              let id = row["id"]?.text.flatMap(UUID.init(uuidString:)) else { throw HistoryError.missingEntry }
+        let id = try firstOfferID(for: historyID)
         let offer = try loadOffer(id)
         guard offer.representations.reduce(0, { $0 + $1.byteCount }) <= PreparedClipboard.maximumCacheBytes else { throw ClipboardError.cacheLimit }
         var cached: [String: Data] = [:]
@@ -1277,11 +1310,16 @@ public actor ClipboardHistoryStore {
         return .file(url: url, sha256: hash, expectedSize: size)
     }
 
+    /// Local preview verifies only the selected format. Full publication still checks every format.
+    package func previewBytes(_ historyID: UUID, type: String) throws -> Data {
+        try Task.checkCancellation()
+        return try bytes(firstOfferID(for: historyID), type: type, maximum: MaterializedClipboard.maximumBytes)
+    }
+
     /// Local history publication may outlive the remote retention promise. It
     /// fully verifies every representation before returning transient bytes.
     public func materialize(_ historyID: UUID) throws -> MaterializedClipboard {
-        guard let row = try db.rows("SELECT id FROM offers WHERE history_id=? ORDER BY id LIMIT 1", [.text(historyID.uuidString)]).first,
-              let id = row["id"]?.text.flatMap(UUID.init(uuidString:)) else { throw HistoryError.missingEntry }
+        let id = try firstOfferID(for: historyID)
         let offer = try loadOffer(id)
         guard offer.representations.reduce(0, { $0 + $1.byteCount }) <= MaterializedClipboard.maximumBytes else { throw ClipboardError.cacheLimit }
         var values: [String: Data] = [:]
@@ -1437,18 +1475,24 @@ public actor ClipboardHistoryStore {
         let duration = Int64(retentionDays) * 86_400_000
         let subtraction = now.wallMilliseconds.subtractingReportingOverflow(duration)
         let cutoff = subtraction.overflow ? Int64.min : subtraction.partialValue
-        var removed = 0
-        try db.transaction {
+        let removed = try db.transaction {
             try retireExpiredOffers(now: now.uptimeMilliseconds)
-            for row in try db.rows("SELECT id FROM history WHERE last_used<? ORDER BY last_used,id", [.integer(cutoff)]) {
+            // Any offer still active after retirement protects its history row.
+            let rows = try db.rows("""
+                SELECT h.id FROM history h
+                WHERE h.last_used<? AND h.favorite=0 AND h.title=''
+                  AND NOT EXISTS (SELECT 1 FROM history_list_members m WHERE m.history_id=h.id)
+                  AND NOT EXISTS (SELECT 1 FROM protections p WHERE p.history_id=h.id)
+                  AND NOT EXISTS (SELECT 1 FROM offers o WHERE o.history_id=h.id AND o.withdrawn=0)
+                ORDER BY h.last_used,h.id LIMIT ?
+                """, [.integer(cutoff), .integer(Int64(limit))])
+            for row in rows {
                 try Task.checkCancellation()
                 guard let id = row["id"]?.text else { throw HistoryError.invalidData }
-                if try !isProtected(id, now: now.uptimeMilliseconds) {
-                    try delete(id); removed += 1
-                    if removed == limit { break }
-                }
+                try delete(id)
             }
             try dropOrphanBlobs()
+            return rows.count
         }
         try sweepFiles()
         try reconcileDeadlines()
@@ -1978,8 +2022,8 @@ public actor ClipboardHistoryStore {
         requireUnderLimit: Bool = true
     ) throws -> Bool {
         var changed = try retireExpiredOffers(now: now)
-        var entries = try db.scalar("SELECT COUNT(*) FROM history")
-        var payload = try db.scalar("SELECT COALESCE(SUM(size),0) FROM blobs")
+        var entries = limits.unlimitedEntries ? 0 : try db.scalar("SELECT COUNT(*) FROM history")
+        var payload = limits.unlimitedBytes ? 0 : try db.scalar("SELECT COALESCE(SUM(size),0) FROM blobs")
         func overLimit() -> Bool {
             (!limits.unlimitedEntries && entries > limits.entries)
                 || (!limits.unlimitedBytes && payload > limits.bytes)

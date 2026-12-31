@@ -1471,19 +1471,18 @@ final class HistoryPanelSystemQuickLook: NSObject, NSWindowDelegate {
             }
             throw NativeHistoryExportError.unsupportedFormat
         }
-        let materialized: MaterializedClipboard
+        let preferredOrder: [NativeHistoryExportFormat] = [.png, .tiff, .rtf, .plainText, .html]
+        guard let format = requested ?? preferredOrder.first(where: { entry.formats.contains($0.uti) }) else {
+            throw NativeHistoryExportError.unsupportedFormat
+        }
+        let bytes: Data
         do {
-            materialized = try await session.publication(entry.id)
+            bytes = try await session.previewBytes(entry.id, format: format)
         } catch let original as HistoryError where original == .referenceOnly || original == .missingBlob {
             guard let devices = runtime.devices, await devices.fetchClipboard(historyID: entry.id) == true else {
                 throw original
             }
-            materialized = try await session.publication(entry.id)
-        }
-        let preferredOrder: [NativeHistoryExportFormat] = [.png, .tiff, .rtf, .plainText, .html]
-        guard let format = requested ?? preferredOrder.first(where: { materialized.bytes[$0.uti] != nil }),
-              let bytes = materialized.bytes[format.uti] else {
-            throw NativeHistoryExportError.unsupportedFormat
+            bytes = try await session.previewBytes(entry.id, format: format)
         }
         let artifact = try await staging.stage(bytes, format: format, historyID: entry.id, title: title)
         return .staged(artifact)
