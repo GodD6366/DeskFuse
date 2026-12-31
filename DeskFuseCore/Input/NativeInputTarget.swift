@@ -105,11 +105,11 @@ public final class NativeInputTarget {
     /// Call only from a local UI/platform permission decision. Off synchronously
     /// closes the event gate and stops the thread; no new Grant can escape an
     /// earlier await. A later on creates a fresh thread, never revives old keys.
-    public func setAllowed(_ value: Bool) throws {
+    public func setAllowed(_ value: Bool, revocation: InputRevocation = .permissionRevoked) throws {
         guard !isStopped, main.isActive else { throw InputTargetError.unavailable }
         guard value != allowed else { return }
         allowed = value; generation += 1
-        if !value { revokeLocally(.permissionRevoked) }
+        if !value { revokeLocally(revocation) }
         onChanged()
     }
 

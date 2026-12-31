@@ -139,7 +139,7 @@ public sealed partial class MainWindow : Window, IAppShell
         }
 
         CurrentState = _engine.GetState();
-        ApplyFileShelfAvailability(CurrentState.FileShelfEnabled);
+        ApplyFileShelfAvailability(CurrentState.FileShelfEnabled, CurrentState.GameActive);
         _cardOrder = new HistoryCardOrder(() => CurrentHistory, HistoryOrderChanged);
         LoadUiPreferences(dataDirOverride, hadExistingInstall, persistInitialDefault: !isCaptureMode);
         if (integrateExplorer && !isCaptureMode && string.IsNullOrEmpty(dataDirOverride) &&
@@ -153,6 +153,7 @@ public sealed partial class MainWindow : Window, IAppShell
         {
             _pointerTrail = new PointerTrail(DispatcherQueue,
                 () => CurrentState.Controlling || _shelf?.Dragging == true, PointerTrailMode, PointerTrailDurationMs);
+            _pointerTrail.SetPaused(CurrentState.GameActive);
             _layoutProjection = new LayoutProjectionOverlay(DispatcherQueue, _engine);
             _layoutProjection.UpdateState(CurrentState);
             ApplyHistoryHotkey();
@@ -412,7 +413,7 @@ public sealed partial class MainWindow : Window, IAppShell
             _sessionLocked = locked;
             if (locked) CancelLayoutEdit();
             _layoutProjection?.SessionLocked(locked);
-            _pointerTrail?.SessionLocked(locked);
+            _pointerTrail?.SetPaused(locked || CurrentState.GameActive);
             _engine.ScreenSessionChanged(locked);
         }
         if (msg == WmQueryEndSession || msg == WmEndSession)
@@ -601,21 +602,22 @@ public sealed partial class MainWindow : Window, IAppShell
     public void SetFileShelfEnabled(bool enabled)
     {
         _pendingShelfEnabled = enabled;
-        ApplyFileShelfAvailability(enabled);
+        ApplyFileShelfAvailability(enabled, CurrentState.GameActive);
         _explorer?.Update(CurrentState, enabled, PasteAsFileEnabled);
         _engine.SetFileShelfEnabled(enabled);
     }
 
-    private void ApplyFileShelfAvailability(bool enabled)
+    private void ApplyFileShelfAvailability(bool enabled, bool gameActive)
     {
         _shelfEnabled = enabled;
         if (_trayIcon != null) _trayIcon.FileShelfEnabled = enabled;
-        if (enabled && _trayIcon != null)
+        if (enabled && !gameActive && _trayIcon != null)
             _shake ??= new ShelfDragShakeMonitor(DispatcherQueue, RevealLocalShelf, () => _shelf?.Dragging == true);
         else
         {
             _shake?.Dispose(); _shake = null;
-            _shelf?.Shutdown(); _shelf = null;
+            if (!enabled) { _shelf?.Shutdown(); _shelf = null; }
+            else if (!CurrentState.GameActive) _shelf?.HideRemote();
         }
     }
 
@@ -623,7 +625,7 @@ public sealed partial class MainWindow : Window, IAppShell
     {
         if (!_shelfEnabled) return;
         var state = _engine.GetState();
-        if (state.FileShelfEnabled) (_shelf ??= new FileShelfCluster(_engine)).RevealLocal(state.Shelf);
+        if (state.FileShelfEnabled && !state.GameActive) (_shelf ??= new FileShelfCluster(_engine)).RevealLocal(state.Shelf);
     }
 
     private void PollEngine(bool force = false)
@@ -636,9 +638,9 @@ public sealed partial class MainWindow : Window, IAppShell
         _layoutProjection?.UpdateState(state);
         _lastStateRevision = rev;
         if (_pendingShelfEnabled == state.FileShelfEnabled) _pendingShelfEnabled = null;
-        ApplyFileShelfAvailability(_pendingShelfEnabled ?? state.FileShelfEnabled);
+        ApplyFileShelfAvailability(_pendingShelfEnabled ?? state.FileShelfEnabled, state.GameActive);
         _explorer?.Update(state, _shelfEnabled, PasteAsFileEnabled);
-        if (!_shelfEnabled)
+        if (!_shelfEnabled || state.GameActive)
         {
             _shelfRevealSerial = state.Shelf.RevealSerial;
             _shelfHideSerial = state.Shelf.HideSerial;
@@ -683,7 +685,7 @@ public sealed partial class MainWindow : Window, IAppShell
             ShowToast(state.ClipboardNotice);
         stateSig += $"|{state.PointerFullScreenGuard}|{state.PointerLocked}|{state.PointerShortcuts}|{state.PointerGain}|{state.PointerSwapModifiers}|{state.PointerResistance}|{state.PointerPollLimit}|{state.PointerCorners}";
         stateSig += $"|{state.GroupPauseEnabled}|{state.InputEmergencyPaused}|{state.FreeHandoff}|{state.ShareLocalMouse}|{state.ShareLocalKeyboard}|{state.HandoffReady}|{state.FileDragAvailable}";
-        if (!force && !historyChanged && stateSig == _lastStateSignature &&
+        if (!force && !historyChanged && state.GameActive == CurrentState.GameActive && stateSig == _lastStateSignature &&
             state.Peers.Select(p => p.TransferAvailable)
                 .SequenceEqual(CurrentState.Peers.Select(p => p.TransferAvailable)) &&
             state.Peers.Select(p => (p.PlaybackVolume, p.ShareTrend, p.TrendAvailable, p.ShortTrend, p.LongTrend, p.ClipboardSend, p.ClipboardReceive))
@@ -698,7 +700,8 @@ public sealed partial class MainWindow : Window, IAppShell
             state.Peers.Select(p => (p.DeviceKey, p.Name, p.Connected, p.ScreenLinkAvailable, p.ScreenLinkEnabled, p.ScreenLinkStatus, p.SystemAudioAvailable, p.SystemAudioMode, p.SystemAudioStatus))
                 .SequenceEqual(CurrentState.Peers.Select(p => (p.DeviceKey, p.Name, p.Connected, p.ScreenLinkAvailable, p.ScreenLinkEnabled, p.ScreenLinkStatus, p.SystemAudioAvailable, p.SystemAudioMode, p.SystemAudioStatus)))) return;
         _lastStateSignature = stateSig;
-        ApplyPointerHotkeys(_powerEnabled && state.PointerShortcuts && state.Connected && state.ScreenCrossingEnabled &&
+        _pointerTrail?.SetPaused(_sessionLocked || state.GameActive);
+        ApplyPointerHotkeys(!state.GameActive && _powerEnabled && state.PointerShortcuts && state.Connected && state.ScreenCrossingEnabled &&
             state.InputRoleState == "activeController");
         CurrentState = state;
         if (!ApplyAwakeMode(KeepAwakeMode)) ShowToast("无法更改保持唤醒状态，请检查系统电源设置");
@@ -820,7 +823,7 @@ public sealed partial class MainWindow : Window, IAppShell
             ? "发送中"
             : CurrentState.ControlledByMac
                 ? "接收中"
-                : CurrentState.InputRoleState == "controlledPaused"
+                : CurrentState.GameActive || CurrentState.InputRoleState == "controlledPaused"
                     ? "已暂停"
                     : ((CurrentState.InputRoleState == "activeController" || CurrentState.HandoffReady) && CurrentState.Connected &&
                        CurrentState.ScreenCrossingEnabled && CurrentState.PeerIncludedInLayout)

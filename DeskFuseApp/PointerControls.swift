@@ -111,11 +111,11 @@ final class PointerControls: ObservableObject {
         return true
     }
 
-    func stop() {
+    func stop(preservingLock: Bool = false) {
         hotKeys.stop()
         shortcuts.removeAll()
         resetCapture()
-        locked = false
+        if !preservingLock { locked = false }
     }
 
     func resetCapture() {

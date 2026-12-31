@@ -250,6 +250,7 @@ public sealed class EngineState
     [JsonPropertyName("clipboardEnabled")] public bool ClipboardEnabled { get; set; } = true;
     [JsonPropertyName("inputAllowed")] public bool InputAllowed { get; set; }
     [JsonPropertyName("canControl")] public bool CanControl { get; set; }
+    [JsonPropertyName("gameActive")] public bool GameActive { get; set; }
     [JsonPropertyName("controlling")] public bool Controlling { get; set; }
     [JsonPropertyName("controlledByMac")] public bool ControlledByMac { get; set; }
     [JsonPropertyName("inputRoleState")] public string InputRoleState { get; set; } = "waitingForController";

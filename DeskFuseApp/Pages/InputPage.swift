@@ -22,6 +22,10 @@ struct InputPageView: View {
                     actionTitle: "恢复本机共享", action: { model.resumeInputLocally() }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if model.gameActive {
+                DFEmptyState(icon: .keyboard, title: "游戏期间已暂停键鼠共享",
+                             message: "切出或退出游戏后，将按原设置自动恢复。")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if model.showsInputLayout {
                 layoutView
             } else {

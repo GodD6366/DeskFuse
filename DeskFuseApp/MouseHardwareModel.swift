@@ -138,7 +138,11 @@ final class MouseHardwareModel: ObservableObject {
     @Published private(set) var mxRemapError: String? {
         didSet { DFLog.change("mouse-hardware", "mxRemapError", from: oldValue, to: mxRemapError, level: .warning) }
     }
-    @Published private(set) var mxRecoveryManifest: String?
+    @Published private(set) var mxRecoveryManifest: String? {
+        didSet {
+            if gameActive { reconcileBackground() }
+        }
+    }
     @Published private(set) var g502RemapActive = false
     @Published private(set) var g502RemapPressCount = 0
     @Published private(set) var g502RemapError: String? {
@@ -169,6 +173,8 @@ final class MouseHardwareModel: ObservableObject {
     private var mxIntentContinuation: AsyncStream<MouseIntentEvent>.Continuation?
     private var mxToken: UUID?
     private var mxDesired: MXRemapDesired?
+    private var gameActive = false
+    private var backgroundRequested = false
     private var mxBackground: Task<Void, Never>?
     private var mxInventory: Task<Void, Never>?
     private var mxRetryAt: ContinuousClock.Instant?
@@ -263,6 +269,28 @@ final class MouseHardwareModel: ObservableObject {
     /// Process-wide inventory and remap coordinator. It is idempotent and is
     /// not page-scoped: leaving the mouse page must not restore the buttons.
     func startBackground() {
+        backgroundRequested = true
+        reconcileBackground()
+    }
+
+    func setGameActive(_ active: Bool) {
+        guard gameActive != active else { return }
+        gameActive = active
+        if active {
+            requestLocalMXStop()
+            requestLocalG502Stop()
+            stopInputDiversion()
+        }
+        reconcileBackground()
+    }
+
+    private func reconcileBackground() {
+        // Keep recovery running until hardware confirms the original button assignments.
+        guard backgroundRequested, !gameActive || mxRecoveryManifest != nil else {
+            mxBackground?.cancel(); mxBackground = nil
+            mxInventory?.cancel(); mxInventory = nil
+            return
+        }
         if mxBackground == nil {
             mxBackground = Task { [weak self] in
                 while !Task.isCancelled {
@@ -280,7 +308,7 @@ final class MouseHardwareModel: ObservableObject {
     }
 
     private func reconcileWheelModes() async {
-        guard running, !busy, !helper.isRunning, mxArmTask == nil, mxStopTask == nil,
+        guard !gameActive, running, !busy, !helper.isRunning, mxArmTask == nil, mxStopTask == nil,
               mxRecoveryManifest == nil, manager.hasWheelSelection else { return }
         let addresses = Set(inventory.options.filter { $0.model != .g502Lightspeed }.compactMap(\.address))
         wheelChecks = wheelChecks.filter { addresses.contains($0.key) }
@@ -380,7 +408,7 @@ final class MouseHardwareModel: ObservableObject {
 
     private func localMXConfiguration() -> (MXRemapDesired, MouseProfile)? {
         let lease = remoteMXLease()
-        guard mxBackground != nil, running, !helper.isRunning, mxRecoveryManifest == nil,
+        guard !gameActive, mxBackground != nil, running, !helper.isRunning, mxRecoveryManifest == nil,
               localMXMappingEnabled?() == true,
               let profile = lease == nil ? localMXProfile?() : acknowledgedProfile?(),
               let address = inventory.options.first(where: { $0.model == .mxMaster3 && $0.address != nil })?.address,
@@ -616,7 +644,7 @@ final class MouseHardwareModel: ObservableObject {
 
     private func localG502Configuration() -> (MXRemapDesired, MouseProfile)? {
         let lease = remoteMXLease()
-        guard mxBackground != nil, running, !helper.isRunning,
+        guard !gameActive, mxBackground != nil, running, !helper.isRunning,
               localMXMappingEnabled?() == true, lease != nil || canAcceptLocalMXButtons(),
               let profile = lease == nil ? localMXProfile?() : acknowledgedProfile?(),
               let address = inventory.options.first(where: { $0.model == .g502Lightspeed && $0.address != nil })?.address,
@@ -1100,7 +1128,7 @@ final class MouseHardwareModel: ObservableObject {
             guard self.helper.phase == .preparing, self.helperRunning else {
                 throw NativeHIDDivertHelperError.notPrepared
             }
-            guard self.canDeliverIntents?() == true else {
+            guard !self.gameActive, self.canDeliverIntents?() == true else {
                 throw NativeHIDDivertHelperError.invalidRequest(
                     "远端控制已停止；不 arm，避免按键被接管后无法送达"
                 )
@@ -1195,7 +1223,7 @@ final class MouseHardwareModel: ObservableObject {
                 "profile 尚未 Ack"
             )
         }
-        guard canDeliverIntents?() == true else {
+        guard !gameActive, canDeliverIntents?() == true else {
             throw NativeHIDDivertHelperError.invalidRequest(
                 "远端键鼠控制未就绪"
             )
@@ -1240,10 +1268,17 @@ final class MouseHardwareModel: ObservableObject {
                             self?.handleManagedOverflow()
                         }
                     }
+                },
+                beforeDeviceWrite: { [weak self] in
+                    guard self?.gameActive == false else { throw CancellationError() }
                 }
             )
             productionSessionID = receipt.arm.sessionID
             productionManifestPath = receipt.arm.manifestPath
+            guard !gameActive else {
+                await stopManagedDivert()
+                throw CancellationError()
+            }
             helperNotice = "生产路径已用 recovery evidence 打开 gate；manifest: \(receipt.arm.manifestPath)"
             return receipt
         } catch {
@@ -1258,6 +1293,7 @@ final class MouseHardwareModel: ObservableObject {
     // MARK: - Intent delivery
 
     private func receiveHelperIntent(_ event: MouseIntentEvent) {
+        guard !gameActive else { return }
         guard let deliverIntent else {
             if helper.phase == .stopping || helper.phase == .restored { return }
             helperError = "按键事件没有可用的现有输入流；已请求 helper 恢复。"
@@ -1276,6 +1312,7 @@ final class MouseHardwareModel: ObservableObject {
     }
 
     private func receiveManagedIntent(_ event: MouseIntentEvent) {
+        guard !gameActive else { return }
         do {
             guard let deliverIntent else {
                 throw InputControllerError.unavailable
@@ -1295,8 +1332,8 @@ final class MouseHardwareModel: ObservableObject {
     // MARK: - Stop and recovery
 
     private func performStop() async {
-        mxBackground?.cancel(); mxBackground = nil
-        mxInventory?.cancel(); mxInventory = nil
+        backgroundRequested = false
+        reconcileBackground()
         inventory.stop()
         wheelChecks.removeAll()
         await stopMXRemap()

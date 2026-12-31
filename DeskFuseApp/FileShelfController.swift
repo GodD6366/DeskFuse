@@ -84,7 +84,7 @@ final class FileShelfController: NSObject, NSWindowDelegate {
 
     func start(runtime: AppRuntime) {
         boundRuntime = runtime
-        guard runtime.preferences.fileShelfAvailable, monitor == nil else { return }
+        guard runtime.preferences.fileShelfAvailable, runtime.devices?.gameActive != true, monitor == nil else { return }
         monitor = FileShelfShakeMonitor(ignore: { [weak self] window in
             guard let self, let window else { return false }
             return self.panels.contains { $0 === window }
@@ -114,7 +114,7 @@ final class FileShelfController: NSObject, NSWindowDelegate {
     }
 
     func toggle(runtime: AppRuntime) {
-        guard runtime.preferences.fileShelfAvailable else { return }
+        guard runtime.preferences.fileShelfAvailable, runtime.devices?.gameActive != true else { return }
         if !panels.isEmpty { close(); return }
         let anchor = pointerAnchor()
         present(runtime: runtime, anchor: anchor)
@@ -122,7 +122,7 @@ final class FileShelfController: NSObject, NSWindowDelegate {
     }
 
     func show(runtime: AppRuntime, anchor: ShelfAnchor? = nil) {
-        guard runtime.preferences.fileShelfAvailable else { return }
+        guard runtime.preferences.fileShelfAvailable, runtime.devices?.gameActive != true else { return }
         present(runtime: runtime, anchor: anchor ?? currentAnchor)
     }
 

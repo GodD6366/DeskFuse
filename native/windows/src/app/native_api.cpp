@@ -282,6 +282,7 @@ DFW_API char* dfw_get_state_json(DfwHandle* handle) {
         root["inputAllowed"] = Json(s.inputAllowed);
         root["canControl"] = Json(s.canControl);
         root["controlling"] = Json(s.controlling);
+        root["gameActive"] = Json(s.gameActive);
         root["controlledByMac"] = Json(s.controlledByMac);
         root["inputRoleState"] = Json(roleStateName(s.inputRoleState));
         root["inputControllerName"] = Json(s.inputControllerName);

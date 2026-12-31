@@ -47,7 +47,7 @@ extension DevicesModel {
     }
 
     func canReceiveLayoutPreview(from peer: DevicesPeerSession) -> Bool {
-        guard peer.layoutPreviewAvailable else { return false }
+        guard !gameActive, peer.layoutPreviewAvailable else { return false }
         if freeHandoffEnabled { return canSendLayoutPreview(to: peer) }
         return layoutPeerReady(peer) && !canConfigureInputLayout && inputEnvironment?.controlledByPeer == peer.id.fingerprint
     }

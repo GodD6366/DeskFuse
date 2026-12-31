@@ -35,17 +35,19 @@ final class MouseProfilesModel: ObservableObject {
     private var generation: UInt64 = 0
     private let standardMapper = StandardMouseMapper()
     private var environmentMonitor: Task<Void, Never>?
+    private var gameActive = false
     private(set) var featureAllowsMapping = true
     var onMappingEnabled: ((Bool) -> Void)?
 
     var selected: MouseProfile? { profiles.first { $0.id == selection } }
     var canPublish: Bool { connection?.isStopped == false }
-    var mappingEnabled: Bool { standardEnabled && featureAllowsMapping }
+    private var localMouseEnabled: Bool { featureAllowsMapping && !gameActive && !closed }
+    var mappingEnabled: Bool { standardEnabled && localMouseEnabled }
 
     init(directory: URL) { store = MouseProfileStore(directory: directory) }
 
     private func startStandardMapping() {
-        guard !closed, environmentMonitor == nil, standardEnabled, featureAllowsMapping else { return }
+        guard environmentMonitor == nil, mappingEnabled else { return }
         environmentMonitor = Task { [weak self] in
             if self?.loaded == false { await self?.refresh() }
             while !Task.isCancelled {
@@ -71,6 +73,15 @@ final class MouseProfilesModel: ObservableObject {
         reconcileWheel()
     }
 
+    func setGameActive(_ active: Bool) {
+        guard gameActive != active, !closed else { return }
+        gameActive = active
+        // Release a held replacement now so the game receives the next mouse-up.
+        if active { standardMapper.close() }
+        reconcileStandardMapping()
+        reconcileWheel()
+    }
+
     func setReverseWheel(_ enabled: Bool) {
         reverseWheel = enabled
         UserDefaults.standard.set(enabled, forKey: Self.reverseWheelKey)
@@ -86,12 +97,11 @@ final class MouseProfilesModel: ObservableObject {
     func stopLocalWheelGlide() { wheelEngine.stopGlide() }
 
     private func reconcileWheel() {
-        let allowed = featureAllowsMapping && !closed
-        wheelEngine.configure(reverse: reverseWheel && allowed, smooth: smoothWheel && allowed)
+        wheelEngine.configure(reverse: reverseWheel && localMouseEnabled, smooth: smoothWheel && localMouseEnabled)
     }
 
     private func reconcileStandardMapping() {
-        if standardEnabled && featureAllowsMapping {
+        if mappingEnabled {
             startStandardMapping()
         } else {
             environmentMonitor?.cancel()

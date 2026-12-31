@@ -1527,6 +1527,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             dragTarget.admissionFailure = { [weak self, weak files] acceptedDrop in
                 guard let self, self.transfer === files, let coordinator = self.coordinator else { return "stale-connection" }
                 guard !coordinator.inputEmergencyPaused else { return "emergency-pause" }
+                if coordinator.gameActive && !acceptedDrop { return "game-active" }
                 guard coordinator.connectionBlocks.isEmpty else { return "connection-blocked" }
                 if let issue = self.fileDragAvailabilityIssue { return issue }
                 guard self.receiveFiles else { return "file-reception-off" }
@@ -2943,6 +2944,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             case .controllerPresence, .controllerSelection, .forgetControllerEnvironment:
                 self.coordinator?.receiveInputEnvironment(message, from: self)
             case .request:
+                self.coordinator?.gameMonitor?.refresh()
                 try target.receiveLease(message)
             case .renew, .release:
                 try target.receiveLease(message)
@@ -3002,7 +3004,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             await previous?.value
             guard let self, let opened, self.main === opened, opened.isActive else { return }
             let outgoing: InputLeaseWireMessage
-            if self.coordinator?.inputEmergencyPaused == true,
+            if self.coordinator?.inputSharingPaused == true,
                case let .controllerPresence(isController, ssid, preferred, claimed, _) = message {
                 outgoing = .controllerPresence(isController: isController, ssid: ssid, preferredController: preferred,
                                                claimedAtMs: claimed, receiverPaused: true)
@@ -3256,7 +3258,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     func setInputTargetAllowed(_ allowed: Bool) throws {
-        try inputTarget?.setAllowed(allowed)
+        try inputTarget?.setAllowed(allowed, revocation: coordinator?.gameActive == true ? .leave : .permissionRevoked)
     }
 
     func revokeInputTarget() {
