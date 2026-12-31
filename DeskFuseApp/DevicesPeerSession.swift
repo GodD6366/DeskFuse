@@ -2916,6 +2916,10 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             guard let self, self.inputTarget === target else { return false }
             return self.fileDragTarget?.admitEntry(lease: lease, dragAnchor: dragAnchor) ?? (dragAnchor == nil)
         }
+        target.onDragWillRelease = { [weak self, weak target] leaseID in
+            guard let self, let target, self.inputTarget === target else { return }
+            self.fileDragTarget?.willRelease(leaseID: leaseID)
+        }
         target.onChanged = { [weak self, weak target] in
             guard let self, let target, self.inputTarget === target else { return }
             self.inputReceiving = target.allowed

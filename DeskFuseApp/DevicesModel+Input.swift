@@ -1485,6 +1485,7 @@ extension DevicesModel {
                         pointerIsClamped: false, unavailable: unavailableLayoutDisplays(layout)
                        ), carrying || pointerControls.permit(crossing, in: layout, point: source.currentAnchor, dx: dx, dy: dy) {
                         if crossing.intent == .returnLocal {
+                            if carrying { DFLog.fileDrag(.source, fileDragSource.dragID, "return-before-release", "route=layout") }
                             boundaryReturn = crossing.entry
                             endInputControl(); return
                         }
@@ -1503,6 +1504,7 @@ extension DevicesModel {
                        boundary.shouldReturn(anchor: source.currentAnchor, dx: dx, dy: dy),
                        let edge = ScreenLayoutEdge(rawValue: boundary.side.rawValue),
                        carrying || pointerControls.permit(edge.opposite, bounds: boundary.remote, point: source.currentAnchor, dx: dx, dy: dy) {
+                        if carrying { DFLog.fileDrag(.source, fileDragSource.dragID, "return-before-release", "route=boundary") }
                         boundaryReturn = boundary.localReturn(from: source.currentAnchor)
                         endInputControl(); return
                     }
@@ -1673,8 +1675,18 @@ extension DevicesModel {
             fileDragSource.traceEdge(press, "handoff", "items=\(carry.summary.items.count) pending=\(session.fileDragPendingCount)",
                                      dragID: carry.summary.dragID)
         }
-        boundaryCooldown = NativePairingClock.milliseconds + 1_000
+        let attemptCooldown = NativePairingClock.milliseconds + 1_000
+        boundaryCooldown = attemptCooldown
         await beginInputControl(session: session, entry: landing, boundary: boundary, crossing: crossing, displayID: displayID, fileDrag: carry)
+        // A new physical press invalidates the pending handoff. Let its own
+        // samples pass through normal file detection, never reuse the old carry
+        // or clear a return guard installed by a later input transition.
+        if let dragPress, let carry, !inputControlling, !startingInput, boundaryCooldown == attemptCooldown,
+           CGEventSource.buttonState(.hidSystemState, button: .left),
+           CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) != dragPress {
+            boundaryCooldown = 0
+            DFLog.fileDrag(.source, carry.summary.dragID, "cooldown-cleared", "reason=new-press")
+        }
         if crossing != nil, !inputControlling { activeLayoutDisplay = nil }
     }
 

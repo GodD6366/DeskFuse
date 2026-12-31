@@ -81,6 +81,7 @@ final class FileDragTargetCoordinator {
         return foreground.admitEntry(lease: lease, dragAnchor: dragAnchor)
     }
 
+    func willRelease(leaseID: UUID) { foreground?.willRelease(leaseID: leaseID) }
     func leaseEnded() { foreground?.leaseEnded() }
 
     func remoteEnded(dragID: UUID, reason: FileDragEndReason) {
@@ -123,6 +124,10 @@ private final class FileDragTargetBatch: NSObject {
     private var graceTask: Task<Void, Never>?
     private var staging: URL?
     private var transferID: UUID?
+    private var pendingEvent: NSEvent?
+    private var promiseDeadline: Task<Void, Never>?
+    private var releaseQueued = false
+    private var usingFileURLs = false
     private var sessionActive = false
     var ownsPointer: Bool { sessionActive || (machine.isActive && !hasAcceptedDrop) }
     private var writing: Task<Void, any Error>?
@@ -245,7 +250,7 @@ private final class FileDragTargetBatch: NSObject {
         if let admissionFailure { return rejectEntry(admissionFailure) }
         guard let panel else { return rejectEntry("host-missing") }
         guard panel.leaseID == lease.id else { return rejectEntry("lease-mismatch") }
-        guard panel.expectedPress == nil else { return rejectEntry("entry-pending") }
+        guard panel.expectedPress == nil, pendingEvent == nil else { return rejectEntry("entry-pending") }
         guard !CGEventSource.buttonState(.hidSystemState, button: .left) else { return rejectEntry("local-press") }
         guard let display = UInt32(lease.displayID), let point = panel.pressPoint(at: dragAnchor, display: display) else {
             return rejectEntry("host-not-hit")
@@ -262,6 +267,11 @@ private final class FileDragTargetBatch: NSObject {
     }
 
     fileprivate func startDrag(in view: FileDragHostView, event: NSEvent) {
+        // A second press must never inherit the previous gesture's files.
+        if pendingEvent != nil {
+            cancelPendingDrag(reason: "host-new-press")
+            return
+        }
         guard let panel, let expected = panel.expectedPress, view.window === panel, event.window === panel else {
             DFLog.fileDrag(.target, dragID, "press-ignored", "reason=unexpected-host", warning: true)
             return
@@ -285,30 +295,79 @@ private final class FileDragTargetBatch: NSObject {
         panel.expectedPress = nil
         guard case let .armed(summary) = machine.phase else { _ = rejectEntry("not-armed"); return }
         if let admissionFailure { _ = rejectEntry(admissionFailure); return }
-        let point = view.convert(event.locationInWindow, from: nil)
+        // Some attachment fields inspect only the initial drag items. Give a
+        // fast transfer a chance to supply real NSURL writers on the first pass.
+        // The panel continues receiving motion; never wait on the input thread.
+        pendingEvent = event
+        if releaseQueued { beginNativeDrag(reason: "release"); return }
+        view.showPreview(for: summary.items[0], at: event)
+        DFLog.fileDrag(.target, dragID, "press-confirmed", "offer=\(transferID != nil)")
+        promiseDeadline = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            self?.beginNativeDrag(reason: "deadline")
+        }
+        prefetchIfReady()
+    }
+
+    fileprivate func trackDrag(_ event: NSEvent) {
+        guard pendingEvent != nil, let panel, event.window === panel, let cg = event.cgEvent,
+              MacSyntheticInput.isSynthetic(userData: cg.getIntegerValueField(.eventSourceUserData),
+                                            sourcePID: cg.getIntegerValueField(.eventSourceUnixProcessID)) else { return }
+        pendingEvent = event
+        (panel.contentView as? FileDragHostView)?.movePreview(to: event)
+    }
+
+    func willRelease(leaseID: UUID) {
+        guard panel?.leaseID == leaseID, case .armed = machine.phase else { return }
+        // The press may still be in the AppKit event queue. In either order
+        // start immediately, without delaying or synthesizing another release.
+        releaseQueued = true
+        beginNativeDrag(reason: "release")
+    }
+
+    fileprivate func cancelPendingDrag(reason: String) {
+        guard pendingEvent != nil else { return }
+        run(.sessionEnded(accepted: false, now: NativePairingClock.milliseconds), reason: reason)
+    }
+
+    private func clearPendingDrag() {
+        promiseDeadline?.cancel()
+        promiseDeadline = nil
+        pendingEvent = nil
+        (panel?.contentView as? FileDragHostView)?.hidePreview()
+    }
+
+    private func beginNativeDrag(urls: [URL]? = nil, reason: String) {
+        guard let event = pendingEvent, case let .armed(summary) = machine.phase else { return }
+        clearPendingDrag()
+        guard let panel, let view = panel.contentView as? FileDragHostView,
+              view.window === panel, event.window === panel else { _ = rejectEntry("host-missing"); return }
+        if let admissionFailure { _ = rejectEntry(admissionFailure); return }
+        usingFileURLs = urls != nil
         let items = summary.items.enumerated().map { index, item -> NSDraggingItem in
-            // NSFilePromiseProvider raises an exception for a non-file UTI.
-            let ext = (item.name as NSString).pathExtension
-            let inferred = ext.isEmpty ? nil : UTType(filenameExtension: ext)
-            let type: UTType = item.isDirectory ? .folder : (inferred.flatMap { $0.conforms(to: .data) ? $0 : nil } ?? .data)
-            let delegate = FileDragPromise(name: item.name) { [weak self] url, completion in
-                guard let self, self.machine.phase.summary?.dragID == summary.dragID else {
-                    DFLog.fileDrag(.target, summary.dragID, "promise-rejected", "index=\(index) reason=inactive", warning: true)
-                    completion.call(FileDragError.notActive); return
+            let type = item.dragType
+            let dragItem: NSDraggingItem
+            if let urls {
+                dragItem = NSDraggingItem(pasteboardWriter: urls[index] as NSURL)
+            } else {
+                let delegate = FileDragPromise(name: item.name) { [weak self] url, completion in
+                    guard let self, self.machine.phase.summary?.dragID == summary.dragID else {
+                        DFLog.fileDrag(.target, summary.dragID, "promise-rejected", "index=\(index) reason=inactive", warning: true)
+                        completion.call(FileDragError.notActive); return
+                    }
+                    self.promiseRequested(index: index, url: url) { completion.call($0) }
                 }
-                self.promiseRequested(index: index, url: url) { completion.call($0) }
+                let provider = FileDragProvider(fileType: type.identifier, delegate: delegate)
+                provider.setLogContext(dragID: summary.dragID, index: index)
+                provider.userInfo = delegate
+                providers.append(provider)
+                dragItem = NSDraggingItem(pasteboardWriter: provider)
             }
-            let provider = FileDragProvider(fileType: type.identifier, delegate: delegate)
-            provider.setLogContext(dragID: summary.dragID, index: index)
-            provider.userInfo = delegate
-            providers.append(provider)
-            let dragItem = NSDraggingItem(pasteboardWriter: provider)
-            let side: CGFloat = 56
-            let frame = NSRect(x: point.x - side / 2 + CGFloat(index) * 6, y: point.y - side / 2 - CGFloat(index) * 6, width: side, height: side)
-            dragItem.setDraggingFrame(frame, contents: NSWorkspace.shared.icon(for: type))
+            dragItem.setDraggingFrame(view.iconFrame(at: event, index: index), contents: NSWorkspace.shared.icon(for: type))
             return dragItem
         }
-        DFLog.fileDrag(.target, dragID, "native-start", "items=\(items.count)")
+        DFLog.fileDrag(.target, dragID, "native-start",
+                       "items=\(items.count) mode=\(usingFileURLs ? "file-url" : "promise") reason=\(reason)")
         let session = view.beginDraggingSession(with: items, event: event, source: view)
         session.animatesToStartingPositionsOnCancelOrFail = false
         session.draggingFormation = .pile
@@ -325,10 +384,10 @@ private final class FileDragTargetBatch: NSObject {
         prefetchIfReady()
     }
 
-    // A transfer offer alone is not permission to download. The real AppKit
-    // session must also have started on the authenticated, held-button lease.
+    // An offer or Enter alone cannot start a download. AppKit must have
+    // delivered the authenticated press to this lease's host first.
     private func prefetchIfReady() {
-        guard case .dragging = machine.phase, let transferID else { return }
+        guard pendingEvent != nil || sessionActive, let transferID, downloadTask == nil else { return }
         if let admissionFailure {
             DFLog.fileDrag(.target, dragID, "prefetch-rejected", "reason=\(admissionFailure)", warning: true)
             return
@@ -405,6 +464,7 @@ private final class FileDragTargetBatch: NSObject {
     private func execute(_ effect: FileDragTargetMachine.Effect) {
         switch effect {
         case .dismissDragWindow:
+            clearPendingDrag()
             if let panel {
                 self.panel = nil
                 owner?.onDismiss(panel.leaseID)
@@ -507,7 +567,7 @@ private final class FileDragTargetBatch: NSObject {
 
     private func pullFinished() {
         guard let staging, let summary = machine.phase.summary,
-              providers.count == summary.items.count else {
+              pendingEvent != nil || providers.count == summary.items.count else {
             run(.pullFailed("文件接收已停止。"), reason: "staging-mismatch")
             return
         }
@@ -522,9 +582,13 @@ private final class FileDragTargetBatch: NSObject {
             run(.pullFailed("未找到已接收的文件。"), reason: "staging-missing")
             return
         }
-        for (provider, url) in zip(providers, urls) { provider.publish(url) }
         pullDone = true
         DFLog.fileDrag(.target, dragID, "files-verified", "items=\(urls.count) accepted=\(acceptedSession)")
+        if pendingEvent != nil {
+            beginNativeDrag(urls: urls, reason: "verified")
+            return
+        }
+        for (provider, url) in zip(providers, urls) { provider.publish(url) }
         settleDelivery()
     }
 
@@ -532,6 +596,12 @@ private final class FileDragTargetBatch: NSObject {
         // Preloading and hover queries do not commit a drop. A target can ask
         // for URLs, promises, or both, including after the drag session ends.
         guard pullDone, case .pulling = machine.phase else { return }
+        if usingFileURLs {
+            // A native URL drag has no promise callback. Only the destination's
+            // accepted operation ends it; verification alone never commits it.
+            if acceptedSession && !sessionActive { run(.pullFinished, reason: "accepted-file-urls") }
+            return
+        }
         if let summary = machine.phase.summary, delivered.count == summary.items.count {
             if !sessionActive { run(.pullFinished, reason: "promises-written") }
             return
@@ -622,7 +692,7 @@ private final class FileDragTargetBatch: NSObject {
         let transferID = self.transferID
         let staging = self.staging
         self.transferID = nil; self.staging = nil; pullDone = false
-        let retained = keepURLs && providers.contains { $0.providedURL }
+        let retained = keepURLs && (usingFileURLs || providers.contains { $0.providedURL })
         if staging != nil || transferID != nil || !providers.isEmpty {
             DFLog.fileDrag(.target, dragID, "cleanup", "retain=\(retained) staging=\(staging != nil) transfer=\(transferID != nil)")
         }
@@ -700,17 +770,60 @@ private final class FileDragPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+private extension FileDragItem {
+    // NSFilePromiseProvider raises an exception for a non-file UTI.
+    var dragType: UTType {
+        if isDirectory { return .folder }
+        let ext = (name as NSString).pathExtension
+        guard !ext.isEmpty, let type = UTType(filenameExtension: ext), type.conforms(to: .data) else { return .data }
+        return type
+    }
+}
+
 private final class FileDragHostView: NSView, NSDraggingSource {
     private weak var coordinator: FileDragTargetBatch?
+    private var preview: NSImage?
+    private var previewFrame = NSRect.zero
     init(frame: NSRect, coordinator: FileDragTargetBatch) {
         self.coordinator = coordinator
         super.init(frame: frame)
     }
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
 
+    // Keep the leading icon under the pointer until AppKit takes over.
+    // Drawing it here adds no subview that could intercept a new press.
+    func iconFrame(at event: NSEvent, index: Int) -> NSRect {
+        let point = convert(event.locationInWindow, from: nil)
+        let side: CGFloat = 56
+        return NSRect(x: point.x - side / 2 + CGFloat(index) * 6, y: point.y - side / 2 - CGFloat(index) * 6, width: side, height: side)
+    }
+
+    func showPreview(for item: FileDragItem, at event: NSEvent) {
+        preview = NSWorkspace.shared.icon(for: item.dragType)
+        movePreview(to: event)
+    }
+
+    func movePreview(to event: NSEvent) {
+        setNeedsDisplay(previewFrame)
+        previewFrame = iconFrame(at: event, index: 0)
+        setNeedsDisplay(previewFrame)
+    }
+
+    func hidePreview() {
+        preview = nil
+        setNeedsDisplay(previewFrame)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        preview?.draw(in: previewFrame, from: .zero, operation: .sourceOver, fraction: 0.85)
+    }
+
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) { coordinator?.startDrag(in: self, event: event) }
+    override func mouseDragged(with event: NSEvent) { coordinator?.trackDrag(event) }
+    override func mouseUp(with event: NSEvent) { coordinator?.cancelPendingDrag(reason: "host-released") }
 
     // NSDraggingSource
     static let copyOperations: NSDragOperation = [.copy, .generic]

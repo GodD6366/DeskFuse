@@ -13,6 +13,8 @@ public final class NativeInputTarget {
     public var onInputLeasePrepared: @MainActor (InputLease) async -> Bool = { _ in true }
     /// A held left button on Enter is reserved for file drags. A nil anchor means ordinary entry.
     public var admitInputEntry: @MainActor (InputLease, InputAnchor?) -> Bool = { _, dragAnchor in dragAnchor == nil }
+    /// Give the drag host a chance to start a pending promise before the executor posts mouse-up.
+    public var onDragWillRelease: @MainActor (UUID) -> Void = { _ in }
     public var onChanged: @MainActor () -> Void = {}
     /// Called after the executor has released held input and the revocation send was attempted.
     public var onLeaseReleased: @MainActor (UUID) -> Void = { _ in }
@@ -183,6 +185,7 @@ public final class NativeInputTarget {
             } else if case .reliable(.transition(_, _, _, .release(.button(0))), _) = packet.payload {
                 if heldDragLeaseID == lease.id { dragTransition = "release" }
                 heldDragLeaseID = nil
+                if dragTransition != nil { onDragWillRelease(lease.id) }
             }
             if case let .reliable(.transition(_, _, _, .mouseIntent(event)), _) = packet.payload {
                 guard main.mouseProfilesNegotiated else { throw ControlProtocolError.unsupportedCapability }
