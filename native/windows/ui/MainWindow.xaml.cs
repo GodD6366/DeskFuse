@@ -43,6 +43,7 @@ public sealed partial class MainWindow : Window, IAppShell
     private const int MinWindowLogicalHeight = 480;
 
     private readonly NativeBridge _engine;
+    private readonly LayoutProjectionOverlay? _layoutProjection;
     private readonly IntPtr _hwnd;
     private readonly AppWindow _appWindow;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _pollTimer;
@@ -142,11 +143,19 @@ public sealed partial class MainWindow : Window, IAppShell
         _cardOrder = new HistoryCardOrder(() => CurrentHistory, HistoryOrderChanged);
         LoadUiPreferences(dataDirOverride, hadExistingInstall, persistInitialDefault: !isCaptureMode);
         if (!isCaptureMode)
+        {
             _pointerTrail = new PointerTrail(DispatcherQueue,
                 () => CurrentState.Controlling || _shelf?.Dragging == true, PointerTrailMode, PointerTrailDurationMs);
-        if (!isCaptureMode) ApplyHistoryHotkey();
+            _layoutProjection = new LayoutProjectionOverlay(DispatcherQueue, _engine);
+            _layoutProjection.UpdateState(CurrentState);
+            ApplyHistoryHotkey();
+        }
         ApplyThemeVisuals();
         BuildPages();
+        Activated += (_, args) =>
+        {
+            if (args.WindowActivationState == WindowActivationState.Deactivated) CancelLayoutEdit();
+        };
         BuildPageMenus();
         InitializeUpdater(isCaptureMode);
         NavigateInternal(NavPage.Clipboard, recordHistory: false);
@@ -387,8 +396,11 @@ public sealed partial class MainWindow : Window, IAppShell
     {
         if (_observingSession && msg == WmWtsSessionChange && wParam.ToInt32() is WtsSessionLock or WtsSessionUnlock)
         {
-            _pointerTrail?.SessionLocked(wParam.ToInt32() == WtsSessionLock);
-            _engine.ScreenSessionChanged(wParam.ToInt32() == WtsSessionLock);
+            bool locked = wParam.ToInt32() == WtsSessionLock;
+            if (locked) CancelLayoutEdit();
+            _layoutProjection?.SessionLocked(locked);
+            _pointerTrail?.SessionLocked(locked);
+            _engine.ScreenSessionChanged(locked);
         }
         if (msg == WmQueryEndSession || msg == WmEndSession)
         {
@@ -436,8 +448,15 @@ public sealed partial class MainWindow : Window, IAppShell
         }
     }
 
+    private void CancelLayoutEdit()
+    {
+        if (_pages.TryGetValue(NavPage.Input, out var page) && page is InputPage input)
+            input.CancelLayoutEdit();
+    }
+
     private void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
+        CancelLayoutEdit();
         if (!_allowRealClose && _trayIcon is not null)
         {
             args.Cancel = true;
@@ -459,6 +478,8 @@ public sealed partial class MainWindow : Window, IAppShell
             _trackedXamlRoot = null;
         }
         RootGrid.ActualThemeChanged -= RootThemeChanged;
+        CancelLayoutEdit();
+        _layoutProjection?.Dispose();
         _pointerTrail?.Dispose();
         _shake?.Dispose();
         _shelf?.Shutdown();
@@ -541,6 +562,7 @@ public sealed partial class MainWindow : Window, IAppShell
             if (_backStack.Count > 50) _backStack.RemoveAt(0);
             _forwardStack.Clear();
         }
+        if (_currentPage == NavPage.Input && page != NavPage.Input) CancelLayoutEdit();
         _currentPage = page;
         if (page == NavPage.Settings)
         {
@@ -592,6 +614,7 @@ public sealed partial class MainWindow : Window, IAppShell
         var rev = _engine.GetStateRevision();
         if (!force && rev != 0 && rev == _lastStateRevision) return;
         var state = _engine.GetState();
+        _layoutProjection?.UpdateState(state);
         _lastStateRevision = rev;
         if (_pendingShelfEnabled == state.FileShelfEnabled) _pendingShelfEnabled = null;
         ApplyFileShelfAvailability(_pendingShelfEnabled ?? state.FileShelfEnabled);

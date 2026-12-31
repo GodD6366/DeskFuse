@@ -149,6 +149,10 @@ Bytes screenActionFrame(const Binding& binding, ScreenAction kind, const Uuid& r
 }
 
 const ControlHelloExtension fileDragHello{0x4644, {2}};
+const ControlHelloExtension layoutPreviewHello{0x4C50, {1}};
+constexpr std::uint64_t projectionIntervalMs = 50;
+constexpr std::uint64_t projectionTimeoutMs = 1800;
+constexpr std::uint64_t projectionLingerMs = 1200;
 constexpr std::uint64_t fileDragEntryTimeoutMs = 3000;
 const ControlHelloExtension concealedHello{0x4343, {1}};
 
@@ -178,6 +182,7 @@ std::uint32_t negotiatedCapabilities(const ControlHello& hello) {
 
 void appendPlatformExtensions(ControlHello& hello, Platform& platform) {
     hello.extensions.push_back(fileDragHello);
+    hello.extensions.push_back(layoutPreviewHello);
     hello.extensions.push_back(concealedHello);
     hello.extensions.push_back(trendHello);
     hello.extensions.push_back(screenLinkHello);
@@ -446,6 +451,13 @@ struct Engine::Link {
     std::uint32_t inputId = 0;
     std::uint32_t motionId = 0;
     Binding inputBinding;
+    bool layoutPreviewAvailable = false;
+    struct LayoutProjection {
+        std::optional<Bytes> outbound, inbound;
+        std::uint64_t nextSend = 0, nextRead = 0;
+        std::uint64_t localUntil = 0, remoteUntil = 0;
+        bool lingering = false;
+    } projection;
     std::optional<InputLeaseMessage> pendingLayout;
     std::uint64_t sentLayoutRevision = 0;
     std::uint64_t answeredLayoutRevision = 0;
@@ -457,6 +469,10 @@ struct Engine::Link {
         sentLayoutRevision = answeredLayoutRevision = nextLayoutAttempt = 0;
         if (newScene) layoutOffered = false;
         repeatInitialLayoutAt = 0;
+    }
+    void resetLayoutSession(bool newScene = false) {
+        projection = {};
+        resetLayoutSync(newScene);
     }
     bool receiverAllowsLayout(const Engine& engine) const {
         // Win32 injects into the leased display's native bounds. Updating
@@ -670,7 +686,11 @@ void Engine::post(EngineCommand command) {
             }
             ++pendingRemoteHostVideos_;
         }
-        commands_.push_back(std::move(command));
+        if (command.kind == EngineCommand::Kind::projectLayout && !commands_.empty() &&
+            commands_.back().kind == command.kind && commands_.back().projectionKind == command.projectionKind)
+            commands_.back() = std::move(command);
+        else
+            commands_.push_back(std::move(command));
     }
     commandCv_.notify_one();
 }
@@ -691,6 +711,11 @@ Json Engine::previewScaleLayout(const LayoutScaleEdit& edit) const {
     const auto preview = screenLayout_.scaled(edit);
     if (!preview) return Json::Object{};
     return preview->toJson({}, {}, true, {});
+}
+
+std::string Engine::layoutProjectionJson() const {
+    std::lock_guard lock(layoutMutex_);
+    return projectionJson_;
 }
 
 std::string Engine::historyJson() const {
@@ -1289,6 +1314,9 @@ void Engine::handleCommand(const EngineCommand& command) {
             rebuildScreenLayout();
             syncEdgeMonitor();
             appendLog(command.enabled ? "已将对端屏幕加入排布" : "已将对端屏幕移出排布", "INFO", "input");
+            break;
+        case EngineCommand::Kind::projectLayout:
+            projectLayout(command);
             break;
         case EngineCommand::Kind::scaleLayout:
         case EngineCommand::Kind::movePeerLayout: {
@@ -3964,6 +3992,8 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
             std::find(hello.extensions.begin(), hello.extensions.end(), trendHello) != hello.extensions.end();
         const auto capabilities = negotiatedCapabilities(hello);
         link.fileDragNegotiated = supportsFileDrag(hello);
+        link.layoutPreviewAvailable =
+            std::find(hello.extensions.begin(), hello.extensions.end(), layoutPreviewHello) != hello.extensions.end();
         link.groupPauseAvailable = (hello.capabilities & capInput) && (hello.capabilities & capInputEnvironment) &&
             std::find(hello.extensions.begin(), hello.extensions.end(), groupPauseHello) != hello.extensions.end();
         link.screenLinkAvailable = (hello.capabilities & capInput) &&
@@ -4243,7 +4273,7 @@ void Engine::announceTargets(Link& link) {
     }
     InputLeaseMessage message;
     message.kind = LeaseKind::targets;
-    if (link.localTopology) link.resetLayoutSync();
+    if (link.localTopology) link.resetLayoutSession();
     message.generation = ++link.localTopology;
     message.displays = std::move(logicalDisplays);
     try {
@@ -4371,7 +4401,7 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
             break;
         case LeaseKind::targets:
             if (message.generation > link.remoteTopology) {
-                if (link.remoteTopology) link.resetLayoutSync();
+                if (link.remoteTopology) link.resetLayoutSession();
                 link.remoteTopology = message.generation;
                 link.remoteDisplays = message.displays;
                 if (link.isMesh) {
@@ -4419,6 +4449,13 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
                 appendLog("Mac 撤回了键鼠控制（原因 " + std::to_string(message.reason) + "）", "WARN", "input");
                 stopControlMac(false, "peer-revoked");
             }
+            break;
+        case LeaseKind::layoutPreview:
+            // Bind each preview to the receiving screen topology. A new gesture
+            // can replace a released preview, but cannot interrupt a local drag.
+            if (&link == mainLink_.get() && canProjectLayout(true) && message.generation == link.localTopology &&
+                (!link.projection.localUntil || link.projection.lingering))
+                link.projection.inbound = message.payload;
             break;
         case LeaseKind::layoutSync:
             // Keep at most one bounded update per authenticated primary session.
@@ -5921,6 +5958,7 @@ void Engine::tick(std::uint64_t now) {
     if (now - lastPresenceSent_ >= 2000) {
         broadcastControllerPresence(false);
     }
+    tickLayoutProjection(now);
     syncLayout(now);
     if ((controllerCapturing_ || controllerRequesting_) &&
         roleMachine_.roleState(mainActive_, lease_.has_value()) !=
@@ -6551,7 +6589,7 @@ void Engine::refreshLayoutScene() {
         append(seed, source);
         layoutSceneKey_ = hex(sha256(seed));
         layoutSceneSource_ = source;
-        if (mainLink_) mainLink_->resetLayoutSync(true);
+        if (mainLink_) mainLink_->resetLayoutSession(true);
         layoutHistoryPeer_.reset();
         layoutUndo_.clear();
         layoutRedo_.clear();
@@ -6586,8 +6624,8 @@ void Engine::refreshLayoutScene() {
     saveConfig();
 }
 
-bool Engine::canSyncLayout() const {
-    return config_.freeHandoff && !config_.inputEmergencyPaused && !sessionLocked_ &&
+bool Engine::layoutPeerReady() const {
+    return !config_.inputEmergencyPaused && !sessionLocked_ &&
            config_.trusted && config_.peerIncludedInLayout && identity_ && mainActive_ &&
            mainLink_ && !mainLink_->failed && !mainLink_->isMesh && mainLink_->peerId == config_.peer &&
            mainLink_->inputBinding == mainBinding_ && (mainCapabilities_ & capInput) &&
@@ -6596,6 +6634,156 @@ bool Engine::canSyncLayout() const {
            (!(mainCapabilities_ & capInputEnvironment) ||
             (mainLink_->lastInputPresenceAt && nowMs() - mainLink_->lastInputPresenceAt <= 12000)) &&
            roleMachine_.peerLocality() != PeerLinkLocality::remoteTunnel;
+}
+
+bool Engine::canSyncLayout() const {
+    return config_.freeHandoff && layoutPeerReady();
+}
+
+bool Engine::canProjectLayout(bool receiving) const {
+    if (!layoutPeerReady() || !mainLink_->localTopology || !mainLink_->remoteTopology ||
+        peerTargets_.empty() || localDisplays_.empty() || (receiving && !mainLink_->layoutPreviewAvailable))
+        return false;
+    if (config_.freeHandoff) return true;
+    const auto role = roleMachine_.roleState(mainActive_, lease_.has_value());
+    if (!receiving) return role == InputRoleState::activeController;
+    return role == InputRoleState::controlled && roleMachine_.peerIsController() &&
+           roleMachine_.electedMeshController().empty() && (!lease_ || lease_->peer == mainLink_->peerId);
+}
+
+void Engine::publishLayoutProjection(const ScreenLayoutEngine* preview) {
+    // Use only this machine's native monitor bounds. Each directed seam is
+    // normalized against its own scaled frame, including negative desktops.
+    Json::Array segments;
+    if (preview) {
+        for (const auto& seam : preview->seams()) {
+            if (!seam.crossDevice) continue;
+            const auto* display = preview->findDisplay(seam.sourceDevice, seam.sourceDisplayId);
+            if (!display || !display->isLocal) continue;
+            const auto& frame = display->frame;
+            const auto& bounds = display->nativeBounds;
+            const bool vertical = isVerticalEdge(seam.sourceEdge);
+            const double origin = vertical ? frame.y : frame.x;
+            const double length = vertical ? frame.height : frame.width;
+            if (length <= 0) continue;
+            const double from = std::clamp((seam.overlapLow - origin) / length, 0.0, 1.0);
+            const double to = std::clamp((seam.overlapHigh - origin) / length, 0.0, 1.0);
+            if (to <= from) continue;
+            segments.emplace_back(Json::Object{
+                {"edge", edgeName(seam.sourceEdge)}, {"x", bounds.x}, {"y", bounds.y},
+                {"width", bounds.width}, {"height", bounds.height}, {"from", from}, {"to", to}});
+        }
+    }
+    std::string json = "{}";
+    if (!segments.empty())
+        json = Json(Json::Object{{"name", config_.peerName}, {"segments", std::move(segments)}}).dump();
+    std::lock_guard lock(layoutMutex_);
+    if (projectionJson_ == json) return;
+    projectionJson_ = std::move(json);
+    projectionRevision_.fetch_add(1, std::memory_order_release);
+}
+
+void Engine::projectLayout(const EngineCommand& command) {
+    if (!mainLink_) return;
+    auto& link = *mainLink_;
+    auto& projection = link.projection;
+    const auto now = nowMs();
+    if (command.projectionKind == 3) {
+        if (projection.localUntil) {
+            projection.lingering = true;
+            projection.localUntil = now + projectionLingerMs;
+        }
+        return;
+    }
+    std::optional<ScreenLayoutEngine> preview;
+    if (command.projectionKind && command.layoutRevision == layoutRevision_ && canProjectLayout(false) &&
+        !controllerRequesting_ && !controllerCapturing_ && link.receiverAllowsLayout(*this) && !fileDragActive()) {
+        if (command.projectionKind == 1) {
+            preview = screenLayout_.scaled(command.layoutScale);
+        } else if (command.projectionKind == 2 && std::isfinite(command.dx) && std::isfinite(command.dy)) {
+            preview = screenLayout_;
+            if (!preview->commitMovePeer(command.dx, command.dy)) preview.reset();
+        }
+    }
+    // Never turn a preview into a saved edit, even when the pointer stops.
+    auto payload = preview ? preview->encodeLayoutSync(std::max<std::uint64_t>(1, layoutRevision_)) : std::nullopt;
+    if (!payload) {
+        if (projection.localUntil) {
+            projection.localUntil = 0;
+            if (link.layoutPreviewAvailable) projection.outbound = Bytes{};
+            publishLayoutProjection(nullptr);
+        }
+        return;
+    }
+    projection.lingering = false;
+    projection.localUntil = now + projectionTimeoutMs;
+    projection.remoteUntil = 0;
+    projection.inbound.reset();
+    publishLayoutProjection(&*preview);
+    if (link.layoutPreviewAvailable) projection.outbound = std::move(payload);
+}
+
+void Engine::tickLayoutProjection(std::uint64_t now) {
+    if (!mainLink_) {
+        if (projectionJson_ != "{}") publishLayoutProjection(nullptr);
+        return;
+    }
+    auto& link = *mainLink_;
+    auto& projection = link.projection;
+    if (projectionJson_ == "{}" && !projection.inbound && !projection.outbound) return;
+    const bool receiving = !projection.localUntil && !projection.outbound;
+    if (!canProjectLayout(receiving)) {
+        projection = {};
+        publishLayoutProjection(nullptr);
+        return;
+    }
+    if (projection.localUntil && now >= projection.localUntil) {
+        projection.localUntil = 0;
+        if (link.layoutPreviewAvailable) projection.outbound = Bytes{};
+    }
+    if (projection.inbound && (projection.inbound->empty() || now >= projection.nextRead)) {
+        auto payload = std::move(*projection.inbound);
+        projection.inbound.reset();
+        if (payload.empty()) {
+            projection.remoteUntil = 0;
+        } else {
+            projection.nextRead = now + projectionIntervalMs;
+            // Validate the peer identity, display IDs, bounds and seam geometry
+            // on a scratch copy. Never update the active layout or its sync state.
+            auto preview = screenLayout_;
+            if (canProjectLayout(true) && preview.applyLayoutSync(payload)) {
+                if (projection.localUntil) {
+                    projection.localUntil = 0;
+                    projection.outbound = Bytes{};
+                }
+                projection.remoteUntil = now + projectionTimeoutMs;
+                publishLayoutProjection(&preview);
+            }
+        }
+    }
+    if (!projection.localUntil && now >= projection.remoteUntil && projectionJson_ != "{}")
+        publishLayoutProjection(nullptr);
+
+    if (!projection.outbound || (!projection.outbound->empty() && now < projection.nextSend)) return;
+    InputLeaseMessage message;
+    message.kind = LeaseKind::layoutPreview;
+    message.generation = link.remoteTopology;
+    message.payload = std::move(*projection.outbound);
+    projection.outbound.reset();
+    projection.nextSend = now + projectionIntervalMs;
+    try {
+        auto body = encodeControlInputLease(mainBinding_, encodeInputLease(message));
+        if (body.size() > mainPeerReceiveMaximum_) return;
+        // Keep just the latest intermediate frame while reliable input is backed up.
+        if (!message.payload.empty() && (link.outOffset < link.out.size() ||
+            !link.mux.canSendImmediately(link.controlId, 4 + body.size()))) {
+            projection.outbound = std::move(message.payload);
+            return;
+        }
+        sendControl(body);
+    } catch (const std::exception&) {
+        // A later frame refreshes the projection. Expiry covers a lost end.
+    }
 }
 
 void Engine::syncLayout(std::uint64_t now) {
@@ -8462,6 +8650,8 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
             std::find(hello.extensions.begin(), hello.extensions.end(), trendHello) != hello.extensions.end();
         const auto capabilities = negotiatedCapabilities(hello);
         link.fileDragNegotiated = supportsFileDrag(hello);
+        link.layoutPreviewAvailable =
+            std::find(hello.extensions.begin(), hello.extensions.end(), layoutPreviewHello) != hello.extensions.end();
         link.groupPauseAvailable = (hello.capabilities & capInput) && (hello.capabilities & capInputEnvironment) &&
             std::find(hello.extensions.begin(), hello.extensions.end(), groupPauseHello) != hello.extensions.end();
         link.screenLinkAvailable = (hello.capabilities & capInput) &&
@@ -8840,7 +9030,7 @@ void Engine::demotePrimaryPeer() {
     demoted.peerShelfParticipant = shelfParticipant;
     demoted.peerClipboardFiles = clipboardParticipant;
     if (mainLink_) {
-        mainLink_->resetLayoutSync(true);
+        mainLink_->resetLayoutSession(true);
         demoted.link = std::move(mainLink_);
         demoted.link->label = "mesh";
         demoted.link->peerId = oldPrimary;

@@ -45,6 +45,9 @@ public struct ControlSession: Sendable {
     public static let pongMilliseconds: UInt64 = 3_000
     public private(set) var binding: ControlBinding?
     public private(set) var windowsRdpPort: UInt16?
+    static let layoutPreviewHello = ControlHelloExtension(type: 0x4C50, value: Data([1]))
+    private static let layoutPreviewRequirements: ControlCapabilities = [.input, .screenLayoutSync]
+    private(set) var layoutPreviewNegotiated = false
     static let fileDragHello = ControlHelloExtension(type: 0x4644, value: Data([2]))
     static let concealedHello = ControlHelloExtension(type: 0x4343, value: Data([1]))
     private(set) var fileDragNegotiated = false
@@ -143,6 +146,8 @@ public struct ControlSession: Sendable {
                     remote.capabilities.contains(.input) && remote.extensions.contains(PeerScreenAction.hello)
                 binding = remote.binding
                 negotiated = options.capabilities.intersection(remote.capabilities)
+                layoutPreviewNegotiated = negotiated.contains(Self.layoutPreviewRequirements) &&
+                    remote.extensions.contains(Self.layoutPreviewHello)
                 fileDragNegotiated = negotiated.contains(.fileDragRequirements) &&
                     (remote.extensions.contains(Self.fileDragHello) ||
                      (negotiated.contains(.clipboardConcealed) && Self.legacyDragHello(remote.extensions)))
@@ -376,6 +381,8 @@ public struct ControlSession: Sendable {
             throw ControlProtocolError.unsupportedCapability
         }
         switch message {
+        case .layoutPreview:
+            guard layoutPreviewNegotiated else { throw ControlProtocolError.unsupportedCapability }
         case .controllerPresence, .controllerSelection, .forgetControllerEnvironment:
             guard negotiated.contains([.input, .inputEnvironment]) else {
                 throw ControlProtocolError.unsupportedCapability
@@ -515,6 +522,7 @@ public struct ControlSession: Sendable {
             ? [PeerScreenAction.hello, Self.soundHello, Self.rttHello, Self.groupPauseHello] : []
         if options.capabilities.contains(.fileDragRequirements) { extensions.append(Self.fileDragHello) }
         if options.capabilities.contains(.clipboardConcealed) { extensions.append(Self.concealedHello) }
+        if options.capabilities.contains(Self.layoutPreviewRequirements) { extensions.append(Self.layoutPreviewHello) }
         return ControlHello(device: local, initiator: initiator, binding: binding, capabilities: options.capabilities,
                             required: options.required, receiveMaximum: options.receiveMaximum, extensions: extensions)
     }

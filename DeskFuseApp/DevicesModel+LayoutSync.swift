@@ -3,6 +3,15 @@ import DeskFuseAppSupport
 import DeskFuseCore
 import Foundation
 
+extension ScreenLayout {
+    func matchesDisplays(of fingerprint: String, _ inventory: [InputDisplayDescriptor]) -> Bool {
+        let group = displays(of: fingerprint)
+        return !group.isEmpty && group.count == inventory.count && inventory.allSatisfy { descriptor in
+            group.contains { $0.key.displayID == descriptor.id && $0.nativeBounds == descriptor.bounds }
+        }
+    }
+}
+
 extension DevicesModel {
     // Preserve first-use handoff without overriding either explicit membership list.
     var implicitLayoutPeer: String? {
@@ -27,6 +36,20 @@ extension DevicesModel {
     func canSendScreenLayout(to peer: DevicesPeerSession) -> Bool {
         guard layoutPeerReady(peer), !peer.inputRemoteDisplays.isEmpty else { return false }
         return (freeHandoffEnabled || canConfigureInputLayout) && isPeerIncludedInScreenLayout(peer.id.fingerprint)
+    }
+
+    // A first-use neighbor can already be visible and editable without being
+    // saved. Never promote it or reinstate an explicitly removed peer.
+    func canSendLayoutPreview(to peer: DevicesPeerSession) -> Bool {
+        if canSendScreenLayout(to: peer) { return true }
+        return layoutPeerReady(peer) && temporaryHandoffNeighbor === peer &&
+            runtime?.preferences.wasRemovedFromScreenLayout(peer.id.fingerprint, sceneKey: currentInputSceneStorageKey) == false
+    }
+
+    func canReceiveLayoutPreview(from peer: DevicesPeerSession) -> Bool {
+        guard peer.layoutPreviewAvailable else { return false }
+        if freeHandoffEnabled { return canSendLayoutPreview(to: peer) }
+        return layoutPeerReady(peer) && !canConfigureInputLayout && inputEnvironment?.controlledByPeer == peer.id.fingerprint
     }
 
     private func canReceiveScreenLayout(from peer: DevicesPeerSession) -> Bool {
@@ -199,20 +222,14 @@ extension DevicesModel {
                 ($0 === sender || isPeerIncludedInScreenLayout($0.id.fingerprint))
         }
         let inventories = try online.map { try ScreenLayoutPeerDisplays(device: $0.id, displays: $0.inputRemoteDisplays) }
-        func matches(_ fingerprint: String, _ displays: [InputDisplayDescriptor]) -> Bool {
-            let group = incoming.displays(of: fingerprint)
-            return !group.isEmpty && group.count == displays.count && displays.allSatisfy { descriptor in
-                group.contains { $0.key.displayID == descriptor.id && $0.nativeBounds == descriptor.bounds }
-            }
-        }
         let allowed = Set(inventories.filter {
             // Never let an older invitation reposition the rest of this desk.
             ($0.device == sender.id || incoming.revision >= current.revision) &&
-                matches($0.device.fingerprint, $0.displays)
+                incoming.matchesDisplays(of: $0.device.fingerprint, $0.displays)
         }.map(\.device.fingerprint))
         let shared = try incoming.filteringPeers(allowed)
         guard let identity, let anchor = current.localDisplays.first, let incomingAnchor = shared.display(anchor.key),
-              matches(current.localDevice, inputLocalDisplays), allowed.contains(sender.id.fingerprint)
+              incoming.matchesDisplays(of: current.localDevice, inputLocalDisplays), allowed.contains(sender.id.fingerprint)
         else { throw ScreenLayoutError.noAvailablePlacement }
 
         // A two-device peer can use a different origin. Align on our screen and keep

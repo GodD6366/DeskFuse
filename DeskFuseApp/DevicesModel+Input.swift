@@ -1927,6 +1927,7 @@ extension DevicesModel {
         if inputLocalDisplayID.isEmpty || !displays.contains(where: { $0.id == inputLocalDisplayID }) {
             inputLocalDisplayID = displays.first?.id ?? ""
         }
+        layoutPreview.reset()
         inputTopology &+= 1
         if controlSession != nil || receiveOwner != nil {
             stopInput()
@@ -1977,6 +1978,7 @@ extension DevicesModel {
     }
 
     func stopInput() {
+        layoutPreview.reset()
         mouseHardware.refreshMXRemap()
         mouseHardware.requestLocalG502Stop()
         mouseHardware.stopInputDiversion()

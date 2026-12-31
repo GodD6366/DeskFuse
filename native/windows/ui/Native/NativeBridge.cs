@@ -347,6 +347,25 @@ public sealed class NativeBridge : IDisposable
             dfw_scale_layout(_handle, local ? 1 : 0, scale, corner, (ulong)revision);
     }
 
+    internal enum ProjectionKind { End = 0, Scale = 1, Move = 2, Linger = 3 }
+
+    internal void ProjectLayout(ProjectionKind kind, bool local, double x, double y, int corner, long revision)
+    {
+        if (_handle != IntPtr.Zero && revision >= 0)
+            dfw_project_layout(_handle, (int)kind, local ? 1 : 0, x, y, corner, (ulong)revision);
+    }
+
+    internal ulong ProjectionRevision => _handle == IntPtr.Zero ? 0 : dfw_layout_projection_revision(_handle);
+
+    internal LayoutProjection? ReadProjection()
+    {
+        if (_handle == IntPtr.Zero) return null;
+        var json = TakeString(dfw_layout_projection_json(_handle));
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try { return JsonSerializer.Deserialize<LayoutProjection>(json, JsonOpts); }
+        catch (JsonException) { return null; }
+    }
+
     public void RequestWallpapers()
     {
         if (_handle != IntPtr.Zero) dfw_request_wallpapers(_handle);
@@ -763,6 +782,15 @@ public sealed class NativeBridge : IDisposable
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_scale_layout(IntPtr handle, int local, double scale, int corner, ulong revision);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_project_layout(IntPtr handle, int kind, int local, double x, double y, int corner, ulong revision);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern ulong dfw_layout_projection_revision(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dfw_layout_projection_json(IntPtr handle);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_request_wallpapers(IntPtr handle);

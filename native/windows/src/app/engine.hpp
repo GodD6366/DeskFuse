@@ -234,6 +234,7 @@ struct EngineCommand {
         setPeerInLayout,
         movePeerLayout,
         scaleLayout,
+        projectLayout,
         requestWallpapers,
         edgeSample,
         refreshDiscovery,
@@ -277,6 +278,7 @@ struct EngineCommand {
     double dy = 0;
     LayoutScaleEdit layoutScale;
     std::uint64_t layoutRevision = 0;
+    int projectionKind = 0;
     Bytes data;
     std::filesystem::path path;
     Uuid offerId{};
@@ -339,6 +341,10 @@ class Engine {
     }
     SnapResult previewMovePeer(double dx, double dy, std::optional<double> snapDistance) const;
     Json previewScaleLayout(const LayoutScaleEdit& edit) const;
+    std::string layoutProjectionJson() const;
+    std::uint64_t layoutProjectionRevision() const {
+        return projectionRevision_.load(std::memory_order_acquire);
+    }
     std::string historyJson() const;
     std::string historyItemText(const std::string& itemId) const;
     std::deque<Bytes> takeRemoteData(std::uint64_t& disconnects);
@@ -887,8 +893,15 @@ class Engine {
     void saveLayoutEdit();
     void refreshLayoutScene();
     std::string layoutSceneSource_, layoutSceneKey_;
+    bool layoutPeerReady() const;
     bool canSyncLayout() const;
+    bool canProjectLayout(bool receiving) const;
     void syncLayout(std::uint64_t now);
+    void projectLayout(const EngineCommand& command);
+    void tickLayoutProjection(std::uint64_t now);
+    void publishLayoutProjection(const ScreenLayoutEngine* preview);
+    std::string projectionJson_ = "{}";
+    std::atomic<std::uint64_t> projectionRevision_{0};
     std::uint64_t lastPresenceSent_ = 0;
     std::optional<std::string> localSsid_;
     std::uint64_t lastWifiSsidPoll_ = 0;

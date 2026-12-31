@@ -90,6 +90,7 @@ public final class NativeControlPeer {
     public var windowsRdpPort: UInt16? { isActive ? session?.windowsRdpPort : nil }
     public var inputTrackpadAvailable: Bool { isActive && session?.negotiated.contains([.input, .inputTrackpad]) == true }
     public var screenLayoutSyncAvailable: Bool { isActive && session?.negotiated.contains([.input, .screenLayoutSync]) == true }
+    public var layoutPreviewAvailable: Bool { isActive && session?.layoutPreviewNegotiated == true }
     public var wallpaperPullAvailable: Bool { isActive && session?.negotiated.contains([.input, .screenLayoutSync, .wallpaperPull]) == true }
     public var inputEnvironmentAvailable: Bool { isActive && session?.negotiated.contains([.input, .inputEnvironment]) == true }
     public var mouseProfilesAvailable: Bool { isActive && session?.negotiated.contains([.input, .mouseProfiles]) == true }
@@ -410,6 +411,11 @@ public final class NativeControlPeer {
         guard !isStopped, let session else { throw ControlProtocolError.notReady }
         let packet = try session.inputLease(message)
         switch message {
+        case let .layoutPreview(_, payload):
+            // Don't queue a stream of obsolete positions behind bulk updates.
+            // The clear travels in order with the last accepted preview.
+            guard payload.isEmpty || pending.isEmpty else { throw ControlProtocolError.backpressure }
+            try enqueue(packet)
         case .displayWallpaper, .layoutSync:
             try enqueue(packet)
         default:
@@ -817,6 +823,12 @@ public final class NativeControlPeer {
             catch { DFLog.warning("control", "isolated bulk callback failure: \(error)") }
         }
         if let message = effects.inputLease {
+            // A transient overlay neither opens input streams nor owns a lease.
+            if case .layoutPreview = message {
+                do { try onInputLease(message) }
+                catch { DFLog.warning("control", "ignored unavailable layout preview") }
+                return
+            }
             // Receiving a lease Control record proves the peer has processed
             // this side's Ready (same ordered Control stream). Opening earlier
             // could let a mux OPEN overtake the still-queued Ready record.

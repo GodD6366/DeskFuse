@@ -50,6 +50,24 @@ public sealed class ScreenLayoutInfo
     [JsonPropertyName("seams")] public List<LayoutSeamInfo> Seams { get; set; } = new();
 }
 
+internal sealed class LayoutProjection
+{
+    public string Name { get; set; } = "";
+    public List<ProjectionSegment> Segments { get; set; } = new();
+}
+
+// Bounds are local monitor pixels. The interval runs along the entire edge.
+internal sealed class ProjectionSegment
+{
+    public string Edge { get; set; } = "";
+    public double X { get; set; }
+    public double Y { get; set; }
+    public double Width { get; set; }
+    public double Height { get; set; }
+    public double From { get; set; }
+    public double To { get; set; }
+}
+
 public sealed class SnapPreviewResult
 {
     [JsonPropertyName("dx")] public double Dx { get; set; }

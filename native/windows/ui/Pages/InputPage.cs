@@ -14,6 +14,7 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.Foundation;
 using Windows.UI;
+using ProjectionKind = DeskFuse.Windows.NativeBridge.ProjectionKind;
 using VirtualKey = Windows.System.VirtualKey;
 
 namespace DeskFuse.Windows;
@@ -45,10 +46,65 @@ public sealed class InputPage : Grid, IRefreshablePage
     private Button? _scalePicker;
     private TextBlock? _sessionBadge;
     private Border? _dragStatus;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _projectionTimer;
+    private readonly record struct PreviewFrame(ProjectionKind Kind, bool Local, double X, double Y, int Corner, long Revision);
+    private PreviewFrame? _projection;
+    private PreviewFrame? _lastSent;
+    private long _nextRenewal;
 
     public InputPage(IAppShell shell)
     {
         _shell = shell;
+        _projectionTimer = DispatcherQueue.CreateTimer();
+        _projectionTimer.Interval = TimeSpan.FromMilliseconds(50);
+        _projectionTimer.Tick += (_, _) => SendProjection();
+        Unloaded += (_, _) => CancelLayoutEdit();
+        Rebuild();
+    }
+
+    private void PreviewEdges(PreviewFrame frame)
+    {
+        if (!CanResizeLayout || _state.PeerReceiverPaused || _state.LayoutRevision != frame.Revision) return;
+        _projection = frame;
+        if (_projectionTimer.IsRunning) return;
+        _lastSent = null;
+        SendProjection();
+        _projectionTimer.Start();
+    }
+
+    private void SendProjection()
+    {
+        if (_projection is not { } frame) return;
+        // Only the latest frame survives a burst of pointer events. Renew a
+        // stationary hold independently from the saved layout revision.
+        long now = Environment.TickCount64;
+        if (_lastSent == frame && now < _nextRenewal) return;
+        _shell.Engine.ProjectLayout(frame.Kind, frame.Local, frame.X, frame.Y, frame.Corner, frame.Revision);
+        _lastSent = frame;
+        _nextRenewal = now + 500;
+    }
+
+    private void EndProjection(bool linger)
+    {
+        _projectionTimer.Stop();
+        // Keep the last sent frame until leaving the editor so a navigation
+        // or session lock can also revoke a just-released preview.
+        if ((_projection ?? _lastSent) is not { } frame) return;
+        if (linger) SendProjection();
+        _shell.Engine.ProjectLayout(linger ? ProjectionKind.Linger : ProjectionKind.End, false, 0, 0, 0, frame.Revision);
+        _projection = null;
+        if (!linger) _lastSent = null;
+    }
+
+    internal void CancelLayoutEdit()
+    {
+        EndProjection(false);
+        if (!_isDragging) return;
+        _isDragging = false;
+        var capture = _dragCaptureElement;
+        _dragCaptureElement = null;
+        capture?.ReleasePointerCaptures();
+        _pendingRebuildAfterDrag = false;
         Rebuild();
     }
 
@@ -56,6 +112,12 @@ public sealed class InputPage : Grid, IRefreshablePage
     {
         var previous = _state;
         _state = state;
+        if (_projection != null && (!CanResizeLayout || state.PeerReceiverPaused ||
+            previous.ActivePeerKey != state.ActivePeerKey || previous.LayoutRevision != state.LayoutRevision))
+        {
+            CancelLayoutEdit();
+            return;
+        }
         // Keep open popovers, keyboard focus and the wallpaper canvas intact on each ping.
         if (previous.CanControl == state.CanControl && previous.FileDragAvailable == state.FileDragAvailable &&
             previous.HandoffReady == state.HandoffReady &&
@@ -695,7 +757,7 @@ public sealed class InputPage : Grid, IRefreshablePage
             Text = _state.FreeHandoff && _state.InputRoleState == "controlledPaused" ? "已暂停接收键鼠" :
                 _state.ControlledByMac ? $"正在使用「{ControllerName}」的键鼠" :
                 !_state.Controlling && _state.ShareLocalMouse && !_state.ScreenCrossingEnabled ? "边缘跨屏已暂停，可继续调整屏幕位置" :
-                CanResizeLayout ? "拖动屏幕调整位置，选中后拖动四角缩放。蓝线标出可跨屏的边缘。" :
+                CanResizeLayout ? "拖动屏幕调整位置，选中后拖动四角缩放。屏幕边缘亮线标出可跨区域。" :
                 _state.FreeHandoff && !_state.Controlling && _state.ShareLocalMouse
                     ? "拖动屏幕匹配实际位置，任一台电脑都可接管" : subtitle,
             FontSize = 12,
@@ -1285,6 +1347,8 @@ public sealed class InputPage : Grid, IRefreshablePage
                 _shell.ShowToast("这个比例无法保持屏幕相接，请先调整位置");
                 return;
             }
+            PreviewEdges(new(ProjectionKind.Scale, local, value, 0, center, revision));
+            EndProjection(true);
             _shell.Engine.ScaleLayout(local, value, center, revision);
             _shell.RefreshNow();
         }
@@ -1682,6 +1746,7 @@ public sealed class InputPage : Grid, IRefreshablePage
                 _dragCaptureElement = handle;
                 pointerId = e.Pointer.PointerId;
                 _dragStartPt = e.GetCurrentPoint(canvas).Position;
+                PreviewEdges(new(ProjectionKind.Scale, local, initial, 0, corner, revision));
                 e.Handled = true;
             };
             handle.PointerMoved += (_, e) =>
@@ -1700,6 +1765,7 @@ public sealed class InputPage : Grid, IRefreshablePage
                     preview.Displays.Any(d => !tiles.ContainsKey((d.IsLocal, d.DisplayId)))) return;
                 Position(preview, true);
                 value = next;
+                PreviewEdges(new(ProjectionKind.Scale, local, value, 0, corner, revision));
                 e.Handled = true;
             };
             void Finish(PointerRoutedEventArgs e, bool commit)
@@ -1708,6 +1774,7 @@ public sealed class InputPage : Grid, IRefreshablePage
                 _isDragging = false;
                 _dragCaptureElement = null;
                 handle.ReleasePointerCapture(e.Pointer);
+                EndProjection(commit && StillCurrent());
                 if (commit && StillCurrent() && Math.Abs(value - initial) > 0.0001)
                     _shell.Engine.ScaleLayout(local, value, corner, revision);
                 _pendingRebuildAfterDrag = false;
@@ -2033,6 +2100,7 @@ public sealed class InputPage : Grid, IRefreshablePage
                 _dragLastRawDx = 0;
                 _dragLastRawDy = 0;
                 _dragSnap = new SnapPreviewResult();
+                PreviewEdges(new(ProjectionKind.Move, false, 0, 0, 0, layoutRevision));
 
                 Canvas.SetZIndex(outer, 20);
                 if (_activeSeamCanvas is not null) _activeSeamCanvas.Visibility = Visibility.Collapsed;
@@ -2054,6 +2122,7 @@ public sealed class InputPage : Grid, IRefreshablePage
 
                 double appliedDx = _dragSnap.Snapped ? _dragSnap.Dx : rawDx;
                 double appliedDy = _dragSnap.Snapped ? _dragSnap.Dy : rawDy;
+                PreviewEdges(new(ProjectionKind.Move, false, appliedDx, appliedDy, 0, layoutRevision));
 
                 foreach (var (rTile, rInfo) in _remoteTileRefs)
                 {
@@ -2076,8 +2145,10 @@ public sealed class InputPage : Grid, IRefreshablePage
                 if (_activeSeamCanvas is not null) _activeSeamCanvas.Visibility = Visibility.Visible;
 
                 double movedPx = double.Hypot(_dragLastRawDx * _dragScale, _dragLastRawDy * _dragScale);
-                if (commit && movedPx >= 3.0 && _state.ActivePeerKey == peerKey &&
-                    _state.LayoutRevision == layoutRevision && ShowsLayout && !_state.InputEmergencyPaused && !_state.Controlling)
+                bool applyMove = commit && movedPx >= 3.0 && _state.ActivePeerKey == peerKey &&
+                    _state.LayoutRevision == layoutRevision && ShowsLayout && !_state.InputEmergencyPaused && !_state.Controlling;
+                EndProjection(applyMove && CanResizeLayout);
+                if (applyMove)
                 {
                     double finalDx = _dragSnap.Snapped ? _dragSnap.Dx : _dragLastRawDx;
                     double finalDy = _dragSnap.Snapped ? _dragSnap.Dy : _dragLastRawDy;

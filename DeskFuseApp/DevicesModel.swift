@@ -154,6 +154,7 @@ final class DevicesModel: ObservableObject {
     var boundaryCooldown: UInt64 = 0
     var boundaryEnteredAt: UInt64 = 0
     @Published var routingLayout: ScreenLayout?
+    let layoutPreview = ScreenLayoutPreview()
     var routingLayoutScene: InputSceneKey?
     var layoutStores: [InputSceneKey: ScreenLayoutStore] = [:]
     var layoutUndo: [ScreenLayout] = []

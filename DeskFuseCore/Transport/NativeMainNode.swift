@@ -173,6 +173,7 @@ public final class NativeMainNode {
     public var windowsRdpPort: UInt16? { businessActive ? socket?.windowsRdpPort : nil }
     public var inputTrackpadAvailable: Bool { isActive && socket?.inputTrackpadAvailable == true }
     public var screenLayoutSyncAvailable: Bool { businessActive && socket?.screenLayoutSyncAvailable == true }
+    public var layoutPreviewAvailable: Bool { businessActive && socket?.layoutPreviewAvailable == true }
     public var wallpaperPullAvailable: Bool { businessActive && socket?.wallpaperPullAvailable == true }
     public var inputEnvironmentAvailable: Bool { isActive && socket?.inputEnvironmentAvailable == true }
     var mouseProfilesNegotiated: Bool { socket?.mouseProfilesAvailable == true }
@@ -822,6 +823,8 @@ public final class NativeMainNode {
         }
         peer.onInputLease = { [weak self] message in
             guard let self, !self.isStopped else { throw ControlProtocolError.notReady }
+            // Never replay stale edit frames from the pre-activation trust queue.
+            if case .layoutPreview = message, !self.layoutPreviewAvailable { return }
             if self.snapshot.phase == .checkingTrust { try self.queue(.inputLease(message), bytes: message.encoded().count); return }
             guard self.isActive else { throw ControlProtocolError.notReady }
             try self.onInputLease(message)

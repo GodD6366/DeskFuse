@@ -67,6 +67,8 @@ public enum InputLeaseWireMessage: Equatable, Sendable {
     case controllerSelection(controller: String, ssid: String?, remember: Bool)
     /// Forgets the saved controller rule for a Wi-Fi SSID.
     case forgetControllerEnvironment(ssid: String)
+    /// Ephemeral layout for the receiver's advertised topology. An empty payload clears the overlay.
+    case layoutPreview(topologyGeneration: UInt64, payload: Data)
 
     public func encoded() throws -> Data {
         var writer = InputWriter(bytes: Self.magic)
@@ -119,6 +121,9 @@ public enum InputLeaseWireMessage: Equatable, Sendable {
         case let .forgetControllerEnvironment(ssid):
             writer.byte(15)
             try writer.ssid(ssid)
+        case let .layoutPreview(generation, payload):
+            guard payload.count <= Self.maximumLayoutPayloadBytes else { throw InputWireError.tooLarge }
+            writer.byte(16); try writer.sequence(generation); writer.u32(UInt32(payload.count)); writer.bytes.append(payload)
         }
         guard writer.bytes.count <= Self.maximumBodyBytes else { throw InputWireError.tooLarge }
         return writer.bytes
@@ -191,6 +196,14 @@ public enum InputLeaseWireMessage: Equatable, Sendable {
             let ssid = try reader.ssid()
             try reader.end()
             return .forgetControllerEnvironment(ssid: ssid)
+        }
+        if tag == 16 {
+            let generation = try reader.sequence()
+            let count = Int(try reader.u32())
+            guard count <= maximumLayoutPayloadBytes else { throw InputWireError.tooLarge }
+            let payload = try reader.data(count)
+            try reader.end()
+            return .layoutPreview(topologyGeneration: generation, payload: payload)
         }
         let id = try reader.uuid()
         let message: Self

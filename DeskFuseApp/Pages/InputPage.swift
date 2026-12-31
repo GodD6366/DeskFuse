@@ -852,7 +852,7 @@ struct ScreenCanvasView: View {
         HStack(spacing: DFSpace.m) {
             statusPill
             Spacer(minLength: DFSpace.s)
-            Text(hasVisiblePeer && model.canMoveInputScreens ? "点选屏幕，拖动四角缩放 · 亮线处可跨屏" : "pt 为屏幕逻辑尺寸")
+            Text(hasVisiblePeer && model.canMoveInputScreens ? "拖动四角缩放，屏幕边缘亮线标出可跨区域" : "pt 为屏幕逻辑尺寸")
                 .font(DFType.caption)
                 .dfSecondaryText()
                 .padding(.horizontal, DFSpace.m)
@@ -1049,6 +1049,7 @@ private struct ScreenCanvasSurface: View {
     @State private var selectedDevice: String?
     @State private var resize: ActiveResize?
     @GestureState private var resizing = false
+    @GestureState private var moving = false
     @FocusState private var canvasFocused: Bool
 
     var body: some View {
@@ -1107,8 +1108,21 @@ private struct ScreenCanvasSurface: View {
             }
         }
         .onChange(of: resizing) { _, active in
-            if !active { resize = nil }
+            if !active, resize != nil {
+                resize = nil
+                model.layoutPreview.cancelEditing()
+            }
         }
+        .onChange(of: moving) { _, active in
+            if !active, activeDrag != nil {
+                activeDrag = nil
+                model.layoutPreview.cancelEditing()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            model.layoutPreview.cancelEditing()
+        }
+        .onDisappear { model.layoutPreview.cancelEditing() }
         .overlay(alignment: .bottomTrailing) {
             if !wallpapers.captureAllowed {
                 Button("显示真实壁纸") {
@@ -1477,6 +1491,10 @@ private struct ScreenCanvasSurface: View {
         let scene = model.currentInputSceneKey
         let limits = ScreenLayout.editableScales
         let value = min(limits.upperBound, max(limits.lowerBound, scale))
+        let preview = try? layout.resizingDevice(device, scale: value, handle: handle,
+                                                 ignoring: model.unavailableLayoutDisplays(layout))
+        model.layoutPreview.update(preview, in: model)
+        model.layoutPreview.finish()
         Task {
             guard model.currentInputSceneKey == scene, model.routingLayout == layout else { return }
             await model.resizeDeviceInScreenLayout(device, scale: value, handle: handle)
@@ -1533,7 +1551,7 @@ private struct ScreenCanvasSurface: View {
 
     private func resizeGesture(display: ScreenLayoutDisplay, bounds: CGRect,
                                handle: ScreenLayoutResizeHandle, layout: ScreenLayout) -> some Gesture {
-        DragGesture(minimumDistance: 2, coordinateSpace: .named(Self.coordinateSpaceName))
+        DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.coordinateSpaceName))
             .updating($resizing) { _, active, _ in active = true }
             .onChanged { value in
                 guard activeDrag == nil else { return }
@@ -1543,7 +1561,11 @@ private struct ScreenCanvasSurface: View {
                     original: layout, unavailable: model.unavailableLayoutDisplays(layout),
                     size: bounds.size, initialScale: display.layoutScale, scale: display.layoutScale
                 )
-                guard edit.scene == model.currentInputSceneKey, edit.original == model.routingLayout else { return }
+                guard edit.scene == model.currentInputSceneKey, edit.original == model.routingLayout,
+                      edit.unavailable == model.unavailableLayoutDisplays(edit.original) else {
+                    model.layoutPreview.cancelEditing()
+                    return
+                }
                 // Project onto the original diagonal. Auto-fitting the preview must
                 // never change the gesture's scale or amplify the following sample.
                 let w = Double(edit.size.width)
@@ -1557,18 +1579,35 @@ private struct ScreenCanvasSurface: View {
                 edit.preview = try? edit.original.resizingDevice(edit.device, scale: edit.scale,
                                                                 handle: handle, ignoring: edit.unavailable)
                 resize = edit
+                model.layoutPreview.update(edit.preview, in: model)
             }
             .onEnded { _ in
                 defer { resize = nil }
                 guard let edit = resize, model.currentInputSceneKey == edit.scene,
                       model.routingLayout == edit.original,
-                      model.unavailableLayoutDisplays(edit.original) == edit.unavailable else { return }
+                      model.unavailableLayoutDisplays(edit.original) == edit.unavailable else {
+                    model.layoutPreview.cancelEditing()
+                    return
+                }
+                guard edit.scale != edit.initialScale else { model.layoutPreview.finish(); return }
                 applyScale(edit.scale, device: edit.device, layout: edit.original, handle: handle)
             }
     }
 
+    private func previewMove(_ drag: ActiveDrag, dx: Double, dy: Double) {
+        guard let layout = drag.frozenLayout, model.currentInputSceneKey == drag.frozenScene,
+              model.routingLayout == layout, model.unavailableLayoutDisplays(layout) == drag.frozenUnavailable else {
+            model.layoutPreview.cancelEditing()
+            return
+        }
+        let preview = try? layout.movingDevice(deviceFingerprint: drag.deviceFingerprint, dx: dx, dy: dy,
+                                              ignoring: drag.frozenUnavailable)
+        model.layoutPreview.update(preview, in: model)
+    }
+
     private func dragGesture(for screen: CanvasScreen, viewport: CanvasViewport) -> some Gesture {
         DragGesture(minimumDistance: 6, coordinateSpace: .named(Self.coordinateSpaceName))
+            .updating($moving) { _, active, _ in active = true }
             .onChanged { value in
                 selectedDevice = screen.deviceFingerprint
                 canvasFocused = true
@@ -1609,6 +1648,7 @@ private struct ScreenCanvasSurface: View {
                 var next = baseDrag
                 next.snap = preview
                 activeDrag = next
+                previewMove(next, dx: preview.dx, dy: preview.dy)
             }
             .onEnded { value in
                 guard let finished = activeDrag else { return }
@@ -1618,6 +1658,8 @@ private struct ScreenCanvasSurface: View {
                 let finalDY = finished.snap.snapped ? finished.snap.dy : rawDY
                 let targetFingerprint = finished.deviceFingerprint
                 activeDrag = nil
+                previewMove(finished, dx: finalDX, dy: finalDY)
+                model.layoutPreview.finish()
                 Task {
                     guard model.currentInputSceneKey == finished.frozenScene,
                           model.routingLayout == finished.frozenLayout else { return }

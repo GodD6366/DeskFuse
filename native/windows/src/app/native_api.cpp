@@ -778,6 +778,31 @@ DFW_API void dfw_scale_layout(DfwHandle* handle, int is_local, double scale, int
     });
 }
 
+DFW_API void dfw_project_layout(DfwHandle* handle, int kind, int is_local, double x, double y, int corner, std::uint64_t revision) {
+    if (!handle || !handle->engine || kind < 0 || kind > 3) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::projectLayout,
+        .dx = x,
+        .dy = y,
+        .layoutScale = {is_local != 0, x, corner},
+        .layoutRevision = revision,
+        .projectionKind = kind,
+    });
+}
+
+DFW_API char* dfw_layout_projection_json(DfwHandle* handle) {
+    if (!handle || !handle->engine) return dupString("{}");
+    try {
+        return dupString(handle->engine->layoutProjectionJson());
+    } catch (...) {
+        return dupString("{}");
+    }
+}
+
+DFW_API std::uint64_t dfw_layout_projection_revision(DfwHandle* handle) {
+    return handle && handle->engine ? handle->engine->layoutProjectionRevision() : 0;
+}
+
 DFW_API void dfw_request_wallpapers(DfwHandle* handle) {
     if (!handle || !handle->engine) return;
     handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::requestWallpapers});

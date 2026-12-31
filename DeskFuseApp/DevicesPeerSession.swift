@@ -2882,6 +2882,9 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 self.coordinator?.remoteTopologyChanged(self)
             case let .layoutSync(revision, payload):
                 self.coordinator?.receiveRemoteScreenLayout(payload, revision: revision, from: self)
+            case let .layoutPreview(topology, payload):
+                guard let model = self.coordinator, model.inputTopologyGeneration == topology else { return }
+                model.layoutPreview.receive(payload, from: self, in: model)
             case let .displayWallpaper(displayID, jpeg):
                 if jpeg.isEmpty {
                     self.inputRemoteWallpapers.removeValue(forKey: displayID)
@@ -2939,6 +2942,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     var screenLayoutSyncAvailable: Bool { main?.screenLayoutSyncAvailable == true }
+    var layoutPreviewAvailable: Bool { main?.layoutPreviewAvailable == true && inputRemoteTopology > 0 }
     var wallpaperPullAvailable: Bool { main?.wallpaperPullAvailable == true }
     var inputEnvironmentAvailable: Bool { main?.inputEnvironmentAvailable == true }
 
@@ -2962,6 +2966,44 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             }
             try? await opened.sendInputLease(outgoing) {
                 self.main === opened && opened.isActive
+            }
+        }
+    }
+
+    // End and update frames share the same ordered sender. Don't replay a
+    // preview after reconnect or let a slow peer accumulate drag samples.
+    private var previewDelivery: Task<Void, Never>?
+    private var pendingPreview: (scene: InputSceneKey, topology: UInt64, data: Data)?
+
+    func sendLayoutPreview(_ data: Data, scene: InputSceneKey) {
+        guard layoutPreviewAvailable, let opened = main else { return }
+        pendingPreview = (scene, inputRemoteTopology, data)
+        guard previewDelivery == nil else { return }
+        previewDelivery = Task { [weak self, weak opened] in
+            guard let self, !Task.isCancelled else { return }
+            defer { if !Task.isCancelled { self.previewDelivery = nil } }
+            guard let opened, self.main === opened else { return }
+            while let next = self.pendingPreview, !Task.isCancelled {
+                self.pendingPreview = nil
+                let frame = InputLeaseWireMessage.layoutPreview(topologyGeneration: next.topology, payload: next.data)
+                // A click or the last sample before release may have no further
+                // updates. Give it a short retry window, yielding to any newer frame.
+                for attempt in 0...3 {
+                    guard self.pendingPreview == nil, !Task.isCancelled else { break }
+                    do {
+                        try await opened.sendInputLease(frame) {
+                            guard self.main === opened, opened.layoutPreviewAvailable,
+                                  self.inputRemoteTopology == next.topology else { return false }
+                            return next.data.isEmpty || (self.coordinator?.currentInputSceneKey == next.scene &&
+                                self.coordinator?.canSendLayoutPreview(to: self) == true)
+                        }
+                        break
+                    } catch ControlProtocolError.backpressure where attempt < 3 {
+                        try? await Task.sleep(for: .milliseconds(50))
+                    } catch {
+                        break
+                    }
+                }
             }
         }
     }
@@ -3235,6 +3277,10 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     private func stopInputOwners() {
+        coordinator?.layoutPreview.disconnected(self)
+        previewDelivery?.cancel()
+        previewDelivery = nil
+        pendingPreview = nil
         wallpaperAnnounceTask?.cancel()
         wallpaperAnnounceTask = nil
         let source = inputSource; inputSource = nil

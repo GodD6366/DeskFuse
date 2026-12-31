@@ -5,16 +5,9 @@ using Windows.Graphics;
 
 namespace DeskFuse.Windows;
 
-// A small, topmost, click-through Win32 window. Only the current stroke's
-// bounding rectangle is composited. All handles belong to the UI thread.
-internal sealed class PointerTrailLayer
+internal sealed class PointerTrailLayer : ClickThroughLayer
 {
-    private const uint Layered = 0x00080000, Transparent = 0x20, NoActivate = 0x08000000, ToolWindow = 0x80;
-    private const uint Popup = 0x80000000, Alpha = 2;
     private const int MaxPixels = 2 * 1024 * 1024;
-    private nint _window, _dc, _bitmap, _original, _pixels;
-    private int _stride, _rows;
-    private bool _shown;
 
     internal unsafe void Draw(List<PointerTrail.Sample> points, long now, int duration, float scale, float fade)
     {
@@ -57,20 +50,7 @@ internal sealed class PointerTrailLayer
                 Stamp(buffer, width, height, a.X - left + dx * t, a.Y - top + dy * t, scale, strength, fade);
             }
         }
-        var location = new PointInt32(left, top);
-        var size = new SizeInt32 { Width = width, Height = height };
-        var origin = new PointInt32(0, 0);
-        var blend = new Blend { Opacity = 255, Format = 1 }; // AC_SRC_OVER with AC_SRC_ALPHA
-        if (!UpdateLayeredWindow(_window, 0, ref location, ref size, _dc, ref origin, 0, ref blend, Alpha))
-        {
-            Clear();
-            return;
-        }
-        if (!_shown)
-        {
-            // HWND_TOPMOST, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE
-            _shown = SetWindowPos(_window, -1, 0, 0, 0, 0, 0x0053);
-        }
+        Present(left, top, width, height);
     }
 
     private void Stamp(Span<uint> pixels, int width, int height, float x, float y, float scale, float strength, float fade)
@@ -103,8 +83,39 @@ internal sealed class PointerTrailLayer
             }
         }
     }
+}
 
-    private bool Prepare(int width, int height)
+// A small, topmost, click-through Win32 window. Only the visible content's
+// bounding rectangle is composited. All handles belong to the UI thread.
+internal abstract class ClickThroughLayer
+{
+    private const uint Layered = 0x00080000, Transparent = 0x20, NoActivate = 0x08000000, ToolWindow = 0x80;
+    private const uint Popup = 0x80000000, Alpha = 2;
+    private nint _window, _bitmap, _original;
+    protected nint _dc, _pixels;
+    protected int _stride;
+    private int _rows;
+    private bool _shown;
+
+    protected void Present(int left, int top, int width, int height)
+    {
+        var location = new PointInt32(left, top);
+        var size = new SizeInt32 { Width = width, Height = height };
+        var origin = new PointInt32(0, 0);
+        var blend = new Blend { Opacity = 255, Format = 1 }; // AC_SRC_OVER with AC_SRC_ALPHA
+        if (!UpdateLayeredWindow(_window, 0, ref location, ref size, _dc, ref origin, 0, ref blend, Alpha))
+        {
+            Clear();
+            return;
+        }
+        if (!_shown)
+        {
+            // HWND_TOPMOST, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOMOVE | SWP_NOSIZE
+            _shown = SetWindowPos(_window, -1, 0, 0, 0, 0, 0x0053);
+        }
+    }
+
+    protected bool Prepare(int width, int height)
     {
         if (_window == 0)
         {
@@ -145,7 +156,7 @@ internal sealed class PointerTrailLayer
         _stride = _rows = 0;
     }
 
-    internal void Clear()
+    internal virtual void Clear()
     {
         Hide();
         ReleaseBitmap();
@@ -182,6 +193,6 @@ internal sealed class PointerTrailLayer
     [DllImport("gdi32.dll")] private static extern bool DeleteDC(nint dc);
     [DllImport("gdi32.dll")] private static extern nint CreateDIBSection(nint dc, ref BitmapInfo info,
         uint usage, out nint bits, nint section, uint offset);
-    [DllImport("gdi32.dll")] private static extern nint SelectObject(nint dc, nint value);
-    [DllImport("gdi32.dll")] private static extern bool DeleteObject(nint value);
+    [DllImport("gdi32.dll")] protected static extern nint SelectObject(nint dc, nint value);
+    [DllImport("gdi32.dll")] protected static extern bool DeleteObject(nint value);
 }

@@ -91,6 +91,10 @@ DFW_API void dfw_move_peer_layout(DfwHandle* handle, double dx, double dy);
 // Geometry-only preview. Commit must name the layout revision shown when the gesture began.
 DFW_API char* dfw_preview_scale_layout(DfwHandle* handle, int is_local, double scale, int corner);
 DFW_API void dfw_scale_layout(DfwHandle* handle, int is_local, double scale, int corner, std::uint64_t revision);
+// Transient layout overlay: 0 cancel, 1 scale (x), 2 move (dx, dy), 3 linger after release.
+DFW_API void dfw_project_layout(DfwHandle* handle, int kind, int is_local, double x, double y, int corner, std::uint64_t revision);
+DFW_API char* dfw_layout_projection_json(DfwHandle* handle);
+DFW_API std::uint64_t dfw_layout_projection_revision(DfwHandle* handle);
 DFW_API void dfw_request_wallpapers(DfwHandle* handle);
 
 // Must be called on the Windows UI thread that owns owner_hwnd.
