@@ -3,7 +3,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// Keep the clipboard payload off the drag pasteboard, even for remote entries.
-private struct HistoryDragItem: Codable, Transferable {
+struct HistoryDragItem: Codable, Transferable {
     let id: UUID
     private static let contentType = UTType(exportedAs: "com.deskfuse.history-item")
 
@@ -15,19 +15,17 @@ private struct HistoryDragItem: Codable, Transferable {
 
 private struct HistoryReorder: ViewModifier {
     let id: UUID
-    let axis: Axis
     let move: @MainActor (UUID, UUID, Bool) -> Bool
     @State private var targeted = false
-    @State private var size = CGSize.zero
+    @State private var height: CGFloat = 0
 
     func body(content: Content) -> some View {
         content
             .draggable(HistoryDragItem(id: id))
-            .onGeometryChange(for: CGSize.self) { $0.size } action: { size = $0 }
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
             .dropDestination(for: HistoryDragItem.self) { items, point in
                 guard let item = items.first, items.count == 1 else { return false }
-                let after = axis == .horizontal ? point.x > size.width / 2 : point.y > size.height / 2
-                return move(item.id, id, after)
+                return move(item.id, id, point.y > height / 2)
             } isTargeted: { targeted = $0 }
             .overlay {
                 if targeted {
@@ -40,9 +38,9 @@ private struct HistoryReorder: ViewModifier {
 }
 
 extension View {
-    func historyReorder(_ id: UUID, axis: Axis = .vertical,
+    func historyReorder(_ id: UUID,
                         move: @escaping @MainActor (UUID, UUID, Bool) -> Bool) -> some View {
-        modifier(HistoryReorder(id: id, axis: axis, move: move))
+        modifier(HistoryReorder(id: id, move: move))
     }
 }
 

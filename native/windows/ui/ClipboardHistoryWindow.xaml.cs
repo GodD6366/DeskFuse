@@ -15,6 +15,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics;
 using Windows.System;
 using WinRT.Interop;
@@ -30,8 +31,9 @@ internal sealed partial class ClipboardHistoryWindow : Window
     private const double DockCardWidth = 252;
     private const double DockCardHeight = 234;
     private const int CardPageSize = 120;
-    private const int PanelStateLifetimeMs = 10 * 60 * 1000;
+    private const int PanelStateLifetimeMs = 60 * 1000;
     private long? _dismissedAtMs;
+    private long? _renderedHistoryHeadMs;
     private int _cardLimit = CardPageSize;
 
     private const int GwlExStyle = -20;
@@ -69,6 +71,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
     private bool _isDockMode;
     private bool _isGridMode;
     private bool _isDockScrollingToStart;
+    private long _lastDockDragScrollMs;
     private bool _isDark;
     private bool _ctrlHeld;
     private bool _searchFocused;
@@ -172,6 +175,9 @@ internal sealed partial class ClipboardHistoryWindow : Window
         DockRailScroll.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(OnHorizontalWheelScroll), true);
         DockRailScroll.ViewChanged += (_, e) => OnDockRailScrollViewChanged(e);
         DockRailScroll.SizeChanged += (_, _) => UpdateDockJumpToStartVisibility();
+        DockDropZone.DragOver += (_, e) => HandleDockDrag(e, drop: false);
+        DockDropZone.DragLeave += (_, _) => DockDropMarker.Visibility = Visibility.Collapsed;
+        DockDropZone.Drop += (_, e) => HandleDockDrag(e, drop: true);
         ColumnFilterScroll.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(OnHorizontalWheelScroll), true);
         DockFilterScroll.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler(OnHorizontalWheelScroll), true);
 
@@ -201,13 +207,11 @@ internal sealed partial class ClipboardHistoryWindow : Window
         _state = state;
         _errorMessage = null;
         _ctrlHeld = false;
-        if (resume)
-        {
-            resume = ValidateActiveFilter();
-        }
-        else
+        if (resume) resume = ValidateActiveFilter() && !ShouldRevealRecalledCard();
+        if (!resume)
         {
             _activeFilter = AllFilter;
+            _multiSelectByClick = false;
             SetQueryInternal("");
         }
 
@@ -272,13 +276,20 @@ internal sealed partial class ClipboardHistoryWindow : Window
         return _previewWindow!.CaptureRoot;
     }
 
+    private bool ShouldRevealRecalledCard() =>
+        _activeFilter.Key == AllFilter.Key && string.IsNullOrWhiteSpace(_query) && !IsBatchMode &&
+        _previewWindow?.IsVisible != true && !_host.CardOrder.IsDragging &&
+        _renderedHistoryHeadMs is long previous &&
+        _history.Items.FirstOrDefault() is { ListIds.Count: > 0 } first && first.CreatedAtMs > previous;
+
     public void UpdateHistory(ClipboardHistoryData history)
     {
         var changed = _history.Revision != history.Revision;
         _history = history;
         if (!changed) return;
         if (!_visible) return;
-        bool preserveSelection = ValidateActiveFilter();
+        bool preserveSelection = ValidateActiveFilter() && !ShouldRevealRecalledCard();
+        if (!preserveSelection) DismissHoverPreview(suppressPointer: true);
         RebuildFilterTabs();
         RebuildCards(preserveSelection);
         RebuildFooterAndPeerPills();
@@ -321,7 +332,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
         if (!_visible) return;
         _dismissedAtMs = _captureMode ? null : NowMonotonicMs();
         _batch.EndRange();
-        _multiSelectByClick = false;
+        DockDropMarker.Visibility = Visibility.Collapsed;
         _visible = false;
         _captureMode = false;
         _isDockScrollingToStart = false;
@@ -675,6 +686,8 @@ internal sealed partial class ClipboardHistoryWindow : Window
     private bool CanShowDockHoverPreview() =>
         _isDockMode
         && _visible
+        && !IsBatchMode
+        && !_host.CardOrder.IsDragging
         && !_captureMode
         && _suppressAutoDismissCount == 0
         && _previewWindow?.IsVisible != true;
@@ -901,6 +914,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
             DispatcherQueue.TryEnqueue(() =>
             {
                 if (!_visible || _captureMode || _suppressAutoDismissCount > 0) return;
+                if (_isDockMode && _host.CardOrder.IsDragging) return;
                 var fg = GetForegroundWindow();
                 if (fg == _hwnd) return;
                 if (_previewWindow is { IsVisible: true } && fg == _previewWindow.Handle) return;
@@ -937,7 +951,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
         }
 
         // Ctrl + 1..9 quick paste (matches macOS Cmd+1..9)
-        if (ctrl && !alt && !shift)
+        if (ctrl && !alt && !shift && !IsBatchMode)
         {
             int digit = e.Key switch
             {
@@ -1120,6 +1134,46 @@ internal sealed partial class ClipboardHistoryWindow : Window
         int targetIdx = cur < 0 ? 0 : Math.Clamp(cur + (key == VirtualKey.Down ? 1 : -1), 0, _filteredItems.Count - 1);
         SelectItem(_filteredItems[targetIdx].Id, scrollIntoView: true, extending: extending);
         return true;
+    }
+
+    private void HandleDockDrag(DragEventArgs e, bool drop)
+    {
+        var order = _host.CardOrder;
+        var listId = _activeFilter.ListId;
+        if (order.DragSource(e, listId) is not { } id) return;
+        int from = _filteredItems.FindIndex(item => item.Id == id);
+        if (from < 0) return;
+        // Measure in the scrolled row. Each half-gap belongs to its nearest
+        // card, so either half of an adjacent card completes a one-slot move.
+        double x = e.GetPosition(DockCardsRow).X;
+        double gap = DockCardsRow.Spacing;
+        double step = DockCardWidth + gap;
+        int to = Math.Clamp((int)((x + gap / 2) / step), 0, _filteredItems.Count - 1);
+        e.AcceptedOperation = DataPackageOperation.Move;
+        e.Handled = true;
+        if (drop)
+        {
+            DockDropMarker.Visibility = Visibility.Collapsed;
+            order.Move(_filteredItems, from, to, listId);
+            SelectItem(id, scrollIntoView: true, followPreview: false);
+            FocusPanelSink();
+            return;
+        }
+
+        double pointer = e.GetPosition(DockDropZone).X;
+        double width = DockDropZone.ActualWidth;
+        double delta = pointer < 36 ? -24 : pointer > width - 36 ? 24 : 0;
+        long now = NowMonotonicMs();
+        if (delta != 0 && now - _lastDockDragScrollMs >= 30)
+        {
+            _lastDockDragScrollMs = now;
+            DockRailScroll.ChangeView(Math.Clamp(DockRailScroll.HorizontalOffset + delta, 0,
+                DockRailScroll.ScrollableWidth), null, null, disableAnimation: true);
+        }
+        e.DragUIOverride.Caption = $"移到第 {to + 1} 位";
+        double insertion = pointer - x + (to > from ? to + 1 : to) * step - gap / 2;
+        DockDropMarker.Translation = new System.Numerics.Vector3((float)Math.Clamp(insertion, 0, width), 0, 0);
+        DockDropMarker.Visibility = from == to ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void OnHorizontalWheelScroll(object sender, PointerRoutedEventArgs e)

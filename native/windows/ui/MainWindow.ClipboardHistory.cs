@@ -423,6 +423,7 @@ public sealed partial class MainWindow
             {
                 // Read the full text blob and mark this as our own write.
                 serial = await CopyOrderedAsync(_hwnd, new[] { item });
+                if (serial != 0 && item.ListIds.Count > 0) _engine.MarkHistoryItemUsed(item.Id);
                 _engine.LogEvent("history", serial == 0 ? "plain-copy-failed" : "plain-copy", serial == 0);
             }
             else

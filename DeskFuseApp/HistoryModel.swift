@@ -948,6 +948,8 @@ final class AppRuntime: ObservableObject {
         if isUserInitiated {
             try? await session.markUsed(id)
             historyChanged()
+        } else if (try? await session.recallDownloadedText(id, snapshot: payload)) == true {
+            historyChanged()
         }
     }
 
@@ -1597,8 +1599,10 @@ final class HistoryModel: ObservableObject {
                 let visibleIDs = Set(rows.map(\.id))
                 batch.retain(visibleIDs)
             }
-            if let preferred = pendingSelection, rows.contains(where: { $0.id == preferred }) { selection = preferred }
-            else if !sameSearch || !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
+            if let preferred = pendingSelection {
+                // A new capture may be folded into the recalled card at the head.
+                selection = rows.contains(where: { $0.id == preferred }) ? preferred : rows.first?.id
+            } else if !sameSearch || !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
             pendingSelection = nil
         } catch is CancellationError { }
         catch { if generation == searchGeneration { runtime.recordFailure(error); self.error = HistoryPresentation.recovery(error) } }

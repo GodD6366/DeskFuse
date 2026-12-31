@@ -212,6 +212,7 @@ struct EngineCommand {
         removeTransferRecord,
         declineFile,
         copyHistoryItem,
+        markHistoryItemUsed,
         toggleFavorite,
         deleteHistoryItem,
         deleteHistoryItems,

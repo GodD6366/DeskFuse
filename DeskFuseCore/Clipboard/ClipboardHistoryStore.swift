@@ -314,7 +314,7 @@ public actor ClipboardHistoryStore {
         lastUptime = now.uptimeMilliseconds
         try Self.prepareDiskReclamation(db)
         try Self.schema(db)
-        try db.execute("CREATE TEMP TABLE text_pairs(plain_id TEXT PRIMARY KEY, rich_id TEXT UNIQUE NOT NULL, last_used INTEGER NOT NULL)")
+        try db.execute("CREATE TEMP TABLE text_pairs(hidden_id TEXT PRIMARY KEY, rich_id TEXT UNIQUE, last_used INTEGER NOT NULL)")
         // No old process can still own a live read token in this single-owner
         // store. Current-clipboard/favorite protections intentionally survive.
         try db.execute("DELETE FROM protections WHERE kind IN ('read','write')")
@@ -349,7 +349,15 @@ public actor ClipboardHistoryStore {
     public func storeMaterialized(_ snapshot: MaterializedClipboard, sourceAppID: String? = nil) throws -> UUID {
         try store(offer: snapshot.offer, cachedBytes: snapshot.bytes, sourceAppID: sourceAppID)
     }
-    private func store(offer: ClipboardOffer, cachedBytes: [String: Data], sourceAppID: String?) throws -> UUID {
+    package func storeUserContent(_ snapshot: MaterializedClipboard, sourceAppID: String?) throws -> UUID {
+        try Task.checkCancellation()
+        return try store(offer: snapshot.offer, cachedBytes: snapshot.bytes, sourceAppID: sourceAppID, purpose: .userContent)
+    }
+
+    private enum StorePurpose { case capture, userContent, share }
+
+    private func store(offer: ClipboardOffer, cachedBytes: [String: Data], sourceAppID: String?,
+                       purpose: StorePurpose = .capture) throws -> UUID {
         let normalizedSourceAppID = Self.normalizeSourceAppID(sourceAppID)
         let now = try instant()
         var uniqueSizes: [Data: Int] = [:]
@@ -394,6 +402,7 @@ public actor ClipboardHistoryStore {
                 let hash = offer.contentHash.hex
                 let existing = try db.rows("SELECT id FROM history WHERE content_hash=?", [.text(hash)]).first?["id"]?.text
                 let id = existing ?? UUID().uuidString
+                let alreadyOffered = try db.scalar("SELECT COUNT(*) FROM offers WHERE id=?", [.text(offer.entryID.uuidString)]) > 0
                 let plainTextBytes = cachedBytes["public.utf8-plain-text"]
                 let initialText = plainTextBytes.map { String(decoding: $0.prefix(HistoryDiskEstimate.maximumIndexedTextBytes), as: UTF8.self) }
                 let initialPreview = initialText.map { String($0.prefix(16_384)) } ?? ""
@@ -405,13 +414,9 @@ public actor ClipboardHistoryStore {
                         try db.execute("INSERT INTO history_fts(rowid,id,text) VALUES(?,?,?)", [.integer(rowid), .text(id), .text(initialText)])
                         invalidateShortSearch(rowid)
                     }
-                } else if !normalizedSourceAppID.isEmpty {
-                    try db.execute("UPDATE history SET last_used=?,source_app_id=? WHERE id=?",
-                                   [.integer(now.wallMilliseconds), .text(normalizedSourceAppID), .text(id)])
-                } else {
-                    try db.execute("UPDATE history SET last_used=? WHERE id=?", [.integer(now.wallMilliseconds), .text(id)])
+                } else if !alreadyOffered, purpose != .share {
+                    try recordUse(id, at: now.wallMilliseconds, sourceAppID: normalizedSourceAppID)
                 }
-                let alreadyOffered = try db.scalar("SELECT COUNT(*) FROM offers WHERE id=?", [.text(offer.entryID.uuidString)]) > 0
                 if !alreadyOffered {
                     if !limits.unlimitedEntries {
                         if try db.scalar("SELECT COUNT(*) FROM offers") >= Int64(limits.entries * 4) {
@@ -440,6 +445,12 @@ public actor ClipboardHistoryStore {
                 }
                 for representation in offer.representations {
                     if let bytes = cachedBytes[representation.type] { try saveBlob(representation, bytes: bytes) }
+                }
+                if purpose == .capture, !alreadyOffered, let plainTextBytes {
+                    try recallListedText(for: offer, text: plainTextBytes, id: id,
+                                         at: now.wallMilliseconds, sourceAppID: normalizedSourceAppID)
+                } else if purpose == .userContent {
+                    try db.execute("DELETE FROM history_list_recalls WHERE variant_id=?", [.text(id)])
                 }
                 if existing != nil, let bytes = plainTextBytes {
                     try indexText(bytes, for: id)
@@ -475,18 +486,66 @@ public actor ClipboardHistoryStore {
         }
     }
 
-    // A display pair is not a new offer. Keep both immutable hashes for sync,
-    // retention and in-flight reads. Only fold an unannotated plain-only row
-    // into a fully available rich row with exactly the same UTF-8 payload.
+    // Keep the captured offer intact for sharing. Across different formatting,
+    // recall only a complete card matching the entire UTF-8 representation.
+    @discardableResult
+    private func recallListedText(for offer: ClipboardOffer, text: Data, id: String,
+                                  at now: Int64, sourceAppID: String = "") throws -> Bool {
+        guard !text.isEmpty, let plain = offer.representations.first(where: { $0.type == "public.utf8-plain-text" }),
+              offer.representations.allSatisfy({ $0.type == plain.type || $0.type == "public.rtf" || $0.type == "public.html" })
+        else { return false }
+        let match = try db.rows("""
+            SELECT h.id FROM representations t JOIN offers o ON o.id=t.offer_id
+            JOIN history h ON h.id=o.history_id
+            WHERE t.hash=? AND t.size=? AND t.type='public.utf8-plain-text'
+              AND EXISTS (SELECT 1 FROM history_list_members WHERE history_id=h.id)
+              AND o.rowid=(SELECT MAX(rowid) FROM offers WHERE history_id=h.id)
+              AND NOT EXISTS (SELECT 1 FROM representations r LEFT JOIN blobs b ON b.hash=r.hash
+                              WHERE r.offer_id=o.id AND (b.hash IS NULL OR r.type NOT IN ('public.utf8-plain-text','public.rtf','public.html')))
+            ORDER BY (h.id=?) DESC,h.last_used DESC,h.id LIMIT 1
+            """, [.text(plain.sha256.hex), .integer(Int64(text.count)), .text(id)]).first?["id"]?.text
+        guard let match, match != id, text.range(of: Data("\u{FFFC}".utf8)) == nil,
+              text.contains(where: { $0 != 32 && !(9...13).contains($0) }) else { return false }
+        try recordUse(match, at: now, sourceAppID: sourceAppID)
+        // Plain-only copies already fold into the newest rich card.
+        if offer.representations.count > 1 {
+            try db.execute("INSERT OR REPLACE INTO history_list_recalls(variant_id,saved_id) VALUES(?,?)",
+                           [.text(id), .text(match)])
+        }
+        return true
+    }
+
+    // A background prefetch is not a copy. For a deferred text payload wait
+    // until the downloaded content actually reaches the system pasteboard.
+    package func recallDownloadedText(_ id: UUID, snapshot: MaterializedClipboard) throws -> Bool {
+        guard let text = snapshot.bytes["public.utf8-plain-text"],
+              snapshot.offer.representations.contains(where: { $0.type == "public.utf8-plain-text" && $0.inlineBytes == nil })
+        else { return false }
+        let now = try instant().wallMilliseconds
+        return try db.transaction {
+            try recallListedText(for: snapshot.offer, text: text, id: id.uuidString, at: now)
+        }
+    }
+
+    // Unannotated plain text can also share a fully available rich card.
     private func refreshTextPairs() throws {
         guard try db.scalar("SELECT total_changes()") != textPairsRevision else { return }
         textPairsRevision = nil
         cachedKindCounts = nil
         try db.execute("DELETE FROM text_pairs")
+        // A recorded format variant stays available to the original offer. Only
+        // hide it while it is unannotated and the saved card is still listed.
         try db.execute("""
-            INSERT INTO text_pairs(plain_id,rich_id,last_used)
-            SELECT plain_id,rich_id,used FROM (
-                SELECT p.id AS plain_id, h.id AS rich_id, MAX(p.last_used,h.last_used) AS used,
+            INSERT INTO text_pairs(hidden_id,last_used)
+            SELECT h.id,h.last_used FROM history_list_recalls r JOIN history h ON h.id=r.variant_id
+            WHERE h.favorite=0 AND h.offline_favorite=0 AND h.title=''
+              AND NOT EXISTS (SELECT 1 FROM history_list_members WHERE history_id=h.id)
+              AND EXISTS (SELECT 1 FROM history_list_members WHERE history_id=r.saved_id)
+            """)
+        try db.execute("""
+            INSERT INTO text_pairs(hidden_id,rich_id,last_used)
+            SELECT hidden_id,rich_id,used FROM (
+                SELECT p.id AS hidden_id, h.id AS rich_id, MAX(p.last_used,h.last_used) AS used,
                        ROW_NUMBER() OVER (PARTITION BY p.id ORDER BY h.last_used DESC,h.id) AS preference
                 FROM representations fmt
                 JOIN offers ro ON ro.id=fmt.offer_id
@@ -501,6 +560,8 @@ public actor ClipboardHistoryStore {
                   AND NOT EXISTS (SELECT 1 FROM representations WHERE offer_id=po.id AND type<>pt.type)
                   AND NOT EXISTS (SELECT 1 FROM representations r LEFT JOIN blobs b ON b.hash=r.hash
                                   WHERE r.offer_id=ro.id AND (b.hash IS NULL OR r.type NOT IN ('public.utf8-plain-text','public.rtf','public.html')))
+                  AND p.id NOT IN (SELECT hidden_id FROM text_pairs)
+                  AND h.id NOT IN (SELECT hidden_id FROM text_pairs)
                   AND p.favorite=0 AND p.offline_favorite=0 AND p.title=''
                   AND NOT EXISTS (SELECT 1 FROM history_list_members WHERE history_id=p.id)
             ) WHERE preference=1
@@ -541,7 +602,7 @@ public actor ClipboardHistoryStore {
                               kind: HistoryKind?) throws -> (join: String, whereClause: String, arguments: [SQLiteValue]) {
         guard query.utf8.count <= 4096 else { throw HistoryError.invalidData }
         try refreshTextPairs()
-        var predicates = ["h.id NOT IN (SELECT plain_id FROM text_pairs)"]
+        var predicates = ["h.id NOT IN (SELECT hidden_id FROM text_pairs)"]
         var arguments: [SQLiteValue] = []
         if favoritesOnly { predicates.append("h.favorite=1") }
         if let kind { predicates.append(Self.kindPredicate(kind)) }
@@ -591,7 +652,7 @@ public actor ClipboardHistoryStore {
         let filter = clause.whereClause
         var arguments = clause.arguments
         // Preserve the recency index when there is nothing to fold.
-        let paired = try db.scalar("SELECT EXISTS(SELECT 1 FROM text_pairs)") != 0
+        let paired = try db.scalar("SELECT EXISTS(SELECT 1 FROM text_pairs WHERE rich_id IS NOT NULL)") != 0
         let pairJoin = paired ? " LEFT JOIN text_pairs pair ON pair.rich_id=h.id" : ""
         let used = paired ? "COALESCE(pair.last_used,h.last_used)" : "h.last_used"
         var order = "display_used DESC,h.id"
@@ -712,7 +773,7 @@ public actor ClipboardHistoryStore {
         }
         if let existing = try db.rows("SELECT id FROM history WHERE content_hash=?", [.text(hash)]).first?["id"]?.text,
            let id = UUID(uuidString: existing) {
-            try db.execute("UPDATE history SET last_used=? WHERE id=?", [.integer(now.wallMilliseconds), .text(existing)])
+            try recordUse(existing, at: now.wallMilliseconds, sourceAppID: Self.normalizeSourceAppID(sourceAppID))
             return id
         }
         let id = UUID()
@@ -758,7 +819,7 @@ public actor ClipboardHistoryStore {
                 SUM(CASE WHEN \(imageExpr) THEN 1 ELSE 0 END) AS images,
                 SUM(CASE WHEN \(richExpr) THEN 1 ELSE 0 END) AS riches,
                 SUM(CASE WHEN NOT \(fileExpr) AND NOT \(imageExpr) AND NOT \(richExpr) AND \(linkExpr) THEN 1 ELSE 0 END) AS links
-            FROM history h WHERE h.id NOT IN (SELECT plain_id FROM text_pairs)
+            FROM history h WHERE h.id NOT IN (SELECT hidden_id FROM text_pairs)
             """).first
         let total = Int(row?["total"]?.int ?? 0)
         let values: [HistoryKind: Int] = [
@@ -791,12 +852,14 @@ public actor ClipboardHistoryStore {
     /// `last_used` than every other entry even within the same millisecond.
     public func markUsed(_ id: UUID) throws {
         try requireHistory(id)
-        let now = try instant().wallMilliseconds
-        try db.transaction {
-            let currentMax = try db.scalar("SELECT COALESCE(MAX(last_used), 0) FROM history")
-            let updated = max(now, currentMax + 1)
-            try db.execute("UPDATE history SET last_used=? WHERE id=?", [.integer(updated), .text(id.uuidString)])
-        }
+        try recordUse(id.uuidString, at: instant().wallMilliseconds)
+    }
+
+    private func recordUse(_ id: String, at now: Int64, sourceAppID: String = "") throws {
+        try db.execute("""
+            UPDATE history SET last_used=MAX(?,(SELECT MAX(last_used) FROM history)+1),
+                source_app_id=COALESCE(NULLIF(?,''),source_app_id) WHERE id=?
+            """, [.integer(now), .text(sourceAppID), .text(id)])
     }
 
     /// Titles are user metadata, not content: changing one never mutates an
@@ -1067,7 +1130,7 @@ public actor ClipboardHistoryStore {
             let slots = try db.rows("""
                 SELECT h.id,\(used) AS used,COALESCE(d.slot_time,\(used)) AS slot_time,COALESCE(d.slot_id,h.id) AS slot_id
                 FROM history h LEFT JOIN text_pairs pair ON pair.rich_id=h.id\(Self.displayOrderJoin(used: used))
-                WHERE h.id IN (SELECT value FROM json_each(?)) AND h.id NOT IN (SELECT plain_id FROM text_pairs)
+                WHERE h.id IN (SELECT value FROM json_each(?)) AND h.id NOT IN (SELECT hidden_id FROM text_pairs)
                 ORDER BY slot_time DESC,slot_id,h.id
                 """, [try Self.jsonText(visibleIDs)])
             guard slots.compactMap({ $0["id"]?.text }) == visibleIDs else { throw HistoryError.missingEntry }
@@ -1348,7 +1411,8 @@ public actor ClipboardHistoryStore {
         let projection = supported.count == representations.count ? offer : try ClipboardOffer(
             entryID: offer.entryID, source: offer.source, representations: supported, retentionMilliseconds: offer.retentionMilliseconds
         )
-        _ = try store(PreparedClipboard(offer: offer))
+        let prepared = try PreparedClipboard(offer: offer)
+        _ = try store(offer: offer, cachedBytes: prepared.cachedBytes, sourceAppID: nil, purpose: .share)
         do {
             // A new local Offer grants a new retention window, but only after
             // every advertised representation has passed bounded full verification.
@@ -1386,7 +1450,7 @@ public actor ClipboardHistoryStore {
         if options.contains(.includeFoldedText) {
             try refreshTextPairs()
             for id in uniqueIDs {
-                guard let plain = try db.rows("SELECT plain_id FROM text_pairs WHERE rich_id=?", [.text(id.uuidString)]).first?["plain_id"]?.text,
+                guard let plain = try db.rows("SELECT hidden_id FROM text_pairs WHERE rich_id=?", [.text(id.uuidString)]).first?["hidden_id"]?.text,
                       let plainID = UUID(uuidString: plain),
                       try !isProtected(id.uuidString, now: now.uptimeMilliseconds, options: options),
                       seen.insert(plainID).inserted else { continue }
@@ -2576,6 +2640,8 @@ public actor ClipboardHistoryStore {
                 }
             }
             try db.execute("CREATE TABLE IF NOT EXISTS history_display_order(history_id TEXT PRIMARY KEY REFERENCES history(id) ON DELETE CASCADE,used INTEGER NOT NULL,slot_time INTEGER NOT NULL,slot_id TEXT NOT NULL)")
+            try db.execute("CREATE TABLE IF NOT EXISTS history_list_recalls(variant_id TEXT PRIMARY KEY REFERENCES history(id) ON DELETE CASCADE,saved_id TEXT NOT NULL REFERENCES history(id) ON DELETE CASCADE)")
+            try db.execute("CREATE INDEX IF NOT EXISTS history_list_recalls_saved ON history_list_recalls(saved_id)")
             try db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(id UNINDEXED,text,tokenize='trigram')")
             try db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS history_title_fts USING fts5(id UNINDEXED,title,tokenize='trigram')")
             try db.execute("CREATE TABLE IF NOT EXISTS offers(id TEXT PRIMARY KEY,history_id TEXT NOT NULL REFERENCES history(id) ON DELETE CASCADE,source BLOB NOT NULL,retention INTEGER NOT NULL,withdrawn INTEGER NOT NULL)")

@@ -77,8 +77,8 @@ class ClipboardHistoryStore {
     void setSyncActorId(std::string actorId);
     void load();
 
-    // Records a clipboard snapshot (local or remote). Deduplicates by content hash
-    // by updating timestamp and bumping to top. Returns item id if recorded.
+    // Records a local or remote snapshot, preferring a listed card with
+    // the same content or the same text across formatting variants.
     std::optional<std::string> record(const std::map<std::string, Bytes>& formats,
                                       const std::string& source, bool isRemote,
                                       std::uint64_t nowEpochMs,
@@ -87,6 +87,7 @@ class ClipboardHistoryStore {
 
     std::optional<std::map<std::string, Bytes>> loadFormats(const std::string& itemId) const;
     std::string loadText(const std::string& itemId) const;
+    void markListedItemUsed(const std::string& itemId, std::uint64_t nowEpochMs);
 
     bool toggleFavorite(const std::string& itemId, std::uint64_t nowEpochMs = 0);
     bool deleteItem(const std::string& itemId, std::uint64_t nowEpochMs = 0,
@@ -162,6 +163,8 @@ class ClipboardHistoryStore {
     bool save(const ClipboardHistoryItem* changed = nullptr, std::span<const std::string> evicted = {},
               const CollectionChanges* changes = nullptr);
     void restoreCommittedState();
+    bool bumpHistoryItem(std::vector<ClipboardHistoryItem>::iterator item, std::uint64_t nowEpochMs);
+    bool hasCompleteTextFormats(const ClipboardHistoryItem& item) const;
     std::map<std::string, const ClipboardHistoryItem*> textPairs() const;
     std::size_t eraseItems(const std::set<std::string>& targets, bool includeProtected,
                            std::uint64_t nowEpochMs, std::string_view currentHistoryId);

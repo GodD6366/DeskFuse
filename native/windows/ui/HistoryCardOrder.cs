@@ -13,6 +13,7 @@ internal sealed class HistoryCardOrder(Func<ClipboardHistoryData> current, Actio
 {
     private const string DragFormat = "DeskFuse.HistoryCard";
     private (string Id, string? ListId)? _drag;
+    internal bool IsDragging => _drag.HasValue;
     internal Dictionary<string, string[]> Orders { get; set; } = new();
 
     // Copying an existing item again gives it a new place in chronological history.
@@ -21,22 +22,29 @@ internal sealed class HistoryCardOrder(Func<ClipboardHistoryData> current, Actio
 
     internal IEnumerable<ClipboardItem> Apply(IEnumerable<ClipboardItem> items, string? listId)
     {
-        if (!Orders.TryGetValue(listId ?? "", out var order) || order == null) return items;
-        var positions = new Dictionary<string, int>(order.Length);
-        for (int i = 0; i < order.Length; i++)
-            if (!string.IsNullOrEmpty(order[i])) positions[order[i]] = i;
-        // OrderBy is stable, so new arrivals remain newest-first above the saved cards.
-        return items.OrderBy(item => positions.GetValueOrDefault(Key(item, listId), -1));
+        IOrderedEnumerable<ClipboardItem>? ranked = null;
+        if (Orders.TryGetValue(listId ?? "", out var order) && order != null)
+        {
+            var positions = new Dictionary<string, int>(order.Length);
+            for (int i = 0; i < order.Length; i++)
+                if (!string.IsNullOrEmpty(order[i])) positions[order[i]] = i;
+            // New arrivals stay above the manually ordered cards.
+            ranked = items.OrderBy(item => positions.GetValueOrDefault(Key(item, listId), -1));
+        }
+        if (listId == null) return ranked ?? items;
+        // Recopying a card moves it in history, without changing its list position.
+        long Position(ClipboardItem item) => item.ListPositions?.GetValueOrDefault(listId, long.MaxValue) ?? long.MaxValue;
+        return (ranked == null ? items.OrderBy(Position) : ranked.ThenBy(Position))
+            .ThenBy(item => item.Id, StringComparer.Ordinal);
     }
 
-    private void Move(List<ClipboardItem> visible, string source, string target, string? listId, bool after)
+    internal string? DragSource(DragEventArgs e, string? listId) =>
+        _drag is { } source && source.ListId == listId && e.DataView.Contains(DragFormat) ? source.Id : null;
+
+    internal void Move(List<ClipboardItem> visible, int from, int to, string? listId)
     {
-        int from = visible.FindIndex(item => item.Id == source);
-        int to = visible.FindIndex(item => item.Id == target);
+        _drag = null;
         if (from < 0 || to < 0 || from == to) return;
-        if (after) to++;
-        if (from < to) to--;
-        if (to == from) return;
         // Rotate only the crossed visible slots, keeping filtered-out cards in place.
         var crossed = visible.GetRange(Math.Min(from, to), Math.Abs(to - from) + 1);
         var members = crossed.Select(item => item.Id).ToHashSet();
@@ -57,7 +65,7 @@ internal sealed class HistoryCardOrder(Func<ClipboardHistoryData> current, Actio
 
     internal void Attach(Border card, string id, List<ClipboardItem> visible, string? listId, bool horizontal = false)
     {
-        card.CanDrag = card.AllowDrop = true;
+        card.CanDrag = true;
         card.DragStarting += (_, e) =>
         {
             _drag = (id, listId);
@@ -66,26 +74,28 @@ internal sealed class HistoryCardOrder(Func<ClipboardHistoryData> current, Actio
         };
         card.DropCompleted += (_, _) => _drag = null;
 
-        bool Accept(DragEventArgs e) => _drag is { } source && source.ListId == listId &&
-            source.Id != id && e.DataView.Contains(DragFormat);
-        bool After(DragEventArgs e) => horizontal
-            ? e.GetPosition(card).X >= card.ActualWidth / 2
-            : e.GetPosition(card).Y >= card.ActualHeight / 2;
+        // The horizontal rail owns its drop surface, including the gaps between cards.
+        if (horizontal) return;
+        card.AllowDrop = true;
+        bool After(DragEventArgs e) => e.GetPosition(card).Y >= card.ActualHeight / 2;
 
         card.DragOver += (_, e) =>
         {
-            if (!Accept(e)) return;
+            if (DragSource(e, listId) is not { } source || source == id) return;
             e.AcceptedOperation = DataPackageOperation.Move;
             e.DragUIOverride.Caption = After(e) ? "移到此项之后" : "移到此项之前";
             e.Handled = true;
         };
         card.Drop += (_, e) =>
         {
-            if (!Accept(e) || _drag is not { } source) return;
-            _drag = null;
+            if (DragSource(e, listId) is not { } source || source == id) return;
             e.AcceptedOperation = DataPackageOperation.Move;
             e.Handled = true;
-            Move(visible, source.Id, id, listId, After(e));
+            int from = visible.FindIndex(item => item.Id == source);
+            int to = visible.FindIndex(item => item.Id == id);
+            if (After(e)) to++;
+            if (from < to) to--;
+            Move(visible, from, to, listId);
         };
     }
 }

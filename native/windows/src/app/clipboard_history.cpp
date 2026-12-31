@@ -16,6 +16,7 @@
 #include <openssl/evp.h>
 
 #include "common/crypto.hpp"
+#include "protocol/wire.hpp"
 
 namespace dfw {
 namespace {
@@ -159,20 +160,29 @@ bool parsePngSize(const Bytes& png, std::uint32_t& width, std::uint32_t& height)
     return width > 0 && height > 0 && width <= 32768 && height <= 32768;
 }
 
-// Matches macOS ClipboardOffer.contentHash ("DeskFuse/v2/clipboard-content\0" + sorted representations).
-Bytes canonicalHash(const std::map<std::string, Bytes>& formats) {
-    Bytes canonical;
-    constexpr std::string_view domain = "DeskFuse/v2/clipboard-content";
-    append(canonical, domain);
-    canonical.push_back(0);
+struct HistoryHashes {
+    std::string content;
+    std::string plain;
+    std::string textSha256;
+};
+
+HistoryHashes canonicalHashes(const std::map<std::string, Bytes>& formats) {
+    HistoryHashes hashes;
+    ClipboardOffer offer;
     for (const auto& [type, bytes] : formats) {
-        storeLE32(canonical, static_cast<std::uint32_t>(type.size()));
-        append(canonical, type);
-        storeLE32(canonical, static_cast<std::uint32_t>(bytes.size()));
-        auto digest = sha256(bytes);
-        append(canonical, digest);
+        auto& format = offer.representations.emplace_back();
+        format.type = type;
+        format.byteCount = static_cast<std::uint32_t>(bytes.size());
+        format.sha256 = sha256(bytes);
+        if (type == "public.utf8-plain-text") hashes.textSha256 = toHex(format.sha256);
     }
-    return sha256(canonical);
+    hashes.content = toHex(computeClipboardContentHash(offer));
+    // Reuse the UTF-8 digest to match an existing plain row without opening its file.
+    if (!hashes.textSha256.empty() && !formats.contains("public.png")) {
+        std::erase_if(offer.representations, [](const auto& f) { return f.type != "public.utf8-plain-text"; });
+        hashes.plain = formats.size() == 1 ? hashes.content : toHex(computeClipboardContentHash(offer));
+    }
+    return hashes;
 }
 
 bool writeBlobFile(const std::filesystem::path& path, const Bytes& bytes) {
@@ -938,60 +948,66 @@ std::optional<std::string> ClipboardHistoryStore::record(const std::map<std::str
     const bool hasImage = usable.contains("public.png");
     const bool hasRtf = usable.contains("public.rtf");
     const bool hasHtml = usable.contains("public.html");
-    std::string plainText;
+    std::string_view plainText;
     if (auto it = usable.find("public.utf8-plain-text"); it != usable.end()) {
-        plainText.assign(reinterpret_cast<const char*>(it->second.data()), it->second.size());
+        plainText = {reinterpret_cast<const char*>(it->second.data()), it->second.size()};
     }
-    if (!hasImage && !hasRtf && !hasHtml && trimAscii(plainText).empty()) return std::nullopt;
+    const bool hasText = std::any_of(plainText.begin(), plainText.end(),
+                                     [](unsigned char c) { return !std::isspace(c); });
+    if (!hasImage && !hasRtf && !hasHtml && !hasText) return std::nullopt;
 
-    // A screenshot that crosses devices is re-encoded (DIB <-> PNG) on every
-    // hop, so its raw content hash changes while the pixels do not. Reuse the
-    // recent visual item instead of adding another identical-looking card.
-    if (hasImage && !imageSemanticKey.empty()) {
-        for (auto it = items_.begin(); it != items_.end(); ++it) {
-            if (it->imageSemanticKey != imageSemanticKey) continue;
-            if (nowEpochMs < it->createdAtMs ||
-                nowEpochMs - it->createdAtMs > kImageSemanticDedupeWindowMs) continue;
-            ClipboardHistoryItem existing = std::move(*it);
-            items_.erase(it);
-            existing.createdAtMs = nowEpochMs;
-            existing.source = source.empty() ? "本机" : source;
-            existing.isRemote = isRemote;
-            const auto id = existing.id;
-            items_.insert(items_.begin(), std::move(existing));
-            ++revision_;
-            return save(&items_.front()) ? std::optional(id) : std::nullopt;
-        }
-    }
-
-    const auto hashHex = toHex(canonicalHash(usable));
-    for (auto it = items_.begin(); it != items_.end(); ++it) {
-        if (it->contentHashHex == hashHex) {
-            ClipboardHistoryItem existing = std::move(*it);
-            items_.erase(it);
-            existing.createdAtMs = nowEpochMs;
-            existing.source = source.empty() ? "本机" : source;
-            existing.isRemote = isRemote;
-            if (existing.textBlobFile.empty() && existing.imageBlobFile.empty() &&
-                existing.rtfBlobFile.empty() && existing.htmlBlobFile.empty()) {
-                populateItemMetadataFromFormats(existing, usable);
-                if (!persistItemFormats(existing, usable)) {
-                    restoreCommittedState();
-                    return std::nullopt;
+    const auto hashes = canonicalHashes(usable);
+    auto match = std::find_if(items_.begin(), items_.end(),
+                              [&](const auto& item) { return item.contentHashHex == hashes.content; });
+    if (match == items_.end() || match->listIds.empty()) {
+        // Reuse the newest listed card across plain/RTF/HTML captures, keeping
+        // its own formats and sync identity. Object replacements aren't text.
+        if (!hasImage && hasText && usable.size() == formats.size() &&
+            plainText.find("\xEF\xBF\xBC") == std::string_view::npos) {
+            for (auto it = items_.begin(); it != items_.end(); ++it) {
+                if (it->listIds.empty() || it->textBlobFile.empty() || !it->imageBlobFile.empty()) continue;
+                if (it->rtfBlobFile.empty() && it->htmlBlobFile.empty()) {
+                    if (it->contentHashHex != hashes.plain) continue;
+                } else {
+                    const auto meta = getBlobMeta(it->textBlobFile);
+                    if (!meta || meta->sha256Hex != hashes.textSha256) continue;
                 }
-                existing.expectedFormats.clear();
+                if (!itemHasLocalFormat(*it, "public.utf8-plain-text") || !hasCompleteTextFormats(*it)) continue;
+                match = it;
+                break;
             }
-            if (!imageSemanticKey.empty()) existing.imageSemanticKey = imageSemanticKey;
-            const auto id = existing.id;
-            items_.insert(items_.begin(), std::move(existing));
-            ++revision_;
-            return save(&items_.front()) ? std::optional(id) : std::nullopt;
+        } else if (hasImage && !imageSemanticKey.empty()) {
+            // A DIB <-> PNG round trip changes the raw hash, not the pixels.
+            for (auto it = items_.begin(); it != items_.end(); ++it) {
+                if (it->imageSemanticKey != imageSemanticKey || nowEpochMs < it->createdAtMs ||
+                    nowEpochMs - it->createdAtMs > kImageSemanticDedupeWindowMs) continue;
+                match = it;
+                break;
+            }
         }
+    }
+    if (match != items_.end()) {
+        auto& existing = *match;
+        existing.source = source.empty() ? "本机" : source;
+        existing.isRemote = isRemote;
+        if (existing.contentHashHex == hashes.content &&
+            std::any_of(usable.begin(), usable.end(), [&](const auto& format) {
+                return itemFormatBlobFilename(existing, format.first).empty();
+            })) {
+            populateItemMetadataFromFormats(existing, usable);
+            if (!persistItemFormats(existing, usable)) {
+                restoreCommittedState();
+                return std::nullopt;
+            }
+            existing.expectedFormats.clear();
+        }
+        if (hasImage && !imageSemanticKey.empty()) existing.imageSemanticKey = imageSemanticKey;
+        return bumpHistoryItem(match, nowEpochMs) ? std::optional(items_.front().id) : std::nullopt;
     }
 
     ClipboardHistoryItem item;
     item.id = toHex(randomUuid());
-    item.contentHashHex = hashHex;
+    item.contentHashHex = hashes.content;
     item.imageSemanticKey = hasImage ? imageSemanticKey : std::string{};
     item.source = source.empty() ? "本机" : source;
     item.isRemote = isRemote;
@@ -1007,6 +1023,22 @@ std::optional<std::string> ClipboardHistoryStore::record(const std::map<std::str
     const auto evicted = pruneIfNeeded(currentHistoryId);
     ++revision_;
     return save(&items_.front(), evicted) ? std::optional(id) : std::nullopt;
+}
+
+bool ClipboardHistoryStore::bumpHistoryItem(std::vector<ClipboardHistoryItem>::iterator item,
+                                            std::uint64_t nowEpochMs) {
+    // A manual history order keys a card by id and timestamp; recopying in
+    // the same millisecond must still put it ahead of that saved order.
+    item->createdAtMs = std::max(nowEpochMs, items_.front().createdAtMs + 1);
+    std::rotate(items_.begin(), item, item + 1);
+    ++revision_;
+    return save(&items_.front());
+}
+
+void ClipboardHistoryStore::markListedItemUsed(const std::string& itemId, std::uint64_t nowEpochMs) {
+    auto it = std::find_if(items_.begin(), items_.end(),
+                           [&](const auto& item) { return item.id == itemId; });
+    if (it != items_.end() && !it->listIds.empty()) bumpHistoryItem(it, nowEpochMs);
 }
 
 std::optional<std::map<std::string, Bytes>> ClipboardHistoryStore::loadFormats(
@@ -2001,6 +2033,13 @@ std::vector<std::string> ClipboardHistoryStore::pruneIfNeeded(std::string_view c
     return evicted;
 }
 
+bool ClipboardHistoryStore::hasCompleteTextFormats(const ClipboardHistoryItem& item) const {
+    return (item.rtfBlobFile.empty() || itemHasLocalFormat(item, "public.rtf")) &&
+           (item.htmlBlobFile.empty() || itemHasLocalFormat(item, "public.html")) &&
+           std::all_of(item.expectedFormats.begin(), item.expectedFormats.end(),
+                       [&](const auto& f) { return itemHasLocalFormat(item, f.type); });
+}
+
 // Keep the wire identities separate. Match the entire UTF-8 blob, never
 // the preview. Only a complete, local rich item can replace a plain card.
 std::map<std::string, const ClipboardHistoryItem*> ClipboardHistoryStore::textPairs() const {
@@ -2008,10 +2047,7 @@ std::map<std::string, const ClipboardHistoryItem*> ClipboardHistoryStore::textPa
     for (const auto& item : items_) {
         if (item.textBlobFile.empty() || !item.imageBlobFile.empty() ||
             (item.rtfBlobFile.empty() && item.htmlBlobFile.empty())) continue;
-        if ((!item.rtfBlobFile.empty() && !itemHasLocalFormat(item, "public.rtf")) ||
-            (!item.htmlBlobFile.empty() && !itemHasLocalFormat(item, "public.html")) ||
-            std::any_of(item.expectedFormats.begin(), item.expectedFormats.end(),
-                        [&](const auto& f) { return !itemHasLocalFormat(item, f.type); })) continue;
+        if (!hasCompleteTextFormats(item)) continue;
         if (auto meta = getBlobMeta(item.textBlobFile); meta && meta->byteCount) {
             richByText.try_emplace(meta->sha256Hex, &item); // Newest first.
         }
@@ -2077,6 +2113,15 @@ Json ClipboardHistoryStore::toJson() const {
         Json::Array lids;
         for (const auto& lid : item.listIds) lids.emplace_back(lid);
         obj["listIds"] = Json(std::move(lids));
+        if (!item.listIds.empty()) {
+            Json::Object positions;
+            if (auto sync = entrySyncs_.find(item.contentHashHex); sync != entrySyncs_.end()) {
+                for (const auto& member : sync->second.memberships) {
+                    if (member.present) positions[member.listID] = Json(member.position);
+                }
+            }
+            obj["listPositions"] = Json(std::move(positions));
+        }
         itemsJson.emplace_back(std::move(obj));
     }
 

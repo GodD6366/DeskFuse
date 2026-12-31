@@ -348,6 +348,7 @@ public sealed class ClipboardItem
     [JsonPropertyName("richPath")] public string RichPath { get; set; } = "";
     [JsonPropertyName("imagePath")] public string ImagePath { get; set; } = "";
     [JsonPropertyName("listIds")] public List<string> ListIds { get; set; } = new();
+    [JsonPropertyName("listPositions")] public Dictionary<string, long>? ListPositions { get; set; }
 }
 
 public sealed class ClipboardHistoryData

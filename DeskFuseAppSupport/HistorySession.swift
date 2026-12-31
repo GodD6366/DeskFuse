@@ -168,6 +168,10 @@ public actor HistorySession {
         return result
     }
     public func markUsed(_ id: UUID) async throws { try requireOpen(); try await store.markUsed(id) }
+    public func recallDownloadedText(_ id: UUID, snapshot: MaterializedClipboard) async throws -> Bool {
+        try requireOpen()
+        return try await store.recallDownloadedText(id, snapshot: snapshot)
+    }
     public func setTitle(_ id: UUID, title: String?) async throws {
         try requireOpen()
         try await store.setTitle(id, title: title)
@@ -378,7 +382,7 @@ public actor HistorySession {
     public func insertText(_ text: String, sourceAppID: String? = nil) async throws -> UUID {
         try requireOpen()
         let snapshot = try MaterializedClipboard(source: source, bytes: ["public.utf8-plain-text": Data(text.utf8)])
-        return try await store.storeLanUpload(snapshot, sourceAppID: sourceAppID)
+        return try await store.storeUserContent(snapshot, sourceAppID: sourceAppID)
     }
 
     /// Saves edited text (and optional styled RTF) from the in-app content editor
@@ -399,7 +403,7 @@ public actor HistorySession {
             bytes["public.rtf"] = rtf
         }
         let snapshot = try MaterializedClipboard(source: source, bytes: bytes)
-        let nextID = try await store.storeLanUpload(snapshot, sourceAppID: sourceAppID)
+        let nextID = try await store.storeUserContent(snapshot, sourceAppID: sourceAppID)
         let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let trimmedTitle, !trimmedTitle.isEmpty {
             try? await store.setTitle(nextID, title: trimmedTitle)
@@ -455,7 +459,7 @@ public actor HistorySession {
         var bytes = [identifier: rawData]
         if identifier != UTType.png.identifier, identifier != UTType.tiff.identifier { bytes[UTType.png.identifier] = preview }
         let snapshot = try MaterializedClipboard(source: source, bytes: bytes)
-        let id = try await store.storeLanUpload(snapshot, sourceAppID: sourceAppID)
+        let id = try await store.storeUserContent(snapshot, sourceAppID: sourceAppID)
         if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
             try? await store.setTitle(id, title: title)
         }
@@ -859,13 +863,6 @@ public actor HistorySession {
         gate.waiters.removeAll()
         gate.busy = false
         for waiter in pending { waiter.resume(throwing: error) }
-    }
-}
-
-private extension ClipboardHistoryStore {
-    func storeLanUpload(_ snapshot: MaterializedClipboard, sourceAppID: String?) throws -> UUID {
-        try Task.checkCancellation()
-        return try storeMaterialized(snapshot, sourceAppID: sourceAppID)
     }
 }
 

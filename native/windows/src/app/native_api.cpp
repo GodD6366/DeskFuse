@@ -1101,6 +1101,14 @@ DFW_API void dfw_copy_history_item_with_result(DfwHandle* handle, const char* it
     });
 }
 
+DFW_API void dfw_mark_history_item_used(DfwHandle* handle, const char* item_id) {
+    if (!handle || !handle->engine || !item_id) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::markHistoryItemUsed,
+        .itemId = item_id,
+    });
+}
+
 DFW_API void dfw_toggle_favorite(DfwHandle* handle, const char* item_id) {
     if (!handle || !handle->engine || !item_id) return;
     handle->engine->post(EngineCommand{

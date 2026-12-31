@@ -484,6 +484,7 @@ internal sealed partial class ClipboardHistoryWindow
 
     private void RebuildCards(bool preserveSelection)
     {
+        _renderedHistoryHeadMs = _history.Items.FirstOrDefault()?.CreatedAtMs;
         if (!preserveSelection)
         {
             _cardLimit = CardPageSize;
@@ -1277,6 +1278,16 @@ internal sealed partial class ClipboardHistoryWindow
             }
         };
         _host.CardOrder.Attach(card, item.Id, _filteredItems, _activeFilter.ListId, horizontal: isDockCard);
+        if (isDockCard)
+        {
+            card.DragStarting += (_, _) => DismissHoverPreview(suppressPointer: true);
+            card.DropCompleted += (_, _) =>
+            {
+                DockDropMarker.Visibility = Visibility.Collapsed;
+                DismissHoverPreview(suppressPointer: true);
+                ScheduleAutoDismissCheck();
+            };
+        }
         card.Tapped += (_, _) =>
         {
             FocusPanelSink();

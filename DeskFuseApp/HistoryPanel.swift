@@ -104,7 +104,7 @@ final class HistoryPanelModel: ObservableObject {
     private var lastPanelEndedAt: Date?
     private var released = false
 
-    private static let idleResetInterval: TimeInterval = 10 * 60
+    private static let idleResetInterval: TimeInterval = 60
 
     private var currentSearch: HistoryPagination.Query {
         HistoryPagination.Query(
@@ -137,7 +137,10 @@ final class HistoryPanelModel: ObservableObject {
         runtime.$historyRevision
             .receive(on: RunLoop.main)
             .dropFirst()
-            .sink { [weak self] _ in self?.reload(immediate: true) }
+            .sink { [weak self] _ in
+                guard let self, self.lastPanelEndedAt == nil else { return }
+                self.reload(immediate: true)
+            }
             .store(in: &cancellables)
         runtime.$workflowReady
             .receive(on: RunLoop.main)
@@ -173,9 +176,12 @@ final class HistoryPanelModel: ObservableObject {
         pendingMoves.removeAll()
         scrollRequestID = nil
         // Reuse the scroll views and loaded pages for a quick reopen.
-        if now.timeIntervalSince(lastPanelEndedAt ?? .distantPast) >= Self.idleResetInterval {
+        if let lastPanelEndedAt, now.timeIntervalSince(lastPanelEndedAt) >= Self.idleResetInterval {
             loadedSearch = nil
             loadedPages = 0
+            rows = []
+            totalCount = 0
+            dockScrolledFromStart = false
             selection = nil
             explicitBatchMode = false
             batch = OrderedHistorySelection()
@@ -195,7 +201,6 @@ final class HistoryPanelModel: ObservableObject {
         dismissBubblePreview()
         HistoryPanelQuickPreviewController.shared.close()
         commandHeld = NSEvent.modifierFlags.contains(.command)
-        dockScrolledFromStart = false
         reloadWorkflows()
         reload(immediate: true)
         dockRevealed = true
@@ -396,6 +401,16 @@ final class HistoryPanelModel: ObservableObject {
                 self.pagination.publish(nextOffset: nextOffset, generation: requestGeneration)
                 var unique = Set<UUID>()
                 found = found.filter { unique.insert($0.id).inserted }
+                // Follow a newly recalled card in All, without interrupting a
+                // search, a batch selection, or an ordinary manual reorder.
+                if sameSearch, filters == HistoryPagination.Query(text: "", favorites: false), !self.batchMode,
+                   self.previewingID == nil, !HistoryPanelQuickPreviewController.shared.isVisible,
+                   let first = found.first, !first.listIDs.isEmpty, !self.rows.isEmpty,
+                   self.rows.allSatisfy({ $0.lastUsedMilliseconds < first.lastUsedMilliseconds }) {
+                    self.dismissDockHoverPreview(suppressPointer: true)
+                    self.selection = first.id
+                    self.scrollRequestID = first.id
+                }
                 self.rows = found
                 self.batch.retain(Set(found.map(\.id)))
                 self.totalCount = resolvedTotal ?? found.count
@@ -714,7 +729,7 @@ final class HistoryPanelModel: ObservableObject {
     }
 
     private var canTriggerDockHoverPreview: Bool {
-        guard isDockMode else { return false }
+        guard isDockMode, NSEvent.pressedMouseButtons & 1 == 0 else { return false }
         guard !HistoryPanelMenuSession.isTracking else { return false }
         guard !HistoryPanelQuickPreviewController.shared.isVisible else { return false }
         guard !HistoryPanelInputPromptController.shared.isVisible else { return false }
@@ -1067,7 +1082,6 @@ final class HistoryPanelModel: ObservableObject {
     func finishCopy() { copying = false }
 
     func resetTransientState() {
-        explicitBatchMode = false
         batch.endRange()
         pendingMoves.removeAll()
         search.begin()
@@ -1086,7 +1100,6 @@ final class HistoryPanelModel: ObservableObject {
         commandHeld = false
         copying = false
         dockRevealed = false
-        dockScrolledFromStart = false
         if lastPanelEndedAt == nil { lastPanelEndedAt = Date() }
     }
 
@@ -1394,6 +1407,7 @@ struct HistoryPanelView: View {
             .onChange(of: model.scrollRequestID) { _, id in
                 guard let id, !model.isDockMode else { return }
                 proxy.scrollTo(id)
+                model.scrollRequestID = nil
             }
             .onChange(of: columnStartRequest) { _, _ in
                 proxy.scrollTo("history-start", anchor: .top)
@@ -1504,15 +1518,31 @@ struct HistoryPanelView: View {
         .padding(.bottom, 8)
     }
 
+    private enum DockRail {
+        static let cardWidth: CGFloat = 252
+        static let spacing: CGFloat = 10
+        static let inset: CGFloat = 14
+    }
+
+    private func dropDockItem(_ items: [HistoryDragItem], at point: CGPoint) -> Bool {
+        guard items.count == 1, let item = items.first,
+              let source = model.rows.firstIndex(where: { $0.id == item.id }) else { return false }
+        // The padded stack receives the drop in content coordinates, even after scrolling.
+        let x = point.x - DockRail.inset + DockRail.spacing / 2
+        let slot = Int(x / (DockRail.cardWidth + DockRail.spacing))
+        let target = min(max(0, slot), model.rows.count - 1)
+        return model.reorder(item.id, model.rows[target].id, source < target)
+    }
+
     private var dockRail: some View {
         ScrollViewReader { proxy in
-            Group {
+            GeometryReader { viewport in
                 if model.rows.isEmpty {
                     emptyState
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView(.horizontal) {
-                        LazyHStack(alignment: .top, spacing: 10) {
+                        LazyHStack(alignment: .top, spacing: DockRail.spacing) {
                             ForEach(Array(model.rows.enumerated()), id: \.element.id) { index, entry in
                                 let focused = model.selection == entry.id
                                 HistoryDockCard(
@@ -1539,8 +1569,8 @@ struct HistoryPanelView: View {
                                         model.dockCardHoverMoved(entry.id, allowsPreview: allowsPreview)
                                     }
                                 )
-                                .frame(width: 252, height: 234)
-                                .historyReorder(entry.id, axis: .horizontal, move: model.reorder)
+                                .frame(width: DockRail.cardWidth, height: 234)
+                                .draggable(HistoryDragItem(id: entry.id))
                                 .background {
                                     HistoryDockCardAnchorView(
                                         entryID: entry.id,
@@ -1558,9 +1588,16 @@ struct HistoryPanelView: View {
                                 .id(entry.id)
                             }
                         }
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, DockRail.inset)
                         .padding(.top, 4)
                         .padding(.bottom, 14)
+                        .frame(minWidth: viewport.size.width, alignment: .leading)
+                        .contentShape(Rectangle())
+                        .dropDestination(for: HistoryDragItem.self) { items, point in
+                            dropDockItem(items, at: point)
+                        } isTargeted: { targeted in
+                            if targeted { model.dismissDockHoverPreview(suppressPointer: true) }
+                        }
                         .id("history-start")
                         .background {
                             DockHorizontalScrollObserver(
@@ -1631,6 +1668,7 @@ struct HistoryPanelView: View {
             .onChange(of: model.scrollRequestID) { _, id in
                 guard let id, model.isDockMode else { return }
                 proxy.scrollTo(id)
+                model.scrollRequestID = nil
             }
         }
     }

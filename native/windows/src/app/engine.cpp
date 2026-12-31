@@ -1621,12 +1621,19 @@ void Engine::handleCommand(const EngineCommand& command) {
                     if (config_.clipboardEnabled && anyClipboardPeerReady()) {
                         sendLocalClipboard(*formats, formatsFp, true);
                     }
+                    std::lock_guard lock(historyMutex_);
+                    history_.markListedItemUsed(command.itemId, epochMs());
                 } else {
                     appendLog("写入剪贴板失败", "ERROR", "clipboard");
                 }
             }
             if (!formats || formats->empty()) appendLog("复制历史记录失败 reason=missing-formats", "WARN", "clipboard");
             if (copiedSerial == 0 && command.clipboardCopyResult) command.clipboardCopyResult(0);
+            break;
+        }
+        case EngineCommand::Kind::markHistoryItemUsed: {
+            std::lock_guard lock(historyMutex_);
+            history_.markListedItemUsed(command.itemId, epochMs());
             break;
         }
         case EngineCommand::Kind::toggleFavorite: {

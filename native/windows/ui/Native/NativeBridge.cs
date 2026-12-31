@@ -538,6 +538,11 @@ public sealed class NativeBridge : IDisposable
         return completion.Task;
     }
 
+    public void MarkHistoryItemUsed(string itemId)
+    {
+        InvokeWithUtf8(itemId, ptr => { dfw_mark_history_item_used(_handle, ptr); return 0; });
+    }
+
     public void ToggleFavorite(string itemId)
     {
         if (_handle == IntPtr.Zero || string.IsNullOrEmpty(itemId)) return;
@@ -853,6 +858,9 @@ public sealed class NativeBridge : IDisposable
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_copy_history_item_with_result(IntPtr handle, IntPtr itemId, ClipboardCopyResult completion);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_mark_history_item_used(IntPtr handle, IntPtr itemId);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_toggle_favorite(IntPtr handle, IntPtr itemId);
