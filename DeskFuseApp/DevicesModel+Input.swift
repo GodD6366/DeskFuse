@@ -153,6 +153,12 @@ extension DevicesModel {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
                 guard let self, !self.stopping, !Task.isCancelled else { return }
+                // Keep a pre-press generation even after the pointer has rested
+                // on a Finder item. The down callback can run after Finder writes.
+                if self.boundaryMonitor != nil, self.sharesLocalMouse, !self.inputEmergencyPaused,
+                   !self.inputControlling, !self.startingInput, self.receiveOwner == nil {
+                    self.fileDragSource.observeIdle()
+                }
                 self.tickInputEnvironment(broadcastNow: false)
             }
         }
@@ -1643,6 +1649,23 @@ extension DevicesModel {
             @MainActor func stopped(_ reason: String) {
                 fileDragSource.traceEdge(press, "handoff-blocked", "reason=\(reason)", dragID: drag.summary.dragID)
             }
+            // Observe Finder immediately, even during the return guard. Only
+            // defer the handoff, since a clamped pointer may never move again.
+            let deadline = boundaryCooldown
+            if NativePairingClock.milliseconds < deadline {
+                fileDragSource.traceEdge(press, "edge-wait", "reason=cooldown", dragID: drag.summary.dragID)
+                while NativePairingClock.milliseconds < deadline {
+                    guard !Task.isCancelled, !inputEmergencyPaused, !inputControlling, !startingInput,
+                          boundaryCooldown == deadline, edge.containsPointer(inset: 8),
+                          CGEventSource.buttonState(.hidSystemState, button: .left),
+                          CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) == press else {
+                        stopped("cooldown-interrupted")
+                        return
+                    }
+                    do { try await Task.sleep(for: .milliseconds(12)) } catch { return }
+                }
+                guard boundaryCooldown == deadline else { stopped("cooldown-changed"); return }
+            }
             guard !Task.isCancelled, sharesLocalMouse, !inputEmergencyPaused, connectionBlocks.isEmpty,
                   !inputControlling, !startingInput else {
                 stopped("input-state cancelled=\(Task.isCancelled) shared=\(sharesLocalMouse) paused=\(inputEmergencyPaused) " +
@@ -1707,14 +1730,18 @@ extension DevicesModel {
         return screenCrossing && canConfigureInputLayout && receiveOwner == nil && !Task.isCancelled
     }
 
+    private func atLocalEdge(_ point: CGPoint) -> Bool {
+        inputLocalDisplays.contains { display in
+            let b = display.bounds
+            let frame = CGRect(x: b.x, y: b.y, width: b.width, height: b.height)
+            return frame.contains(point) && !frame.insetBy(dx: 2, dy: 2).contains(point)
+        }
+    }
+
     /// The monitor can reject a drag before a seam or native probe exists.
     /// Restrict diagnostics to drag samples touching an actual display edge.
     private func traceBlockedEdge(_ sample: MacPointerMonitor.PointerSample, press: UInt32?, reason: @autoclosure () -> String) {
-        guard let press, inputLocalDisplays.contains(where: { display in
-            let b = display.bounds
-            let frame = CGRect(x: b.x, y: b.y, width: b.width, height: b.height)
-            return frame.contains(sample.location) && !frame.insetBy(dx: 2, dy: 2).contains(sample.location)
-        }) else { return }
+        guard let press, atLocalEdge(sample.location) else { return }
         fileDragSource.traceEdge(press, "routing-blocked", "reason=\(reason())")
     }
 
@@ -1727,10 +1754,12 @@ extension DevicesModel {
         fileDragSource.observeIdle(force: true)
         boundaryMonitor = Task { [weak self] in
             defer { pointer.stop() }
+            var lastEdgePress: UInt32?
             for await sample in pointer.samples {
                 guard let self else { return }
                 guard self.sharesLocalMouse, !Task.isCancelled else { return }
                 if sample.buttonChanged {
+                    lastEdgePress = nil
                     if sample.leftDragPress == nil { self.fileDragSource.observeIdle(force: true) }
                     continue
                 }
@@ -1745,7 +1774,7 @@ extension DevicesModel {
                       !self.inputEmergencyPaused, self.connectionBlocks.isEmpty,
                       (self.screenCrossing ? self.receiveOwner == nil : self.freeHandoffEnabled),
                       !self.inputControlling, !self.startingInput,
-                      NativePairingClock.milliseconds >= self.boundaryCooldown else {
+                      sample.leftDragPress != nil || NativePairingClock.milliseconds >= self.boundaryCooldown else {
                     self.traceBlockedEdge(sample, press: sample.leftDragPress,
                         reason: "monitor cooldown=\(NativePairingClock.milliseconds < self.boundaryCooldown) " +
                         "available=\(self.screenInputAvailable || self.temporaryHandoffNeighbor != nil) handoff=\(self.freeHandoffEnabled) " +
@@ -1770,13 +1799,24 @@ extension DevicesModel {
                 } else {
                     self.fileDragSource.observeIdle()
                 }
-                let previous = ScreenLayout.effectivePreviousAnchor(
+                var previous = ScreenLayout.effectivePreviousAnchor(
                     previous: self.boundaryPoint,
                     current: current,
                     deltaX: sample.deltaX,
                     deltaY: sample.deltaY,
                     preserveClampedAxes: dragging
                 )
+                // bufferingNewest(1) can keep only a zero-delta sample after
+                // a fast drag. Recover a missing direction only at the real
+                // display edge, never override an inward move or a new press.
+                if let dragPress, dragPress != lastEdgePress, self.atLocalEdge(sample.location) {
+                    lastEdgePress = dragPress
+                    if sample.deltaX == 0, sample.deltaY == 0, previous == nil || previous == current,
+                       let origin = sample.leftDragOrigin, origin != sample.location {
+                        previous = InputAnchor(x: origin.x, y: origin.y)
+                        self.fileDragSource.traceEdge(dragPress, "edge-direction", "origin=press")
+                    }
+                }
                 self.boundaryPoint = current
                 if let layout = self.routingLayout {
                     guard self.routingLayoutScene == self.currentInputSceneKey,

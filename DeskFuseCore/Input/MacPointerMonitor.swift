@@ -12,14 +12,17 @@ public final class MacPointerMonitor: Sendable {
         public let buttonChanged: Bool
         /// Physical press when sampled, including held motion reported as mouseMoved.
         public let leftDragPress: UInt32?
+        /// Same-press origin survives coalescing a fast push into a stationary edge sample.
+        public let leftDragOrigin: CGPoint?
         /// Distinguish a native drag sample from a held move in edge diagnostics.
         public let isDraggedEvent: Bool
 
         public init(location: CGPoint, deltaX: Double, deltaY: Double, buttonChanged: Bool = false,
-                    leftDragPress: UInt32? = nil, isDraggedEvent: Bool = false) {
+                    leftDragPress: UInt32? = nil, isDraggedEvent: Bool = false, leftDragOrigin: CGPoint? = nil) {
             self.buttonChanged = buttonChanged
             self.isDraggedEvent = isDraggedEvent
             self.leftDragPress = leftDragPress
+            self.leftDragOrigin = leftDragOrigin
             self.location = location
             self.deltaX = deltaX
             self.deltaY = deltaY
@@ -38,6 +41,7 @@ public final class MacPointerMonitor: Sendable {
         let continuation: AsyncStream<CGPoint>.Continuation
         let sampleContinuation: AsyncStream<PointerSample>.Continuation
         var tap: CFMachPort?
+        var leftDown: (press: UInt32, location: CGPoint)?
         let includeLeftDrag: Bool
         let onLeftPress: (@MainActor @Sendable (UInt32) -> Void)?
         init(
@@ -79,6 +83,7 @@ public final class MacPointerMonitor: Sendable {
                 guard let info else { return Unmanaged.passUnretained(event) }
                 let context = Unmanaged<Context>.fromOpaque(info).takeUnretainedValue()
                 if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    context.leftDown = nil
                     if let tap = context.tap { CGEvent.tapEnable(tap: tap, enable: true) }
                 } else if !MacSyntheticInput.isSynthetic(
                     userData: event.getIntegerValueField(.eventSourceUserData),
@@ -93,13 +98,19 @@ public final class MacPointerMonitor: Sendable {
                         CGEventSource.buttonState(.hidSystemState, button: .left)
                     let press = type == .leftMouseDown || type == .leftMouseDragged || heldMove
                         ? CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) : nil
-                    if type == .leftMouseDown, let press, let onLeftPress = context.onLeftPress {
-                        DispatchQueue.main.async { onLeftPress(press) }
+                    if type == .leftMouseDown, let press {
+                        context.leftDown = (press, location)
+                        if let onLeftPress = context.onLeftPress {
+                            DispatchQueue.main.async { onLeftPress(press) }
+                        }
+                    } else if press == nil || context.leftDown?.press != press {
+                        context.leftDown = nil
                     }
                     context.continuation.yield(location)
                     context.sampleContinuation.yield(PointerSample(location: location, deltaX: dx, deltaY: dy,
                         buttonChanged: type == .leftMouseDown || type == .leftMouseUp,
-                        leftDragPress: press, isDraggedEvent: type == .leftMouseDragged))
+                        leftDragPress: press, isDraggedEvent: type == .leftMouseDragged,
+                        leftDragOrigin: context.leftDown?.location))
                 }
                 return Unmanaged.passUnretained(event)
             }, userInfo: Unmanaged.passUnretained(context).toOpaque()),

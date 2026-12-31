@@ -146,7 +146,13 @@ final class FileDragEdgeProbe: NSView {
     func waitForEdge() async -> Bool {
         // A clamped cursor may produce no further motion event. The monitor
         // resumes immediately on retreat, release, or a change of press.
-        let deadline = NativePairingClock.milliseconds + 650
+        let start = NativePairingClock.milliseconds
+        // The tap can see a jump to the edge before the global cursor query
+        // catches up. Keep the host alive briefly for that same press only.
+        while !Task.isCancelled, currentPress, !edge.containsPointer(inset: FileDragEdge.approachInset),
+              NativePairingClock.milliseconds < start + 48 {
+            try? await Task.sleep(for: .milliseconds(4))
+        }
         while !Task.isCancelled, currentPress, edge.containsPointer(inset: FileDragEdge.approachInset) {
             if edge.containsPointer(inset: 2) {
                 // A jump straight to the seam can miss the earlier entry.
@@ -154,7 +160,7 @@ final class FileDragEdgeProbe: NSView {
                 if !receivedNativeEvent { window?.setFrame(edge.panelFrame(depth: 48), display: true) }
                 return true
             }
-            guard NativePairingClock.milliseconds < deadline else { break }
+            guard NativePairingClock.milliseconds < start + 650 else { break }
             try? await Task.sleep(for: .milliseconds(8))
         }
         return false
@@ -199,7 +205,10 @@ final class FileDragEdgeProbe: NSView {
                     if sessionBoard != nil { continue }
                 }
             }
-            guard NativePairingClock.milliseconds < start + 350 else {
+            // A one-sample jump can beat both Finder's first pasteboard write
+            // and AppKit's draggingEntered. Keep watching while still held.
+            let window: UInt64 = reportFailure && !receivedNativeEvent && !sawBoardChange ? 900 : 350
+            guard NativePairingClock.milliseconds < start + window else {
                 if !receivedNativeEvent, let boardError { throw boardError }
                 if !receivedNativeEvent {
                     if baseline() == nil { stopReason = "no-baseline" }

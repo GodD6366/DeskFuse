@@ -113,11 +113,10 @@ final class FileDragSourceCoordinator {
 
     func observeIdle(force: Bool = false) {
         let now = NativePairingClock.milliseconds
-        // No timer and no pasteboard IPC at mouse polling frequency. A release
-        // refreshes immediately; movement covers coalesced releases.
+        // A queued idle sample can run after the physical press. Never destroy
+        // its pre-press baseline until a new idle snapshot is consistent.
         guard force || now >= nextIdleSample else { return }
         nextIdleSample = now + 250
-        idleBaseline = nil
         var counters = PressCounters()
         guard DevicesModel.heldMouseButtons().isEmpty,
               !CGEventSource.buttonState(.combinedSessionState, button: .left) else { return }
@@ -130,12 +129,12 @@ final class FileDragSourceCoordinator {
     }
 
     func bindIdleBaseline(to press: UInt32) {
-        guard observedPress?.id != press, nativeOnlyPress != press,
+        guard nativeOnlyPress != press,
               let idleBaseline, idleBaseline.next.physical == press,
-              NativePairingClock.milliseconds <= idleBaseline.at + 2_000 else { return }
+              NativePairingClock.milliseconds <= idleBaseline.at + 3_000,
+              idleBaseline.next == PressCounters() else { return }
         self.idleBaseline = nil
         nextIdleSample = 0
-        guard idleBaseline.next == PressCounters() else { return }
         // The main-queue down callback can run after Finder has populated
         // the board. Freeze the last pre-press count before it can be replaced.
         observedPress = (press, idleBaseline.value, "idle")
@@ -187,7 +186,7 @@ final class FileDragSourceCoordinator {
     /// Without a baseline bound to this press, only AppKit may identify the drag.
     func carryAtEdge(_ edge: FileDragEdge, press: UInt32, draggedEvent: Bool, forwardsFn: Bool) async throws -> Carry? {
         guard failedPress != press, CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) == press,
-              edge.containsPointer(inset: FileDragEdge.approachInset) else { return nil }
+              CGEventSource.buttonState(.hidSystemState, button: .left) else { return nil }
         let view = FileDragEdgeProbe(edge: edge, press: press)
         let panel = view.show()
         var handedOff = false
@@ -201,13 +200,17 @@ final class FileDragSourceCoordinator {
             if !handedOff { panel.orderOut(nil) }
         }
         guard await view.waitForEdge() else { return nil }
+        bindIdleBaseline(to: press)
         let firstProbe = lastProbe != press
         lastProbe = press
         lastStage = .probing
         let origin = baselineSource(for: press)
         traceEdge(press, "edge-reached", "baseline=\(baseline(for: press) != nil) origin=\(origin) sample=\(draggedEvent ? "drag" : "move")")
         do {
-            let selection = try await view.read(baseline: { self.baseline(for: press) }, reportFailure: firstProbe) { carry in
+            let selection = try await view.read(baseline: {
+                self.bindIdleBaseline(to: press)
+                return self.baseline(for: press)
+            }, reportFailure: firstProbe) { carry in
                 try await self.readable(carry, forwardsFn: forwardsFn)
             }
             guard let selection else {
