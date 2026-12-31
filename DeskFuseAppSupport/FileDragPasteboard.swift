@@ -5,7 +5,7 @@ import Foundation
 
 /// Reads the system drag pasteboard for a Finder file drag and describes it for the peer.
 public enum FileDragPasteboard {
-    /// Only consult the drag pasteboard at a button transition or a held edge crossing.
+    /// Before a press only sample changeCount. Read content only at a held edge crossing.
     nonisolated(unsafe) public static let board = NSPasteboard(name: .drag)
 
     public static func hasFileURLs(_ pasteboard: NSPasteboard = board) -> Bool {

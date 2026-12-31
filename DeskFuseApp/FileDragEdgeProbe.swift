@@ -61,9 +61,13 @@ struct FileDragEdge {
 /// content once the pointer actually reaches the edge. Never accept a local drop.
 @MainActor
 final class FileDragEdgeProbe: NSView {
+    // Give AppKit an in-screen destination before the cursor is clamped.
+    // The wider hit area never authorizes crossing by itself.
+    private static let approachDepth: CGFloat = 16
     private let press: UInt32
     private let edge: FileDragEdge
     private(set) var receivedNativeEvent = false
+    private(set) var sawBoardChange = false
     private(set) var stopReason = "interrupted"
     private var selectedSequence: Int?
     private var sessionBoard: (sequence: Int, board: NSPasteboard, generation: Int)?
@@ -71,9 +75,9 @@ final class FileDragEdgeProbe: NSView {
     init(edge: FileDragEdge, press: UInt32) {
         self.edge = edge
         self.press = press
-        super.init(frame: NSRect(origin: .zero, size: edge.panelFrame(depth: 2).size))
+        super.init(frame: NSRect(origin: .zero, size: edge.panelFrame(depth: Self.approachDepth).size))
         autoresizingMask = [.width, .height]
-        registerForDraggedTypes([.fileURL, .png, .tiff, .string])
+        registerForDraggedTypes([.fileURL, .URL, NSPasteboard.PasteboardType("NSFilenamesPboardType"), .png, .tiff, .string])
     }
 
     @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
@@ -118,8 +122,11 @@ final class FileDragEdgeProbe: NSView {
     }
 
     func show() -> NSPanel {
-        let panel = NSPanel(contentRect: edge.panelFrame(depth: 2), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        panel.level = .screenSaver
+        let panel = NSPanel(contentRect: edge.panelFrame(depth: Self.approachDepth),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isFloatingPanel = true
+        panel.becomesKeyOnlyIfNeeded = true
+        panel.level = .popUpMenu
         panel.animationBehavior = .none
         panel.isOpaque = false
         panel.backgroundColor = NSColor.black.withAlphaComponent(0.01)
@@ -142,9 +149,9 @@ final class FileDragEdgeProbe: NSView {
         let deadline = NativePairingClock.milliseconds + 650
         while !Task.isCancelled, currentPress, edge.containsPointer(inset: FileDragEdge.approachInset) {
             if edge.containsPointer(inset: 2) {
-                // Until contact, leave local drop targets outside the two-point
-                // seam alone. A fast jump may need a wider in-screen destination.
-                if sessionBoard == nil { window?.setFrame(edge.panelFrame(depth: 48), display: false) }
+                // A jump straight to the seam can miss the earlier entry.
+                // Never resize under a live or explicitly rejected session.
+                if !receivedNativeEvent { window?.setFrame(edge.panelFrame(depth: 48), display: true) }
                 return true
             }
             guard NativePairingClock.milliseconds < deadline else { break }
@@ -153,7 +160,7 @@ final class FileDragEdgeProbe: NSView {
         return false
     }
 
-    func read(baseline: FileDragBaseline?, reportFailure: Bool,
+    func read(baseline: @MainActor () -> FileDragBaseline?, reportFailure: Bool,
               verify: @MainActor (FileDragSourceCoordinator.Carry) async throws -> Bool) async throws -> FileDragSourceCoordinator.Carry? {
         let start = NativePairingClock.milliseconds
         var unreadableFiles = false
@@ -170,12 +177,13 @@ final class FileDragEdgeProbe: NSView {
                     return carry
                 }
                 unreadableFiles = FileDragPasteboard.hasFileURLs(board)
-            } else if !receivedNativeEvent, boardError == nil, let baseline,
-                      NativePairingClock.milliseconds >= start + 15,
-                      FileDragPasteboard.board.changeCount != baseline.changeCount {
-                // Finder may publish after the first edge sample. Never let a
+            } else if !receivedNativeEvent, boardError == nil, NativePairingClock.milliseconds >= start + 15,
+                      let currentBaseline = baseline(),
+                      FileDragPasteboard.board.changeCount != currentBaseline.changeCount {
+                sawBoardChange = true
+                // Finder and the down callback may arrive after the first edge sample. Never let a
                 // named board override an explicit rejection or a native exit.
-                let probe = FileDragPasteboard.probe(heldButtons: [FileDragGate.leftButton], modifierHeld: false, baseline: baseline)
+                let probe = FileDragPasteboard.probe(heldButtons: [FileDragGate.leftButton], modifierHeld: false, baseline: currentBaseline)
                 if FileDragGate.decide(probe, peerSupportsFileDrag: true) == .fileDrag {
                     do {
                         if let carry = try FileDragSourceCoordinator.carryFromPasteboard(press: press),
@@ -193,8 +201,10 @@ final class FileDragEdgeProbe: NSView {
             }
             guard NativePairingClock.milliseconds < start + 350 else {
                 if !receivedNativeEvent, let boardError { throw boardError }
-                if !receivedNativeEvent { stopReason = baseline == nil ? "no-baseline" : "no-fresh-board" }
-                else if unreadableFiles { stopReason = "file-unreadable" }
+                if !receivedNativeEvent {
+                    if baseline() == nil { stopReason = "no-baseline" }
+                    else { stopReason = sawBoardChange ? "no-readable-payload" : "no-fresh-board" }
+                } else if unreadableFiles { stopReason = "file-unreadable" }
                 if reportFailure, unreadableFiles {
                     FileDragToast.show("无法读取所选文件。一次最多拖动 \(FileDragSummary.maximumItems) 项，不支持符号链接。")
                 }

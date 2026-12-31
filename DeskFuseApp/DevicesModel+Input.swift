@@ -372,6 +372,11 @@ extension DevicesModel {
                       event.type != .keyDown || (!event.isARepeat && (!self.groupPauseEnabled || event.keyCode != 53)),
                       event.type != .scrollWheel || event.momentumPhase.isEmpty
                 else { return }
+                if event.type == .leftMouseDown, !self.inputControlling, !self.inputEmergencyPaused {
+                    // This independent AppKit delivery can arrive after the tap's
+                    // down callback ran too early to observe the physical button.
+                    self.fileDragSource.observePress(CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown))
+                }
                 self.takeOverForLocalInput()
             }
         }
@@ -1594,7 +1599,7 @@ extension DevicesModel {
 
     /// A drag sample can never fall back to an ordinary crossing with a held button.
     private func beginBoundaryCrossing(to session: DevicesPeerSession, dragPress: UInt32?,
-                                       baseline: FileDragBaseline?, entry: InputAnchor, crossing: ScreenLayoutCrossing? = nil,
+                                       draggedEvent: Bool, entry: InputAnchor, crossing: ScreenLayoutCrossing? = nil,
                                        boundary: ScreenBoundary? = nil, displayID: String? = nil, permitPointer: () -> Bool) async {
         var carry: FileDragSourceCoordinator.Carry?
         defer { carry?.dismissProbe() }
@@ -1620,11 +1625,9 @@ extension DevicesModel {
                 fileDragSource.reportUnavailable(at: edge, press: press, reason: issue)
                 return
             }
-            // A move with the button down can be a Finder drag too. Without
-            // the matching press, only a real AppKit drag may authorize it.
             do {
                 carry = try await fileDragSource.carryAtEdge(
-                    edge, press: press, baseline: baseline, forwardsFn: forwardsFn
+                    edge, press: press, draggedEvent: draggedEvent, forwardsFn: forwardsFn
                 )
             } catch {
                 if !Task.isCancelled { reportDragReadFailure(error) }
@@ -1705,12 +1708,16 @@ extension DevicesModel {
             guard let self, self.sharesLocalMouse, !self.inputControlling, !self.inputEmergencyPaused else { return }
             self.fileDragSource.observePress(press)
         }
+        fileDragSource.observeIdle(force: true)
         boundaryMonitor = Task { [weak self] in
             defer { pointer.stop() }
             for await sample in pointer.samples {
                 guard let self else { return }
                 guard self.sharesLocalMouse, !Task.isCancelled else { return }
-                if sample.buttonChanged { continue }
+                if sample.buttonChanged {
+                    if sample.leftDragPress == nil { self.fileDragSource.observeIdle(force: true) }
+                    continue
+                }
                 let permissions = MacInputEnvironment.cached()
                 guard permissions.accessibilityTrusted, permissions.listenAccess else {
                     self.traceBlockedEdge(sample, press: sample.leftDragPress, reason: "permissions")
@@ -1735,11 +1742,18 @@ extension DevicesModel {
                 // Prepare the native destination on approach, while Finder
                 // still has motion to deliver. Only the last two points cross.
                 let dragging = CGEventSource.buttonState(.hidSystemState, button: .left)
-                if sample.leftDragPress != nil, !dragging {
-                    self.traceBlockedEdge(sample, press: sample.leftDragPress, reason: "press-ended")
+                let dragPress = dragging ? CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) : nil
+                // A queued move must not turn into a free crossing after release
+                // or be reassigned to the next physical press.
+                guard sample.leftDragPress == dragPress else {
+                    self.traceBlockedEdge(sample, press: sample.leftDragPress, reason: dragging ? "press-changed" : "press-ended")
                     continue
                 }
-                let dragPress = dragging ? CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) : nil
+                if let dragPress {
+                    self.fileDragSource.bindIdleBaseline(to: dragPress)
+                } else {
+                    self.fileDragSource.observeIdle()
+                }
                 let previous = ScreenLayout.effectivePreviousAnchor(
                     previous: self.boundaryPoint,
                     current: current,
@@ -1748,7 +1762,6 @@ extension DevicesModel {
                     preserveClampedAxes: dragging
                 )
                 self.boundaryPoint = current
-                let pressBaseline = sample.leftDragPress == dragPress ? self.fileDragSource.baseline(for: dragPress) : nil
                 if let layout = self.routingLayout {
                     guard self.routingLayoutScene == self.currentInputSceneKey,
                           let previous, let localDisplay = layout.localDisplay(containing: current) else {
@@ -1781,7 +1794,7 @@ extension DevicesModel {
                         }
                         continue
                     }
-                    await self.beginBoundaryCrossing(to: target, dragPress: dragPress, baseline: pressBaseline,
+                    await self.beginBoundaryCrossing(to: target, dragPress: dragPress, draggedEvent: sample.isDraggedEvent,
                                                      entry: crossing.entry, crossing: crossing) {
                         self.pointerControls.permit(crossing, in: layout, point: current,
                                                     dx: current.x - previous.x, dy: current.y - previous.y)
@@ -1810,7 +1823,7 @@ extension DevicesModel {
                     continue
                 }
                 guard let edge = ScreenLayoutEdge(rawValue: boundary.side.rawValue) else { continue }
-                await self.beginBoundaryCrossing(to: session, dragPress: dragPress, baseline: pressBaseline,
+                await self.beginBoundaryCrossing(to: session, dragPress: dragPress, draggedEvent: sample.isDraggedEvent,
                                                  entry: boundary.remoteEntry(from: current), boundary: boundary, displayID: remote.id) {
                     self.pointerControls.permit(edge, bounds: local.bounds, point: current,
                                                 dx: current.x - previous.x, dy: current.y - previous.y, local: true)

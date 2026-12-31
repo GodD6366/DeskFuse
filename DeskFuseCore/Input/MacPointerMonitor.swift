@@ -10,11 +10,15 @@ public final class MacPointerMonitor: Sendable {
         public let deltaX: Double
         public let deltaY: Double
         public let buttonChanged: Bool
-        /// Shared by a physical left-down and its subsequent drag samples.
+        /// Physical press when sampled, including held motion reported as mouseMoved.
         public let leftDragPress: UInt32?
+        /// Distinguish a native drag sample from a held move in edge diagnostics.
+        public let isDraggedEvent: Bool
 
-        public init(location: CGPoint, deltaX: Double, deltaY: Double, buttonChanged: Bool = false, leftDragPress: UInt32? = nil) {
+        public init(location: CGPoint, deltaX: Double, deltaY: Double, buttonChanged: Bool = false,
+                    leftDragPress: UInt32? = nil, isDraggedEvent: Bool = false) {
             self.buttonChanged = buttonChanged
+            self.isDraggedEvent = isDraggedEvent
             self.leftDragPress = leftDragPress
             self.location = location
             self.deltaX = deltaX
@@ -34,13 +38,15 @@ public final class MacPointerMonitor: Sendable {
         let continuation: AsyncStream<CGPoint>.Continuation
         let sampleContinuation: AsyncStream<PointerSample>.Continuation
         var tap: CFMachPort?
+        let includeLeftDrag: Bool
         let onLeftPress: (@MainActor @Sendable (UInt32) -> Void)?
-        var leftPress = CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown)
         init(
             _ continuation: AsyncStream<CGPoint>.Continuation,
             _ sampleContinuation: AsyncStream<PointerSample>.Continuation,
+            includeLeftDrag: Bool,
             onLeftPress: (@MainActor @Sendable (UInt32) -> Void)?
         ) {
+            self.includeLeftDrag = includeLeftDrag
             self.onLeftPress = onLeftPress
             self.continuation = continuation
             self.sampleContinuation = sampleContinuation
@@ -63,7 +69,7 @@ public final class MacPointerMonitor: Sendable {
                 continuation.finish()
                 sampleContinuation.finish()
             }
-            let context = Context(continuation, sampleContinuation, onLeftPress: onLeftPress)
+            let context = Context(continuation, sampleContinuation, includeLeftDrag: includeLeftDrag, onLeftPress: onLeftPress)
             guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .tailAppendEventTap, options: .listenOnly,
                                               eventsOfInterest: CGEventMask(1) << CGEventType.mouseMoved.rawValue
                                                 | (includeLeftDrag ? (CGEventMask(1) << CGEventType.leftMouseDragged.rawValue)
@@ -81,17 +87,19 @@ public final class MacPointerMonitor: Sendable {
                     let location = event.location
                     let dx = event.getDoubleValueField(.mouseEventDeltaX)
                     let dy = event.getDoubleValueField(.mouseEventDeltaY)
-                    if type == .leftMouseDown {
-                        let press = CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown)
-                        context.leftPress = press
-                        if let onLeftPress = context.onLeftPress {
-                            DispatchQueue.main.async { onLeftPress(press) }
-                        }
+                    // A missing down or a counter read too early in that callback
+                    // must not mislabel every later drag sample with the previous press.
+                    let heldMove = type == .mouseMoved && context.includeLeftDrag &&
+                        CGEventSource.buttonState(.hidSystemState, button: .left)
+                    let press = type == .leftMouseDown || type == .leftMouseDragged || heldMove
+                        ? CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) : nil
+                    if type == .leftMouseDown, let press, let onLeftPress = context.onLeftPress {
+                        DispatchQueue.main.async { onLeftPress(press) }
                     }
                     context.continuation.yield(location)
                     context.sampleContinuation.yield(PointerSample(location: location, deltaX: dx, deltaY: dy,
                         buttonChanged: type == .leftMouseDown || type == .leftMouseUp,
-                        leftDragPress: type == .leftMouseDown || type == .leftMouseDragged ? context.leftPress : nil))
+                        leftDragPress: press, isDraggedEvent: type == .leftMouseDragged))
                 }
                 return Unmanaged.passUnretained(event)
             }, userInfo: Unmanaged.passUnretained(context).toOpaque()),

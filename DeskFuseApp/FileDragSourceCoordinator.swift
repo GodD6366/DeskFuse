@@ -91,22 +91,77 @@ final class FileDragSourceCoordinator {
         case readFailed, identified, busy, announcing, waitingForInput, peerDeclined, inputStarted
     }
     var lastStage: Stage = .idle
-    private var observedPress: (id: UInt32, baseline: FileDragBaseline)?
+
+    /// Do not attribute a drag board changed by another button or injected
+    /// drag to the next local click, even if the physical left count matches.
+    private struct PressCounters: Equatable {
+        var physical = CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown)
+        var left = CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseDown)
+        let up = CGEventSource.counterForEventType(.combinedSessionState, eventType: .leftMouseUp)
+        let right = CGEventSource.counterForEventType(.combinedSessionState, eventType: .rightMouseDown)
+        let other = CGEventSource.counterForEventType(.combinedSessionState, eventType: .otherMouseDown)
+    }
+
+    // Store only a generation, never a file URL or the general clipboard.
+    private var idleBaseline: (next: PressCounters, at: UInt64, value: FileDragBaseline)?
+    private var nextIdleSample: UInt64 = 0
+    private var observedPress: (id: UInt32, value: FileDragBaseline, source: String)?
+    private var nativeOnlyPress: UInt32?
     private var lastProbe: UInt32?
     private var lastUnavailablePress: UInt32?
     private var failedPress: UInt32?
 
+    func observeIdle(force: Bool = false) {
+        let now = NativePairingClock.milliseconds
+        // No timer and no pasteboard IPC at mouse polling frequency. A release
+        // refreshes immediately; movement covers coalesced releases.
+        guard force || now >= nextIdleSample else { return }
+        nextIdleSample = now + 250
+        idleBaseline = nil
+        var counters = PressCounters()
+        guard DevicesModel.heldMouseButtons().isEmpty,
+              !CGEventSource.buttonState(.combinedSessionState, button: .left) else { return }
+        var baseline = FileDragBaseline()
+        baseline.observe(anyButtonDown: false, changeCount: FileDragPasteboard.board.changeCount)
+        guard counters == PressCounters(), DevicesModel.heldMouseButtons().isEmpty else { return }
+        counters.physical &+= 1
+        counters.left &+= 1
+        idleBaseline = (counters, now, baseline)
+    }
+
+    func bindIdleBaseline(to press: UInt32) {
+        guard observedPress?.id != press, nativeOnlyPress != press,
+              let idleBaseline, idleBaseline.next.physical == press,
+              NativePairingClock.milliseconds <= idleBaseline.at + 2_000 else { return }
+        self.idleBaseline = nil
+        nextIdleSample = 0
+        guard idleBaseline.next == PressCounters() else { return }
+        // The main-queue down callback can run after Finder has populated
+        // the board. Freeze the last pre-press count before it can be replaced.
+        observedPress = (press, idleBaseline.value, "idle")
+    }
+
     func observePress(_ press: UInt32) {
         guard CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) == press,
               CGEventSource.buttonState(.hidSystemState, button: .left) else { return }
+        bindIdleBaseline(to: press)
+        guard observedPress?.id != press, nativeOnlyPress != press else { return }
         var baseline = FileDragBaseline()
         baseline.observe(anyButtonDown: false, changeCount: FileDragPasteboard.board.changeCount)
-        observedPress = (press, baseline)
+        guard CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) == press,
+              CGEventSource.buttonState(.hidSystemState, button: .left) else { return }
+        observedPress = (press, baseline, "down")
     }
 
-    func baseline(for press: UInt32?) -> FileDragBaseline? {
-        guard let press, let observedPress, observedPress.id == press else { return nil }
-        return observedPress.baseline
+    private func baseline(for press: UInt32) -> FileDragBaseline? {
+        guard nativeOnlyPress != press, let observedPress, observedPress.id == press else { return nil }
+        return observedPress.value
+    }
+
+    private func baselineSource(for press: UInt32) -> String {
+        if nativeOnlyPress == press { return "native-only" }
+        guard let observedPress, observedPress.id == press else { return "none" }
+        return observedPress.source
     }
 
     func reportUnavailable(at edge: FileDragEdge, press: UInt32, reason: String) {
@@ -129,9 +184,8 @@ final class FileDragSourceCoordinator {
         return !Task.isCancelled && selection.isCurrent(forwardsFn: forwardsFn)
     }
 
-    /// A coalesced button transition or an already populated named pasteboard
-    /// is inconclusive. Only AppKit can then identify this particular drag.
-    func carryAtEdge(_ edge: FileDragEdge, press: UInt32, baseline: FileDragBaseline?, forwardsFn: Bool) async throws -> Carry? {
+    /// Without a baseline bound to this press, only AppKit may identify the drag.
+    func carryAtEdge(_ edge: FileDragEdge, press: UInt32, draggedEvent: Bool, forwardsFn: Bool) async throws -> Carry? {
         guard failedPress != press, CGEventSource.counterForEventType(.hidSystemState, eventType: .leftMouseDown) == press,
               edge.containsPointer(inset: FileDragEdge.approachInset) else { return nil }
         let view = FileDragEdgeProbe(edge: edge, press: press)
@@ -140,24 +194,29 @@ final class FileDragSourceCoordinator {
         defer {
             // Further pushes of this press must not revive stale named content
             // after AppKit has explicitly rejected or ended the drag.
-            if view.receivedNativeEvent, observedPress?.id == press { observedPress = nil }
+            if view.receivedNativeEvent {
+                nativeOnlyPress = press
+                if observedPress?.id == press { observedPress = nil }
+            }
             if !handedOff { panel.orderOut(nil) }
         }
         guard await view.waitForEdge() else { return nil }
         let firstProbe = lastProbe != press
         lastProbe = press
         lastStage = .probing
-        traceEdge(press, "edge-reached", "baseline=\(baseline != nil)")
+        let origin = baselineSource(for: press)
+        traceEdge(press, "edge-reached", "baseline=\(baseline(for: press) != nil) origin=\(origin) sample=\(draggedEvent ? "drag" : "move")")
         do {
-            let selection = try await view.read(baseline: baseline, reportFailure: firstProbe) { carry in
+            let selection = try await view.read(baseline: { self.baseline(for: press) }, reportFailure: firstProbe) { carry in
                 try await self.readable(carry, forwardsFn: forwardsFn)
             }
             guard let selection else {
                 lastStage = view.receivedNativeEvent ? .nativeDragNotAccepted : .noDragDetected
-                traceEdge(press, "probe-stopped", "reason=\(view.stopReason) native=\(view.receivedNativeEvent)")
+                traceEdge(press, "probe-stopped", "reason=\(view.stopReason) native=\(view.receivedNativeEvent) " +
+                          "origin=\(baselineSource(for: press)) changed=\(view.sawBoardChange)")
                 return nil
             }
-            traceEdge(press, "probe-read", "native=\(view.receivedNativeEvent)")
+            traceEdge(press, "probe-read", "native=\(view.receivedNativeEvent) origin=\(baselineSource(for: press))")
             lastStage = .identified
             selection.sourcePanel = panel
             handedOff = true
@@ -279,7 +338,10 @@ final class FileDragSourceCoordinator {
         run(.buttonReleased(now: now))
         if receivedSnapshot { retireSource() }
         let next = FileDragSourceCoordinator()
+        next.idleBaseline = idleBaseline
+        next.nextIdleSample = nextIdleSample
         next.observedPress = observedPress
+        next.nativeOnlyPress = nativeOnlyPress
         next.tracedPress = tracedPress
         next.attempt = attempt
         next.tracedEvents = tracedEvents
