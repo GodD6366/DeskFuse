@@ -1,6 +1,5 @@
 import AppKit
 import Darwin
-import FinderSync
 import Foundation
 import Security
 
@@ -154,10 +153,6 @@ final class FinderMenuBridge {
     private var readState: (@MainActor () -> FinderMenuState)?
     private var lastPasteEnabled: Bool?
 
-    static func manageExtension() {
-        FIFinderSyncController.showExtensionManagementInterface()
-    }
-
     private func rememberPasteSetting(_ enabled: Bool) {
         guard lastPasteEnabled != enabled, let url = FinderMenuSocket.offlinePasteMarker else { return }
         lastPasteEnabled = enabled
@@ -168,7 +163,8 @@ final class FinderMenuBridge {
         }
     }
 
-    func start(state: @escaping @MainActor () -> FinderMenuState,
+    func start(permission: FinderExtensionPermission,
+               state: @escaping @MainActor () -> FinderMenuState,
                action: @escaping @MainActor (FinderMenuRequest) -> Void) {
         guard listener == nil, containerObserver == nil,
               let plugin = Bundle.main.builtInPlugInsURL?.appendingPathComponent("DeskFuseFinder.appex"),
@@ -186,7 +182,7 @@ final class FinderMenuBridge {
             }
         }
         listen(plugin: plugin, state: state, action: action)
-        registerExtension(plugin, identifier: identifier)
+        permission.register(plugin)
     }
 
     private func listen(plugin: URL, state: @escaping @MainActor () -> FinderMenuState,
@@ -248,26 +244,6 @@ final class FinderMenuBridge {
         source.setCancelHandler { @Sendable in close(fd) }
         listener = source
         source.resume()
-    }
-
-    private func registerExtension(_ plugin: URL, identifier: String) {
-        // Register the current app location on upgrades. A later manual choice
-        // to disable the extension must survive subsequent app launches.
-        DispatchQueue.global(qos: .utility).async {
-            func register(_ arguments: [String]) -> Bool {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
-                process.arguments = arguments
-                do { try process.run() } catch { return false }
-                process.waitUntilExit()
-                return process.terminationStatus == 0
-            }
-            let key = "DeskFuse.FinderMenu.registered.\(identifier)"
-            if register(["-a", plugin.path]), !UserDefaults.standard.bool(forKey: key),
-               register(["-e", "use", "-i", identifier]) {
-                UserDefaults.standard.set(true, forKey: key)
-            }
-        }
     }
 
     func stop() {

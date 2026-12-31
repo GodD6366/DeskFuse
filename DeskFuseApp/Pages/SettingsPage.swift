@@ -72,7 +72,10 @@ struct SettingsPageView: View {
             if words.isEmpty { return group.topic == topic }
             if group == .features { return !matchingFeatures.isEmpty }
             if group == .audio && audioComponents == nil { return false }
-            let index = (group.topic?.rawValue ?? "") + " " + group.rawValue
+            var index = (group.topic?.rawValue ?? "") + " " + group.rawValue
+            if group == .shelf || group == .permissions {
+                index += " 访达权限 Finder权限 访达扩展 Finder扩展 访达右键菜单 Finder右键菜单 访达右键扩展 Finder右键扩展"
+            }
             return words.allSatisfy { index.localizedCaseInsensitiveContains($0) }
         })
     }
@@ -202,7 +205,7 @@ struct SettingsPageView: View {
         if groups.contains(.permissions) || groups.contains(.updates) {
             DFSection("其他设置", icon: .settings, padding: DFSpace.m) {
                 if groups.contains(.permissions) {
-                    DFSettingRow(title: "权限", detail: "输入监控、辅助功能、录屏、定位与麦克风") {
+                    DFSettingRow(title: "权限", detail: "输入监控、辅助功能、录屏、定位、麦克风与访达右键扩展") {
                         Button("查看权限") { category = .permissions }
                             .buttonStyle(.df(.secondary, compact: true))
                     }
@@ -330,14 +333,17 @@ struct SettingsPageView: View {
         let prefs = runtime.preferences
         let filesEnabled = prefs.isFeatureEnabled(.files)
         return DFSection("传输与暂存", icon: .tray, padding: DFSpace.m) {
-            DFSettingRow(title: "访达右键菜单", detail: "右键展开「DeskFuse」，可将文件发送到已连接的电脑。若菜单未出现，请启用访达扩展。") {
-                Button("管理访达扩展") { FinderMenuBridge.manageExtension() }
-                    .buttonStyle(.df(.secondary, compact: true))
-            }
+            FinderExtensionPermissionRow(permission: PermissionCoordinator.shared.finderExtension)
             DFDivider()
             DFToggleRow("粘贴为文件", detail: "将剪贴板中的图片、文本或文件保存到右键选定的文件夹。", isOn: Binding(
                 get: { runtime.preferences.pasteAsFileEnabled },
-                set: { enabled in runtime.updatePreferences { $0.pasteAsFileEnabled = enabled } }
+                set: { enabled in
+                    let wasEnabled = runtime.preferences.pasteAsFileEnabled
+                    runtime.updatePreferences { $0.pasteAsFileEnabled = enabled }
+                    if enabled, !wasEnabled, runtime.preferences.pasteAsFileEnabled {
+                        PermissionCoordinator.shared.finderExtension.offerGuidance()
+                    }
+                }
             ))
             DFDivider()
             DFSettingRow(title: "局域网传输", detail: filesEnabled ? "发送文件或文件夹，查看传输进度。" : "已关闭，暂存抽屉也会暂停使用。") {
@@ -890,6 +896,8 @@ private struct PermissionsPage: View {
             }
             DFSection("按需授权", icon: .lock, padding: DFSpace.m) {
                 permissionRows(DeskFusePermission.onboardingOptional)
+                DFDivider().padding(.leading, DFMetrics.iconButton + DFSpace.m)
+                FinderExtensionPermissionRow(permission: coordinator.finderExtension)
             }
         }
         .onAppear { coordinator.beginLiveObservation() }

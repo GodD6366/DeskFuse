@@ -366,6 +366,10 @@ struct MainShellView: View {
                             DFGlassDivider()
                         }
                     }
+                    if runtime.isReady, !runtime.ephemeral, permissionCoordinator.activeRequest == nil,
+                       !state.updateSheetPresented, state.page != .settings {
+                        FinderExtensionIntroduction(permission: permissionCoordinator.finderExtension)
+                    }
                     ZStack {
                         page
                             .id(state.page)

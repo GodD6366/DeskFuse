@@ -12,7 +12,7 @@ final class FinderMenuController {
 
     func start(runtime: AppRuntime) {
         self.runtime = runtime
-        bridge.start(state: { [weak self] in
+        bridge.start(permission: PermissionCoordinator.shared.finderExtension, state: { [weak self] in
             guard let self, let app = self.runtime, app.isReady else {
                 return FinderMenuState(pasteEnabled: false, shelfEnabled: false, peers: [])
             }

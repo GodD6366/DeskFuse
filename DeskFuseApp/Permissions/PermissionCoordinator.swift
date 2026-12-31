@@ -21,6 +21,7 @@ final class PermissionCoordinator: ObservableObject {
     @Published private(set) var lastNotice: String?
 
     let guideController: PermissionFlowGuideController
+    let finderExtension = FinderExtensionPermission()
 
     var onOnboardingCompleted: (() -> Void)?
     var isMainWindowVisible: () -> Bool = { false }
@@ -239,6 +240,7 @@ final class PermissionCoordinator: ObservableObject {
     }
 
     private func applySnapshot(_ next: DeskFusePermissionSnapshot) {
+        finderExtension.refresh()
         let changed = next != snapshot
         if changed {
             snapshot = next
