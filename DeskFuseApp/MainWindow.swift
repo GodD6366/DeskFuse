@@ -5,7 +5,7 @@ import DeskFuseCore
 import SwiftUI
 
 enum NativePage: String, CaseIterable, Identifiable {
-    case clipboard, input, files, ai, microphone, mouse, remoteControl, workflows, devices, settings
+    case clipboard, input, files, ai, microphone, mouse, remoteControl, workflows, devices, settings, about
 
     var id: Self { self }
 
@@ -34,6 +34,7 @@ enum NativePage: String, CaseIterable, Identifiable {
         case .workflows: "工作流"
         case .devices: "设备"
         case .settings: "设置"
+        case .about: "关于"
         }
     }
 
@@ -49,6 +50,7 @@ enum NativePage: String, CaseIterable, Identifiable {
         case .workflows: .workflow
         case .devices: .laptop
         case .settings: .settings
+        case .about: .info
         }
     }
 
@@ -64,6 +66,7 @@ enum NativePage: String, CaseIterable, Identifiable {
         case .workflows: "point.3.connected.trianglepath.dotted"
         case .devices: "laptopcomputer"
         case .settings: "gearshape"
+        case .about: "info.circle"
         }
     }
 
@@ -72,7 +75,7 @@ enum NativePage: String, CaseIterable, Identifiable {
         case .clipboard, .input, .remoteControl, .files: "基础"
         case .mouse, .microphone, .workflows, .ai: "扩展"
         case .devices: "配置"
-        case .settings: "设置"
+        case .settings, .about: "设置"
         }
     }
 
@@ -91,7 +94,7 @@ enum NativePage: String, CaseIterable, Identifiable {
         case .microphone: .microphone
         case .mouse: .mouse
         case .workflows: .workflows
-        case .ai, .devices, .settings: nil
+        case .ai, .devices, .settings, .about: nil
         }
     }
 
@@ -99,60 +102,54 @@ enum NativePage: String, CaseIterable, Identifiable {
     static let extended: [NativePage] = [.mouse, .microphone, .workflows, .ai]
 }
 
-enum NativeSettingsCategory: String, CaseIterable, Identifiable {
+/// 菜单、权限引导和窗口预览使用的直达目标。
+enum NativeSettingsCategory: String, CaseIterable {
     case general, permissions, about
-
-    var id: Self { self }
-
-    var title: String {
-        switch self {
-        case .general: "通用"
-        case .permissions: "权限"
-        case .about: "关于"
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .general: "switch.2"
-        case .permissions: "lock.shield"
-        case .about: "info.circle"
-        }
-    }
 }
 
 @MainActor
 final class MainWindowState: ObservableObject {
     struct NavigationLocation: Equatable {
         let page: NativePage
-        let settingsCategory: NativeSettingsCategory
+        let topic: SettingsTopic
+        let targetsPermissions: Bool
     }
 
     private static let lastPageKey = "df.native.lastPage"
     @Published var page: NativePage {
+        willSet {
+            guard !isNavigatingHistory, newValue != page else { return }
+            backStack.append(currentLocation)
+            if backStack.count > 50 { backStack.removeFirst(backStack.count - 50) }
+            forwardStack.removeAll()
+        }
         didSet {
-            if page != .settings {
-                settingsFeatureTarget = nil
-                settingsQuery = ""
-            }
+            if oldValue == .settings && page != .settings { settingsTopic = .basics }
             UserDefaults.standard.set(page.rawValue, forKey: Self.lastPageKey)
-            recordNavigationIfNeeded()
         }
     }
-    @Published var settingsCategory: NativeSettingsCategory = .general {
-        didSet {
-            if settingsCategory != .general {
-                settingsFeatureTarget = nil
-                settingsQuery = ""
-            }
-            if page == .settings {
-                recordNavigationIfNeeded()
+    @Published private var targetsPermissions = false
+    var settingsCategory: NativeSettingsCategory {
+        get {
+            if page == .about { return .about }
+            return targetsPermissions ? .permissions : .general
+        }
+        set {
+            if newValue == .about {
+                page = .about
+            } else {
+                page = .settings
+                settingsTopic = .basics
+                targetsPermissions = newValue == .permissions
             }
         }
     }
-    @Published var settingsQuery = ""
+    @Published var settingsQuery = "" {
+        didSet { if !settingsQuery.isEmpty { targetsPermissions = false } }
+    }
     @Published var settingsTopic: SettingsTopic = .basics {
         didSet {
+            targetsPermissions = false
             settingsQuery = ""
             if settingsTopic != .features { settingsFeatureTarget = nil }
         }
@@ -160,10 +157,9 @@ final class MainWindowState: ObservableObject {
     @Published private(set) var settingsFeatureTarget: NativeFeature?
 
     func openFeatureSettings(_ feature: NativeFeature) {
-        settingsCategory = .general
+        page = .settings
         settingsTopic = .features
         settingsFeatureTarget = feature
-        page = .settings
     }
 
     @Published var sidebarVisible = true
@@ -180,7 +176,9 @@ final class MainWindowState: ObservableObject {
     @Published var showAudioSetup = false
     private var workflowModels: (WorkflowsModel, WorkflowsAutomationModel)?
     private var deviceStarted = false
-    private var currentLocation: NavigationLocation
+    private var currentLocation: NavigationLocation {
+        NavigationLocation(page: page, topic: settingsTopic, targetsPermissions: targetsPermissions)
+    }
     private var isNavigatingHistory = false
 
     init(runtime: AppRuntime) {
@@ -188,7 +186,6 @@ final class MainWindowState: ObservableObject {
         self.history = HistoryModel(runtime: runtime)
         let saved = UserDefaults.standard.string(forKey: Self.lastPageKey).flatMap(NativePage.fromStoredRawValue)
         let initialPage = saved ?? .clipboard
-        self.currentLocation = NavigationLocation(page: initialPage, settingsCategory: .general)
         self.page = initialPage
     }
 
@@ -197,34 +194,24 @@ final class MainWindowState: ObservableObject {
 
     func goBack() {
         guard let target = backStack.popLast() else { return }
-        isNavigatingHistory = true
-        defer { isNavigatingHistory = false }
         forwardStack.append(currentLocation)
-        currentLocation = target
-        settingsCategory = target.settingsCategory
-        page = target.page
+        restore(target)
     }
 
     func goForward() {
         guard let target = forwardStack.popLast() else { return }
-        isNavigatingHistory = true
-        defer { isNavigatingHistory = false }
         backStack.append(currentLocation)
-        currentLocation = target
-        settingsCategory = target.settingsCategory
-        page = target.page
+        restore(target)
     }
 
-    private func recordNavigationIfNeeded() {
-        guard !isNavigatingHistory else { return }
-        let next = NavigationLocation(page: page, settingsCategory: settingsCategory)
-        guard next != currentLocation else { return }
-        backStack.append(currentLocation)
-        if backStack.count > 50 {
-            backStack.removeFirst(backStack.count - 50)
+    private func restore(_ target: NavigationLocation) {
+        isNavigatingHistory = true
+        defer { isNavigatingHistory = false }
+        page = target.page
+        if page == .settings {
+            settingsTopic = target.topic
+            targetsPermissions = target.targetsPermissions
         }
-        forwardStack.removeAll()
-        currentLocation = next
     }
 
     var workflows: (WorkflowsModel, WorkflowsAutomationModel) {
@@ -353,7 +340,6 @@ struct MainShellView: View {
                         DFTopBar(
                             icon: state.page.icon,
                             title: state.page.title,
-                            subtitle: state.page == .settings ? state.settingsCategory.title : nil,
                             badge: state.page.isBeta ? "Beta" : nil,
                             showSidebarToggle: false,
                             canGoBack: state.canGoBack,
@@ -367,7 +353,7 @@ struct MainShellView: View {
                         }
                     }
                     if runtime.isReady, !runtime.ephemeral, permissionCoordinator.activeRequest == nil,
-                       !state.updateSheetPresented, state.page != .settings {
+                       !state.updateSheetPresented, state.page != .settings, state.page != .about {
                         FinderExtensionIntroduction(permission: permissionCoordinator.finderExtension)
                     }
                     ZStack {
@@ -453,37 +439,6 @@ struct MainShellView: View {
                     .font(DFType.bodyMedium.weight(.semibold))
                     .foregroundStyle(.primary)
                     .contentTransition(.opacity)
-                if state.page == .settings {
-                    DFIcon(.chevronRight, size: 11)
-                        .dfSecondaryText()
-                        .opacity(0.6)
-                    Menu {
-                        ForEach(NativeSettingsCategory.allCases) { category in
-                            Button {
-                                withMotion(DFMotion.page) { state.settingsCategory = category }
-                            } label: {
-                                if state.settingsCategory == category {
-                                    Label(category.title, systemImage: "checkmark")
-                                } else {
-                                    Text(category.title)
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: DFSpace.xs) {
-                            Text(state.settingsCategory.title).font(DFType.body)
-                            Image(systemName: "chevron.down").font(DFType.icon(.micro))
-                        }
-                        .dfSecondaryText()
-                        .frame(minHeight: DFMetrics.iconButton)
-                        .contentShape(Rectangle())
-                    }
-                    .menuStyle(.button)
-                    .buttonStyle(.plain)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .accessibilityLabel("设置分类，当前为\(state.settingsCategory.title)")
-                }
                 if state.page.isBeta {
                     DFBadge(text: "Beta", tone: .beta)
                 }
@@ -551,6 +506,11 @@ struct MainShellView: View {
                 withMotion(DFMotion.snappy) { state.sidebarVisible.toggle() }
             }
             Divider()
+            if !state.sidebarVisible {
+                Button("设置") { state.settingsCategory = .general }
+                Button("关于 DeskFuse") { state.page = .about }
+                Divider()
+            }
             Button("复制版本与环境信息") {
                 Task { await DeskFuseSupport.copyEnvironment(runtime: runtime) }
             }
@@ -602,18 +562,15 @@ struct MainShellView: View {
             case .workflows:
                 let (model, automation) = state.workflows
                 WorkflowsPageView(runtime: runtime, model: model, automation: automation)
-            case .settings:
-                SettingsPageView(runtime: runtime, category: $state.settingsCategory, topic: $state.settingsTopic,
+            case .settings, .about:
+                SettingsPageView(runtime: runtime, category: state.settingsCategory, topic: $state.settingsTopic,
                                  generalQuery: $state.settingsQuery, featureTarget: state.settingsFeatureTarget,
                                  audioComponents: state.audioComponents,
                                  openPage: { state.page = $0 },
                                  openUpdateSheet: { state.updateSheetPresented = true })
             case .input, .files, .microphone, .mouse, .devices, .remoteControl:
                 DevicesGate(runtime: runtime, state: state) { devices in
-                    let openPermissions: () -> Void = {
-                        state.settingsCategory = .permissions
-                        state.page = .settings
-                    }
+                    let openPermissions: () -> Void = { state.settingsCategory = .permissions }
                     switch state.page {
                     case .input:
                         InputPageView(model: devices, navigate: { state.page = $0 },
@@ -691,7 +648,6 @@ private struct MainSidebar: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var sidebarNavNamespace
-    @Namespace private var settingsCategoryNamespace
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -721,7 +677,7 @@ private struct MainSidebar: View {
 
                     sectionHeader("配置")
                     pageRow(.devices)
-                    settingsSection
+                    pageRow(.settings)
                 }
                 .padding(.horizontal, 10)
                 .padding(.top, DFSpace.s)
@@ -747,7 +703,10 @@ private struct MainSidebar: View {
     @ViewBuilder private func pageRow(_ page: NativePage) -> some View {
         let disabled = page.feature.map { !runtime.preferences.isFeatureEnabled($0) } ?? false
         Button {
-            withMotion(DFMotion.snappy) { state.page = page }
+            withMotion(DFMotion.snappy) {
+                if page == .settings { state.settingsCategory = .general }
+                else { state.page = page }
+            }
         } label: {
             if page == .devices, let devices = state.devices {
                 DFSidebarRow(title: page.title, icon: page.icon, selected: state.page == page,
@@ -766,70 +725,33 @@ private struct MainSidebar: View {
         .opacity(disabled && state.page != page ? 0.65 : 1)
         .accessibilityAddTraits(state.page == page ? .isSelected : [])
     }
-
-    @ViewBuilder private var settingsSection: some View {
-        Button {
-            withMotion(DFMotion.snappy) { state.page = .settings }
-        } label: {
-            DFSidebarRow(title: "设置", icon: .settings, selected: state.page == .settings,
-                         selectionNamespace: sidebarNavNamespace)
-        }
-        .buttonStyle(.dfPressScale)
-        .accessibilityAddTraits(state.page == .settings ? .isSelected : [])
-
-        if state.page == .settings {
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(NativeSettingsCategory.allCases) { category in
-                    Button {
-                        withMotion(DFMotion.snappy) { state.settingsCategory = category }
-                    } label: {
-                        Text(category.title)
-                            .font(state.settingsCategory == category ? DFType.bodyMedium : DFType.body)
-                            .foregroundStyle(state.settingsCategory == category ? Color.primary : DFPalette.secondaryText(scheme))
-                            .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
-                            .padding(.horizontal, DFSpace.m)
-                            .background {
-                                if state.settingsCategory == category {
-                                    RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
-                                        .fill(DFPalette.glassSidebarSelection(scheme))
-                                        .overlay {
-                                            RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous)
-                                                .strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: DFMetrics.hairline)
-                                        }
-                                        .matchedGeometryEffect(id: "settings-sub-pill", in: settingsCategoryNamespace)
-                                }
-                            }
-                            .contentShape(RoundedRectangle(cornerRadius: DFRadius.badge, style: .continuous))
-                    }
-                    .buttonStyle(.dfPressScale)
-                    .accessibilityAddTraits(state.settingsCategory == category ? .isSelected : [])
-                }
-            }
-            .padding(.leading, 10)
-            .overlay(alignment: .leading) {
-                Rectangle()
-                    .fill(DFPalette.line(scheme))
-                    .frame(width: 1)
-            }
-            .padding(.leading, 10)
-            .padding(.top, DFSpace.xs)
-            .padding(.bottom, DFSpace.xs)
-            .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .top)))
-        }
-    }
 }
 
 private struct SidebarFooter: View {
     @ObservedObject var runtime: AppRuntime
     @ObservedObject var state: MainWindowState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var aboutHovered = false
 
     var body: some View {
         HStack(spacing: DFSpace.s) {
-            DeskFuseBrandMark(size: 18)
-            Text("DeskFuse")
-                .font(DFType.bodyMedium.weight(.semibold))
-                .lineLimit(1)
+            Button {
+                withMotion(DFMotion.page) { state.page = .about }
+            } label: {
+                HStack(spacing: DFSpace.s) {
+                    DeskFuseBrandMark(size: 18)
+                    Text("DeskFuse")
+                        .font(DFType.bodyMedium.weight(.semibold))
+                        .foregroundStyle(aboutHovered || state.page == .about ? DFPalette.systemAccent : Color.primary)
+                        .lineLimit(1)
+                }
+                .frame(minHeight: DFMetrics.iconButton)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.dfPressScale)
+            .onHover { aboutHovered = $0 }
+            .accessibilityLabel("关于 DeskFuse")
+            .accessibilityAddTraits(state.page == .about ? .isSelected : [])
             Spacer(minLength: 0)
             Menu {
                 Picker("外观", selection: Binding(
@@ -950,10 +872,7 @@ extension MainWindowState {
             issues.append(HealthIssue(id: "update-recovery", tone: .warning, short: "更新已回滚",
                                       title: "上次更新未完成，已保留旧版本", detail: recovery,
                                       actionTitle: "查看更新",
-                                      action: {
-                                          self.settingsCategory = .about
-                                          self.page = .settings
-                                      }))
+                                      action: { self.page = .about }))
         } else if let prompt = updates.activeUpdatePrompt {
             issues.append(HealthIssue(id: "update-available", tone: .accent, short: "有新版本",
                                       title: "发现新版本 \(prompt.versionText)",

@@ -1,0 +1,509 @@
+// !$*UTF8*$!
+{
+    archiveVersion = 1;
+    classes = {};
+    objectVersion = 77;
+    objects = {
+        DFB000000000000000000001 /* DeskFuseShare.appex in Embed App Extensions */ = {
+            isa = PBXBuildFile;
+            fileRef = DFB000000000000000000002 /* DeskFuseShare.appex */;
+            settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); };
+        };
+        DFB000000000000000000002 /* DeskFuseShare.appex */ = {
+            isa = PBXFileReference;
+            explicitFileType = "wrapper.app-extension";
+            includeInIndex = 0;
+            path = DeskFuseShare.appex;
+            sourceTree = BUILT_PRODUCTS_DIR;
+        };
+        DFB000000000000000000003 /* ShareExtension */ = {
+            isa = PBXFileSystemSynchronizedRootGroup;
+            path = ShareExtension;
+            sourceTree = "<group>";
+        };
+        DFB000000000000000000004 /* Shared */ = {
+            isa = PBXFileSystemSynchronizedRootGroup;
+            path = Shared;
+            sourceTree = "<group>";
+        };
+        DFB000000000000000000005 /* DeskFuseShare */ = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = DFB000000000000000000006;
+            buildPhases = (
+                DFB000000000000000000007 /* Sources */,
+                DFB000000000000000000008 /* Frameworks */,
+                DFB000000000000000000009 /* Resources */,
+            );
+            buildRules = ();
+            dependencies = ();
+            fileSystemSynchronizedGroups = (
+                DFB000000000000000000003 /* ShareExtension */,
+                DFB000000000000000000004 /* Shared */,
+            );
+            name = DeskFuseShare;
+            productName = DeskFuseShare;
+            productReference = DFB000000000000000000002 /* DeskFuseShare.appex */;
+            productType = "com.apple.product-type.app-extension";
+        };
+        DFB000000000000000000006 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (DFB00000000000000000000A, DFB00000000000000000000B);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        DFB000000000000000000007 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        DFB000000000000000000008 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        DFB000000000000000000009 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        DFB00000000000000000000A /* Debug */ = {
+            isa = XCBuildConfiguration;
+            baseConfigurationReference = DFB00000000000000000000C /* ShareExtension.xcconfig */;
+            buildSettings = {};
+            name = Debug;
+        };
+        DFB00000000000000000000B /* Release */ = {
+            isa = XCBuildConfiguration;
+            baseConfigurationReference = DFB00000000000000000000C /* ShareExtension.xcconfig */;
+            buildSettings = {};
+            name = Release;
+        };
+        DFB00000000000000000000C /* ShareExtension.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = ShareExtension.xcconfig; sourceTree = "<group>"; };
+        DFB00000000000000000000D /* Shared.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Shared.xcconfig; sourceTree = "<group>"; };
+        DFB00000000000000000000E /* ShareExtension-Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "ShareExtension-Info.plist"; sourceTree = "<group>"; };
+        DFB00000000000000000000F /* DeskFuse.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = DeskFuse.entitlements; sourceTree = "<group>"; };
+        DFB000000000000000000010 /* RemoteVideoCodec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../../DeskFuseAppSupport/RemoteComputer/RemoteVideoCodec.swift"; sourceTree = "<group>"; };
+        DFB000000000000000000011 /* RemoteVideoCodec.swift in Sources */ = {isa = PBXBuildFile; fileRef = DFB000000000000000000010 /* RemoteVideoCodec.swift */; };
+        DFB000000000000000000012 /* Embed App Extensions */ = {
+            isa = PBXCopyFilesBuildPhase;
+            buildActionMask = 2147483647;
+            dstPath = "";
+            dstSubfolderSpec = 13;
+            files = (DFB000000000000000000001 /* DeskFuseShare.appex in Embed App Extensions */);
+            name = "Embed App Extensions";
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        DFB000000000000000000013 = {
+            isa = PBXTargetDependency;
+            target = DFB000000000000000000005 /* DeskFuseShare */;
+            targetProxy = DFB000000000000000000014;
+        };
+        DFB000000000000000000014 = {
+            isa = PBXContainerItemProxy;
+            containerPortal = E8D026FB0000000000000001 /* Project object */;
+            proxyType = 1;
+            remoteGlobalIDString = DFB000000000000000000005;
+            remoteInfo = DeskFuseShare;
+        };
+        E8D026FB0000000000020001 /* AudioAuthorization.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010001 /* AudioAuthorization.swift */; };
+        E8D026FB0000000000020002 /* AudioControlMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010002 /* AudioControlMessage.swift */; };
+        E8D026FB0000000000020003 /* AudioJitterBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010003 /* AudioJitterBuffer.swift */; };
+        E8D026FB0000000000020004 /* AudioPacket.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010004 /* AudioPacket.swift */; };
+        E8D026FB0000000000020005 /* AudioTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010005 /* AudioTypes.swift */; };
+        E8D026FB0000000000020006 /* ClipboardCollectionSync.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010006 /* ClipboardCollectionSync.swift */; };
+        E8D026FB0000000000020007 /* ClipboardSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010007 /* ClipboardSnapshot.swift */; };
+        E8D026FB0000000000020008 /* ClipboardWireMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010008 /* ClipboardWireMessage.swift */; };
+        E8D026FB0000000000020009 /* Mutex.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010009 /* Mutex.swift */; };
+        E8D026FB000000000002000A /* DiagnosticLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB000000000001000A /* DiagnosticLog.swift */; };
+        E8D026FB000000000002000B /* NativeIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB000000000001000B /* NativeIdentity.swift */; };
+        E8D026FB000000000002000C /* InputReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB000000000001000C /* InputReceiver.swift */; };
+        E8D026FB000000000002000D /* InputSharingEnvironment.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB000000000001000D /* InputSharingEnvironment.swift */; };
+        E8D026FB000000000002000E /* InputTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB000000000001000E /* InputTypes.swift */; };
+        E8D026FB000000000002000F /* InputWireMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB000000000001000F /* InputWireMessage.swift */; };
+        E8D026FB0000000000020010 /* NativeInputController.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010010 /* NativeInputController.swift */; };
+        E8D026FB0000000000020011 /* NativePairingClock.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010011 /* NativePairingClock.swift */; };
+        E8D026FB0000000000020012 /* MouseIntentResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010012 /* MouseIntentResolver.swift */; };
+        E8D026FB0000000000020013 /* MouseIntentState.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010013 /* MouseIntentState.swift */; };
+        E8D026FB0000000000020014 /* MouseProfile.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010014 /* MouseProfile.swift */; };
+        E8D026FB0000000000020015 /* MouseProfileExchange.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010015 /* MouseProfileExchange.swift */; };
+        E8D026FB0000000000020016 /* NetworkMembershipMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010016 /* NetworkMembershipMessage.swift */; };
+        E8D026FB0000000000020017 /* PairingCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010017 /* PairingCoordinator.swift */; };
+        E8D026FB0000000000020018 /* PairingMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010018 /* PairingMessage.swift */; };
+        E8D026FB0000000000020019 /* PairingSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010019 /* PairingSession.swift */; };
+        E8D026FB000000000002001A /* PeerTrustAdministration.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB000000000001001A /* PeerTrustAdministration.swift */; };
+        E8D026FB000000000002001B /* PeerTrustStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB000000000001001B /* PeerTrustStore.swift */; };
+        E8D026FB000000000002001C /* RemoteViewWire.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB000000000001001C /* RemoteViewWire.swift */; };
+        E8D026FB000000000002001D /* FileDragMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB000000000001001D /* FileDragMessage.swift */; };
+        E8D026FB000000000002001E /* TransferManifest.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB000000000001001E /* TransferManifest.swift */; };
+        E8D026FB000000000002001F /* TransferMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB000000000001001F /* TransferMessage.swift */; };
+        E8D026FB0000000000020020 /* AudioMediaChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010020 /* AudioMediaChannel.swift */; };
+        E8D026FB0000000000020021 /* BulkMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010021 /* BulkMessage.swift */; };
+        E8D026FB0000000000020022 /* BulkRateController.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010022 /* BulkRateController.swift */; };
+        E8D026FB0000000000020023 /* ControlMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010023 /* ControlMessage.swift */; };
+        E8D026FB0000000000020024 /* ControlSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010024 /* ControlSession.swift */; };
+        E8D026FB0000000000020025 /* MainBusinessTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010025 /* MainBusinessTransport.swift */; };
+        E8D026FB0000000000020026 /* MainDataStream.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010026 /* MainDataStream.swift */; };
+        E8D026FB0000000000020027 /* NativeConnectionRoute.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010027 /* NativeConnectionRoute.swift */; };
+        E8D026FB0000000000020028 /* NativeControlPeer.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010028 /* NativeControlPeer.swift */; };
+        E8D026FB0000000000020029 /* NativeDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010029 /* NativeDiscovery.swift */; };
+        E8D026FB000000000002002A /* NativeLanBeacon.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB000000000001002A /* NativeLanBeacon.swift */; };
+        E8D026FB000000000002002B /* NativeMainNode.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB000000000001002B /* NativeMainNode.swift */; };
+        E8D026FB000000000002002C /* NativeNetworkInterfaces.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB000000000001002C /* NativeNetworkInterfaces.swift */; };
+        E8D026FB000000000002002D /* NativePairingChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB000000000001002D /* NativePairingChannel.swift */; };
+        E8D026FB000000000002002E /* NativePairingNode.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB000000000001002E /* NativePairingNode.swift */; };
+        E8D026FB000000000002002F /* NativeQUICPeer.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB000000000001002F /* NativeQUICPeer.swift */; };
+        E8D026FB0000000000020030 /* NativeTCPPeer.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010030 /* NativeTCPPeer.swift */; };
+        E8D026FB0000000000020031 /* NativeTLS.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010031 /* NativeTLS.swift */; };
+        E8D026FB0000000000020032 /* PeerRouteProbeMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010032 /* PeerRouteProbeMessage.swift */; };
+        E8D026FB0000000000020033 /* PeerScreenAction.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010033 /* PeerScreenAction.swift */; };
+        E8D026FB0000000000020034 /* TCPFrame.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010034 /* TCPFrame.swift */; };
+        E8D026FB0000000000020035 /* TCPMultiplexer.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010035 /* TCPMultiplexer.swift */; };
+        E8D026FB0000000000020036 /* NativeUpdateModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010036 /* NativeUpdateModels.swift */; };
+        E8D026FB0000000000020037 /* UpdateWireMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010037 /* UpdateWireMessage.swift */; };
+        E8D026FB0000000000020038 /* WorkflowCanonical.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010038 /* WorkflowCanonical.swift */; };
+        E8D026FB0000000000020039 /* WorkflowCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010039 /* WorkflowCatalog.swift */; };
+        E8D026FB000000000002003A /* WorkflowModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB000000000001003A /* WorkflowModel.swift */; };
+        E8D026FB000000000002003B /* WorkflowRemoteMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB000000000001003B /* WorkflowRemoteMessage.swift */; };
+        E8D026FB000000000002003C /* WorkflowSyncMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB000000000001003C /* WorkflowSyncMessage.swift */; };
+        E8D026FB0000000000010001 /* AudioAuthorization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Audio/AudioAuthorization.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010002 /* AudioControlMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Audio/AudioControlMessage.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010003 /* AudioJitterBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Audio/AudioJitterBuffer.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010004 /* AudioPacket.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Audio/AudioPacket.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010005 /* AudioTypes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Audio/AudioTypes.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010006 /* ClipboardCollectionSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Clipboard/ClipboardCollectionSync.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010007 /* ClipboardSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Clipboard/ClipboardSnapshot.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010008 /* ClipboardWireMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Clipboard/ClipboardWireMessage.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010009 /* Mutex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Concurrency/Mutex.swift"; sourceTree = "<group>"; };
+        E8D026FB000000000001000A /* DiagnosticLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Diagnostics/DiagnosticLog.swift"; sourceTree = "<group>"; };
+        E8D026FB000000000001000B /* NativeIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Identity/NativeIdentity.swift"; sourceTree = "<group>"; };
+        E8D026FB000000000001000C /* InputReceiver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Input/InputReceiver.swift"; sourceTree = "<group>"; };
+        E8D026FB000000000001000D /* InputSharingEnvironment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Input/InputSharingEnvironment.swift"; sourceTree = "<group>"; };
+        E8D026FB000000000001000E /* InputTypes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Input/InputTypes.swift"; sourceTree = "<group>"; };
+        E8D026FB000000000001000F /* InputWireMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Input/InputWireMessage.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010010 /* NativeInputController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Input/NativeInputController.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010011 /* NativePairingClock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Input/NativePairingClock.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010012 /* MouseIntentResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Mouse/MouseIntentResolver.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010013 /* MouseIntentState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Mouse/MouseIntentState.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010014 /* MouseProfile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Mouse/MouseProfile.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010015 /* MouseProfileExchange.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Mouse/MouseProfileExchange.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010016 /* NetworkMembershipMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Pairing/NetworkMembershipMessage.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010017 /* PairingCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Pairing/PairingCoordinator.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010018 /* PairingMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Pairing/PairingMessage.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010019 /* PairingSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Pairing/PairingSession.swift"; sourceTree = "<group>"; };
+        E8D026FB000000000001001A /* PeerTrustAdministration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Pairing/PeerTrustAdministration.swift"; sourceTree = "<group>"; };
+        E8D026FB000000000001001B /* PeerTrustStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Pairing/PeerTrustStore.swift"; sourceTree = "<group>"; };
+        E8D026FB000000000001001C /* RemoteViewWire.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "RemoteComputer/RemoteViewWire.swift"; sourceTree = "<group>"; };
+        E8D026FB000000000001001D /* FileDragMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transfer/FileDragMessage.swift"; sourceTree = "<group>"; };
+        E8D026FB000000000001001E /* TransferManifest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transfer/TransferManifest.swift"; sourceTree = "<group>"; };
+        E8D026FB000000000001001F /* TransferMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transfer/TransferMessage.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010020 /* AudioMediaChannel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/AudioMediaChannel.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010021 /* BulkMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/BulkMessage.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010022 /* BulkRateController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/BulkRateController.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010023 /* ControlMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/ControlMessage.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010024 /* ControlSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/ControlSession.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010025 /* MainBusinessTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/MainBusinessTransport.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010026 /* MainDataStream.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/MainDataStream.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010027 /* NativeConnectionRoute.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/NativeConnectionRoute.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010028 /* NativeControlPeer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/NativeControlPeer.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010029 /* NativeDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/NativeDiscovery.swift"; sourceTree = "<group>"; };
+        E8D026FB000000000001002A /* NativeLanBeacon.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/NativeLanBeacon.swift"; sourceTree = "<group>"; };
+        E8D026FB000000000001002B /* NativeMainNode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/NativeMainNode.swift"; sourceTree = "<group>"; };
+        E8D026FB000000000001002C /* NativeNetworkInterfaces.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/NativeNetworkInterfaces.swift"; sourceTree = "<group>"; };
+        E8D026FB000000000001002D /* NativePairingChannel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/NativePairingChannel.swift"; sourceTree = "<group>"; };
+        E8D026FB000000000001002E /* NativePairingNode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/NativePairingNode.swift"; sourceTree = "<group>"; };
+        E8D026FB000000000001002F /* NativeQUICPeer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/NativeQUICPeer.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010030 /* NativeTCPPeer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/NativeTCPPeer.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010031 /* NativeTLS.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/NativeTLS.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010032 /* PeerRouteProbeMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/PeerRouteProbeMessage.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010033 /* PeerScreenAction.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/PeerScreenAction.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010034 /* TCPFrame.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/TCPFrame.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010035 /* TCPMultiplexer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Transport/TCPMultiplexer.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010036 /* NativeUpdateModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Update/NativeUpdateModels.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010037 /* UpdateWireMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Update/UpdateWireMessage.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010038 /* WorkflowCanonical.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Workflow/WorkflowCanonical.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000010039 /* WorkflowCatalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Workflow/WorkflowCatalog.swift"; sourceTree = "<group>"; };
+        E8D026FB000000000001003A /* WorkflowModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Workflow/WorkflowModel.swift"; sourceTree = "<group>"; };
+        E8D026FB000000000001003B /* WorkflowRemoteMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Workflow/WorkflowRemoteMessage.swift"; sourceTree = "<group>"; };
+        E8D026FB000000000001003C /* WorkflowSyncMessage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "Workflow/WorkflowSyncMessage.swift"; sourceTree = "<group>"; };
+        E8D026FB0000000000000012 /* DeskFuseCore */ = {
+            isa = PBXGroup;
+            children = (
+                E8D026FB0000000000010001 /* AudioAuthorization.swift */,
+                E8D026FB0000000000010002 /* AudioControlMessage.swift */,
+                E8D026FB0000000000010003 /* AudioJitterBuffer.swift */,
+                E8D026FB0000000000010004 /* AudioPacket.swift */,
+                E8D026FB0000000000010005 /* AudioTypes.swift */,
+                E8D026FB0000000000010006 /* ClipboardCollectionSync.swift */,
+                E8D026FB0000000000010007 /* ClipboardSnapshot.swift */,
+                E8D026FB0000000000010008 /* ClipboardWireMessage.swift */,
+                E8D026FB0000000000010009 /* Mutex.swift */,
+                E8D026FB000000000001000A /* DiagnosticLog.swift */,
+                E8D026FB000000000001000B /* NativeIdentity.swift */,
+                E8D026FB000000000001000C /* InputReceiver.swift */,
+                E8D026FB000000000001000D /* InputSharingEnvironment.swift */,
+                E8D026FB000000000001000E /* InputTypes.swift */,
+                E8D026FB000000000001000F /* InputWireMessage.swift */,
+                E8D026FB0000000000010010 /* NativeInputController.swift */,
+                E8D026FB0000000000010011 /* NativePairingClock.swift */,
+                E8D026FB0000000000010012 /* MouseIntentResolver.swift */,
+                E8D026FB0000000000010013 /* MouseIntentState.swift */,
+                E8D026FB0000000000010014 /* MouseProfile.swift */,
+                E8D026FB0000000000010015 /* MouseProfileExchange.swift */,
+                E8D026FB0000000000010016 /* NetworkMembershipMessage.swift */,
+                E8D026FB0000000000010017 /* PairingCoordinator.swift */,
+                E8D026FB0000000000010018 /* PairingMessage.swift */,
+                E8D026FB0000000000010019 /* PairingSession.swift */,
+                E8D026FB000000000001001A /* PeerTrustAdministration.swift */,
+                E8D026FB000000000001001B /* PeerTrustStore.swift */,
+                E8D026FB000000000001001C /* RemoteViewWire.swift */,
+                E8D026FB000000000001001D /* FileDragMessage.swift */,
+                E8D026FB000000000001001E /* TransferManifest.swift */,
+                E8D026FB000000000001001F /* TransferMessage.swift */,
+                E8D026FB0000000000010020 /* AudioMediaChannel.swift */,
+                E8D026FB0000000000010021 /* BulkMessage.swift */,
+                E8D026FB0000000000010022 /* BulkRateController.swift */,
+                E8D026FB0000000000010023 /* ControlMessage.swift */,
+                E8D026FB0000000000010024 /* ControlSession.swift */,
+                E8D026FB0000000000010025 /* MainBusinessTransport.swift */,
+                E8D026FB0000000000010026 /* MainDataStream.swift */,
+                E8D026FB0000000000010027 /* NativeConnectionRoute.swift */,
+                E8D026FB0000000000010028 /* NativeControlPeer.swift */,
+                E8D026FB0000000000010029 /* NativeDiscovery.swift */,
+                E8D026FB000000000001002A /* NativeLanBeacon.swift */,
+                E8D026FB000000000001002B /* NativeMainNode.swift */,
+                E8D026FB000000000001002C /* NativeNetworkInterfaces.swift */,
+                E8D026FB000000000001002D /* NativePairingChannel.swift */,
+                E8D026FB000000000001002E /* NativePairingNode.swift */,
+                E8D026FB000000000001002F /* NativeQUICPeer.swift */,
+                E8D026FB0000000000010030 /* NativeTCPPeer.swift */,
+                E8D026FB0000000000010031 /* NativeTLS.swift */,
+                E8D026FB0000000000010032 /* PeerRouteProbeMessage.swift */,
+                E8D026FB0000000000010033 /* PeerScreenAction.swift */,
+                E8D026FB0000000000010034 /* TCPFrame.swift */,
+                E8D026FB0000000000010035 /* TCPMultiplexer.swift */,
+                E8D026FB0000000000010036 /* NativeUpdateModels.swift */,
+                E8D026FB0000000000010037 /* UpdateWireMessage.swift */,
+                E8D026FB0000000000010038 /* WorkflowCanonical.swift */,
+                E8D026FB0000000000010039 /* WorkflowCatalog.swift */,
+                E8D026FB000000000001003A /* WorkflowModel.swift */,
+                E8D026FB000000000001003B /* WorkflowRemoteMessage.swift */,
+                E8D026FB000000000001003C /* WorkflowSyncMessage.swift */,
+            );
+            name = DeskFuseCore;
+            path = ../../DeskFuseCore;
+            sourceTree = "<group>";
+        };
+        E8D026FB0000000000000001 /* Project object */ = {
+            isa = PBXProject;
+            attributes = {
+                BuildIndependentTargetsInParallel = 1;
+                LastSwiftUpdateCheck = 1600;
+                LastUpgradeCheck = 1600;
+                TargetAttributes = {
+                    E8D026FB0000000000000002 = { CreatedOnToolsVersion = 16.0; };
+                };
+            };
+            buildConfigurationList = E8D026FB000000000000000A;
+            developmentRegion = "zh-Hans";
+            hasScannedForEncodings = 0;
+            knownRegions = ("zh-Hans", Base);
+            mainGroup = E8D026FB0000000000000003;
+            preferredProjectObjectVersion = 77;
+            productRefGroup = E8D026FB0000000000000005;
+            projectDirPath = "";
+            projectRoot = "";
+            targets = (
+                E8D026FB0000000000000002 /* DeskFuse */,
+                DFB000000000000000000005 /* DeskFuseShare */,
+            );
+        };
+        E8D026FB0000000000000002 /* DeskFuse */ = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = E8D026FB000000000000000B;
+            buildPhases = (
+                E8D026FB0000000000000007 /* Sources */,
+                E8D026FB0000000000000008 /* Frameworks */,
+                E8D026FB0000000000000009 /* Resources */,
+                DFB000000000000000000012 /* Embed App Extensions */,
+            );
+            buildRules = ();
+            dependencies = (DFB000000000000000000013);
+            fileSystemSynchronizedGroups = (
+                E8D026FB0000000000000004 /* DeskFuse */,
+                DFB000000000000000000004 /* Shared */,
+            );
+            name = DeskFuse;
+            productName = DeskFuse;
+            productReference = E8D026FB0000000000000006 /* DeskFuse.app */;
+            productType = "com.apple.product-type.application";
+        };
+        E8D026FB0000000000000003 = {
+            isa = PBXGroup;
+            children = (
+                E8D026FB0000000000000004 /* DeskFuse */,
+                DFB000000000000000000003 /* ShareExtension */,
+                DFB000000000000000000004 /* Shared */,
+                DFB000000000000000000010 /* RemoteVideoCodec.swift */,
+                DFB00000000000000000000C /* ShareExtension.xcconfig */,
+                DFB00000000000000000000D /* Shared.xcconfig */,
+                DFB00000000000000000000E /* ShareExtension-Info.plist */,
+                DFB00000000000000000000F /* DeskFuse.entitlements */,
+                E8D026FB0000000000000012 /* DeskFuseCore */,
+                E8D026FB0000000000000010 /* Info.plist */,
+                E8D026FB0000000000000011 /* DeskFuse.xcconfig */,
+                E8D026FB0000000000000005 /* Products */,
+            );
+            sourceTree = "<group>";
+        };
+        E8D026FB0000000000000004 /* DeskFuse */ = {
+            isa = PBXFileSystemSynchronizedRootGroup;
+            path = DeskFuse;
+            sourceTree = "<group>";
+        };
+        E8D026FB0000000000000005 /* Products */ = {
+            isa = PBXGroup;
+            children = (
+                E8D026FB0000000000000006 /* DeskFuse.app */,
+                DFB000000000000000000002 /* DeskFuseShare.appex */,
+            );
+            name = Products;
+            sourceTree = "<group>";
+        };
+        E8D026FB0000000000000006 /* DeskFuse.app */ = {
+            isa = PBXFileReference;
+            explicitFileType = wrapper.application;
+            includeInIndex = 0;
+            path = DeskFuse.app;
+            sourceTree = BUILT_PRODUCTS_DIR;
+        };
+        E8D026FB0000000000000010 /* Info.plist */ = {
+            isa = PBXFileReference;
+            lastKnownFileType = text.plist.xml;
+            path = Info.plist;
+            sourceTree = "<group>";
+        };
+        E8D026FB0000000000000011 /* DeskFuse.xcconfig */ = {
+            isa = PBXFileReference;
+            lastKnownFileType = text.xcconfig;
+            path = DeskFuse.xcconfig;
+            sourceTree = "<group>";
+        };
+        E8D026FB0000000000000007 /* Sources */ = {
+            isa = PBXSourcesBuildPhase;
+            buildActionMask = 2147483647;
+            files = (
+                DFB000000000000000000011 /* RemoteVideoCodec.swift in Sources */,
+                E8D026FB0000000000020001 /* AudioAuthorization.swift in Sources */,
+                E8D026FB0000000000020002 /* AudioControlMessage.swift in Sources */,
+                E8D026FB0000000000020003 /* AudioJitterBuffer.swift in Sources */,
+                E8D026FB0000000000020004 /* AudioPacket.swift in Sources */,
+                E8D026FB0000000000020005 /* AudioTypes.swift in Sources */,
+                E8D026FB0000000000020006 /* ClipboardCollectionSync.swift in Sources */,
+                E8D026FB0000000000020007 /* ClipboardSnapshot.swift in Sources */,
+                E8D026FB0000000000020008 /* ClipboardWireMessage.swift in Sources */,
+                E8D026FB0000000000020009 /* Mutex.swift in Sources */,
+                E8D026FB000000000002000A /* DiagnosticLog.swift in Sources */,
+                E8D026FB000000000002000B /* NativeIdentity.swift in Sources */,
+                E8D026FB000000000002000C /* InputReceiver.swift in Sources */,
+                E8D026FB000000000002000D /* InputSharingEnvironment.swift in Sources */,
+                E8D026FB000000000002000E /* InputTypes.swift in Sources */,
+                E8D026FB000000000002000F /* InputWireMessage.swift in Sources */,
+                E8D026FB0000000000020010 /* NativeInputController.swift in Sources */,
+                E8D026FB0000000000020011 /* NativePairingClock.swift in Sources */,
+                E8D026FB0000000000020012 /* MouseIntentResolver.swift in Sources */,
+                E8D026FB0000000000020013 /* MouseIntentState.swift in Sources */,
+                E8D026FB0000000000020014 /* MouseProfile.swift in Sources */,
+                E8D026FB0000000000020015 /* MouseProfileExchange.swift in Sources */,
+                E8D026FB0000000000020016 /* NetworkMembershipMessage.swift in Sources */,
+                E8D026FB0000000000020017 /* PairingCoordinator.swift in Sources */,
+                E8D026FB0000000000020018 /* PairingMessage.swift in Sources */,
+                E8D026FB0000000000020019 /* PairingSession.swift in Sources */,
+                E8D026FB000000000002001A /* PeerTrustAdministration.swift in Sources */,
+                E8D026FB000000000002001B /* PeerTrustStore.swift in Sources */,
+                E8D026FB000000000002001C /* RemoteViewWire.swift in Sources */,
+                E8D026FB000000000002001D /* FileDragMessage.swift in Sources */,
+                E8D026FB000000000002001E /* TransferManifest.swift in Sources */,
+                E8D026FB000000000002001F /* TransferMessage.swift in Sources */,
+                E8D026FB0000000000020020 /* AudioMediaChannel.swift in Sources */,
+                E8D026FB0000000000020021 /* BulkMessage.swift in Sources */,
+                E8D026FB0000000000020022 /* BulkRateController.swift in Sources */,
+                E8D026FB0000000000020023 /* ControlMessage.swift in Sources */,
+                E8D026FB0000000000020024 /* ControlSession.swift in Sources */,
+                E8D026FB0000000000020025 /* MainBusinessTransport.swift in Sources */,
+                E8D026FB0000000000020026 /* MainDataStream.swift in Sources */,
+                E8D026FB0000000000020027 /* NativeConnectionRoute.swift in Sources */,
+                E8D026FB0000000000020028 /* NativeControlPeer.swift in Sources */,
+                E8D026FB0000000000020029 /* NativeDiscovery.swift in Sources */,
+                E8D026FB000000000002002A /* NativeLanBeacon.swift in Sources */,
+                E8D026FB000000000002002B /* NativeMainNode.swift in Sources */,
+                E8D026FB000000000002002C /* NativeNetworkInterfaces.swift in Sources */,
+                E8D026FB000000000002002D /* NativePairingChannel.swift in Sources */,
+                E8D026FB000000000002002E /* NativePairingNode.swift in Sources */,
+                E8D026FB000000000002002F /* NativeQUICPeer.swift in Sources */,
+                E8D026FB0000000000020030 /* NativeTCPPeer.swift in Sources */,
+                E8D026FB0000000000020031 /* NativeTLS.swift in Sources */,
+                E8D026FB0000000000020032 /* PeerRouteProbeMessage.swift in Sources */,
+                E8D026FB0000000000020033 /* PeerScreenAction.swift in Sources */,
+                E8D026FB0000000000020034 /* TCPFrame.swift in Sources */,
+                E8D026FB0000000000020035 /* TCPMultiplexer.swift in Sources */,
+                E8D026FB0000000000020036 /* NativeUpdateModels.swift in Sources */,
+                E8D026FB0000000000020037 /* UpdateWireMessage.swift in Sources */,
+                E8D026FB0000000000020038 /* WorkflowCanonical.swift in Sources */,
+                E8D026FB0000000000020039 /* WorkflowCatalog.swift in Sources */,
+                E8D026FB000000000002003A /* WorkflowModel.swift in Sources */,
+                E8D026FB000000000002003B /* WorkflowRemoteMessage.swift in Sources */,
+                E8D026FB000000000002003C /* WorkflowSyncMessage.swift in Sources */,
+            );
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        E8D026FB0000000000000008 /* Frameworks */ = {
+            isa = PBXFrameworksBuildPhase;
+            buildActionMask = 2147483647;
+            files = ();
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        E8D026FB0000000000000009 /* Resources */ = {
+            isa = PBXResourcesBuildPhase;
+            buildActionMask = 2147483647;
+            files = ();
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        E8D026FB000000000000000A /* Project */ = {
+            isa = XCConfigurationList;
+            buildConfigurations = (E8D026FB000000000000000C, E8D026FB000000000000000D);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        E8D026FB000000000000000B /* Target */ = {
+            isa = XCConfigurationList;
+            buildConfigurations = (E8D026FB000000000000000E, E8D026FB000000000000000F);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        E8D026FB000000000000000C /* Debug */ = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                CLANG_ENABLE_MODULES = YES;
+                DEBUG_INFORMATION_FORMAT = dwarf;
+                ENABLE_TESTABILITY = YES;
+                ONLY_ACTIVE_ARCH = YES;
+                SDKROOT = iphoneos;
+                SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+                SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+            };
+            name = Debug;
+        };
+        E8D026FB000000000000000D /* Release */ = {
+            isa = XCBuildConfiguration;
+            buildSettings = {
+                CLANG_ENABLE_MODULES = YES;
+                DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+                SDKROOT = iphoneos;
+                SWIFT_COMPILATION_MODE = wholemodule;
+                VALIDATE_PRODUCT = YES;
+            };
+            name = Release;
+        };
+        E8D026FB000000000000000E /* Debug */ = {
+            isa = XCBuildConfiguration;
+            baseConfigurationReference = E8D026FB0000000000000011 /* DeskFuse.xcconfig */;
+            buildSettings = {};
+            name = Debug;
+        };
+        E8D026FB000000000000000F /* Release */ = {
+            isa = XCBuildConfiguration;
+            baseConfigurationReference = E8D026FB0000000000000011 /* DeskFuse.xcconfig */;
+            buildSettings = {};
+            name = Release;
+        };
+    };
+    rootObject = E8D026FB0000000000000001 /* Project object */;
+}

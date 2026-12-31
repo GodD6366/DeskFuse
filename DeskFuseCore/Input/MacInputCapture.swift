@@ -698,7 +698,13 @@ public final class MacInputCapture: Sendable {
     private let sharesKeyboard: Bool
     private let sharesMouse: Bool
     private final class Lifetime: Sendable {
-        struct State { var started = false; var finished = false; var returnPoint: CGPoint?; var restored = false }
+        struct State {
+            var started = false
+            var finished = false
+            var returnPoint: CGPoint?
+            var restored = false
+            var skipWarp = false
+        }
         let state = Mutex(State())
     }
     private let lifetime = Lifetime()
@@ -823,6 +829,12 @@ public final class MacInputCapture: Sendable {
                                                    eventsOfInterest: sessionMask, callback: callback, userInfo: userInfo)
                 let gestureSource = gestureTap.flatMap { CFMachPortCreateRunLoopSource(nil, $0, 0) }
                 if sharesMouse, gestureSource == nil { DFLog.warning("trackpad", "gesture tap unavailable; gestures stay local") }
+                guard buffer.isActive else {
+                    if let gestureTap { CFMachPortInvalidate(gestureTap) }
+                    CFMachPortInvalidate(tap)
+                    completion.resume(throwing: MacCaptureError.expired)
+                    return
+                }
                 MacEventSuppression.clear()
                 let origin = CGEvent(source: nil)?.location
                 let cursor: MacParkedCursor?
@@ -835,7 +847,7 @@ public final class MacInputCapture: Sendable {
                         cursor = nil
                     }
                 } catch {
-                    if let origin { _ = CGWarpMouseCursorPosition(origin) }
+                    if let origin, !lifetime.state.withLock({ $0.skipWarp }) { _ = CGWarpMouseCursorPosition(origin) }
                     Self.recouple()
                     DFLog.warning("input", "本机光标未能停放并隐藏，已取消跨屏")
                     if let gestureTap { CFMachPortInvalidate(gestureTap) }
@@ -844,7 +856,10 @@ public final class MacInputCapture: Sendable {
                 }
                 defer {
                     if let cursor {
-                        let point = lifetime.state.withLock { state in state.restored = true; return state.returnPoint ?? origin }
+                        let point: CGPoint? = lifetime.state.withLock { state in
+                            state.restored = true
+                            return state.skipWarp ? nil : (state.returnPoint ?? origin)
+                        }
                         if let point { _ = CGWarpMouseCursorPosition(point) }
                         Self.recouple()
                         if cursor.restoreVisibility() {
@@ -891,6 +906,11 @@ public final class MacInputCapture: Sendable {
         }
     }
     public func stop() { buffer.stop() }
+    /// Release our capture without moving a newly focused game's cursor.
+    public func stopWithoutWarp() {
+        lifetime.state.withLock { $0.skipWarp = true; $0.returnPoint = nil }
+        buffer.stop()
+    }
     static func parkingPoint(near point: CGPoint) -> CGPoint {
         var display = CGMainDisplayID(), count: UInt32 = 0
         _ = CGGetDisplaysWithPoint(point, 1, &display, &count)

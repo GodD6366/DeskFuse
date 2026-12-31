@@ -45,7 +45,7 @@ internal sealed class PointerTrail : IDisposable
     private long _lastPoll, _visibleUntil;
     private nint _monitor;
     private float _scale = 1;
-    private bool _locked, _disposed;
+    private bool _paused, _disposed;
 
     internal readonly record struct Sample(int X, int Y, long Time);
 
@@ -66,12 +66,13 @@ internal sealed class PointerTrail : IDisposable
         _duration = durationMs;
         _timer.Stop();
         Reset();
-        if (!_disposed && !_locked && _mode != 0) _timer.Start();
+        if (!_disposed && !_paused && _mode != 0) _timer.Start();
     }
 
-    internal void SessionLocked(bool locked)
+    internal void SetPaused(bool paused)
     {
-        _locked = locked;
+        if (_paused == paused) return;
+        _paused = paused;
         Configure(_mode, _duration);
     }
 
@@ -93,7 +94,7 @@ internal sealed class PointerTrail : IDisposable
 
     private void OnTick(DispatcherQueueTimer sender, object args)
     {
-        if (_disposed || _locked || _mode == 0) return;
+        if (_disposed || _paused || _mode == 0) return;
         var cursor = new CursorInfo { Size = Marshal.SizeOf<CursorInfo>() };
         // GetCursorPos also checks access to the current input desktop. Never
         // keep a trail over a secure desktop or compete with an OLE drag.

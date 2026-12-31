@@ -84,7 +84,28 @@ enum HistoryPanelLayoutPreference {
 private final class HistoryFloatingPanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+    weak var history: HistoryPanelModel?
 
+    override func sendEvent(_ event: NSEvent) {
+        guard let history, history.isDockMode else { return super.sendEvent(event) }
+        switch event.type {
+        case .leftMouseDown:
+            history.dockReorder.begin(event, rows: history.rows)
+        case .leftMouseDragged:
+            let starting = history.dockReorder.drag == nil
+            history.dockReorder.update(event, count: history.rows.count)
+            if starting, history.dockReorder.drag != nil {
+                history.dismissDockHoverPreview(suppressPointer: true)
+            }
+        case .leftMouseUp:
+            super.sendEvent(event)
+            history.finishDockReorder(event)
+            return
+        default:
+            break
+        }
+        super.sendEvent(event)
+    }
 }
 
 /// Remembers the last non-DeskFuse frontmost application from launch, so the
@@ -222,6 +243,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
 
         super.init(window: panel)
         panel.delegate = self
+        panel.history = model
 
         model.onQuickPreviewPaste = { [weak self] id in
             self?.requestCopy(id, paste: true, plainText: false)
@@ -333,6 +355,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
     }
 
     func toggleLayout() {
+        model.finishDockReorder()
         model.dismissDockHoverPreview(suppressPointer: true)
         model.dismissBubblePreview()
         let nextDock = !model.isDockMode
@@ -394,6 +417,7 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        model.finishDockReorder()
         guard isPresented, autoDismissEnabled, !closingForPaste else { return }
         if HistoryPanelMenuSession.isTracking { return }
         if window?.attachedSheet != nil { return }
@@ -702,6 +726,10 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
     // MARK: - Keyboard Contract (与 v1 MenuBarClipboardView.handleKey 完全对齐)
 
     private func handleKeyDown(_ event: NSEvent) -> Bool {
+        if model.dockReorder.drag != nil {
+            if event.keyCode == 53 { model.finishDockReorder() }
+            return true
+        }
         if window?.attachedSheet != nil || HistoryPanelInputPromptController.shared.isVisible || model.pendingDeleteEntry != nil { return false }
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         let fieldEditor = window?.firstResponder as? NSTextView

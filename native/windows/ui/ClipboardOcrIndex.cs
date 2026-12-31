@@ -15,6 +15,7 @@ internal sealed class ClipboardOcrIndex : IDisposable
     private readonly Dictionary<string, string> _cache = new();
     private readonly Dictionary<string, List<ClipboardItem>> _images = new();
     private readonly Queue<string> _pending = new();
+    private List<ClipboardItem>? _indexedItems;
     private int _generation;
     private bool _busy;
     private bool _failed;
@@ -23,12 +24,16 @@ internal sealed class ClipboardOcrIndex : IDisposable
     {
         if (!enabled)
         {
+            if (_indexedItems == null) return;
+            foreach (var item in _indexedItems) item.OcrText = "";
             Reset();
-            foreach (var item in history.Items) item.OcrText = "";
             _failed = false;
             return;
         }
 
+        // Favorite-only revisions reuse the same items, including in-flight OCR targets.
+        if (ReferenceEquals(_indexedItems, history.Items)) return;
+        _indexedItems = history.Items;
         _images.Clear();
         _pending.Clear();
         foreach (var item in history.Items)
@@ -124,6 +129,7 @@ internal sealed class ClipboardOcrIndex : IDisposable
     private void Reset()
     {
         ++_generation;
+        _indexedItems = null;
         _images.Clear();
         _pending.Clear();
         _cache.Clear();

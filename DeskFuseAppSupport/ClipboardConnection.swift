@@ -24,7 +24,7 @@ public final class ClipboardConnection {
     private var queue: [Pending] = []
     private var queuedBytes = 0
     private var worker: Task<Void, Never>?
-    private var timer: Task<Void, Never>?
+    private var maintenance: (deadline: ContinuousClock.Instant, task: Task<Void, Never>)?
     private var permissionGeneration = 0
 
     public convenience init(exchange: ClipboardExchange,
@@ -39,14 +39,26 @@ public final class ClipboardConnection {
                 sendBulk: @escaping @MainActor (ClipboardBulkMessage) async throws -> Void = { _ in throw ClipboardWireError.requiresBulk },
                 sendCheckingAdmission: @escaping @MainActor (ClipboardWireMessage, @MainActor () -> Bool) async throws -> Void) {
         self.exchange = exchange; send = sendCheckingAdmission; self.sendBulk = sendBulk
-        timer = Task { [weak self] in
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
-                guard let self, !self.isStopped else { return }
-                // Maintenance is coalesced; never let timer work crowd out data.
-                if self.queue.isEmpty { try? self.enqueue(.tick, cost: 1) }
-            }
+    }
+
+    private func scheduleMaintenance(after delay: Duration?) {
+        guard let delay else {
+            maintenance?.task.cancel()
+            maintenance = nil
+            return
         }
+        let deadline = ContinuousClock.now.advanced(by: delay)
+        if let maintenance, maintenance.deadline <= deadline { return }
+        maintenance?.task.cancel()
+        let task = Task { [weak self] in
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            guard let self, !Task.isCancelled, !self.isStopped else { return }
+            self.maintenance = nil
+            // Do not crowd out incoming data. The next snapshot schedules its own deadline.
+            if self.queue.isEmpty { try? self.enqueue(.tick, cost: 1) }
+            else { self.scheduleMaintenance(after: .milliseconds(500)) }
+        }
+        maintenance = (deadline, task)
     }
     public func receive(_ message: ClipboardWireMessage) throws {
         try enqueue(.message(message), cost: message.encoded().count)
@@ -83,7 +95,7 @@ public final class ClipboardConnection {
     public func stop() {
         guard !isStopped else { return }
         isStopped = true; receiveAllowed = false
-        timer?.cancel(); timer = nil
+        maintenance?.task.cancel(); maintenance = nil
         worker?.cancel()
         for pending in queue { pending.completion?.resume(throwing: ClipboardWireError.notAllowed) }
         queue.removeAll(); queuedBytes = 0
@@ -167,9 +179,10 @@ public final class ClipboardConnection {
                         guard !isStopped else { throw ClipboardWireError.notAllowed }
                     }
                 }
-                let items = await exchange.items()
+                let snapshot = await exchange.itemSnapshot()
                 guard !isStopped else { throw ClipboardWireError.notAllowed }
-                onUpdate(items, effects)
+                scheduleMaintenance(after: snapshot.maintenanceDelay)
+                onUpdate(snapshot.items, effects)
                 if let deferredBulkFailure { onBulkFailure(deferredBulkFailure) }
                 pending.completion?.resume()
             } catch {

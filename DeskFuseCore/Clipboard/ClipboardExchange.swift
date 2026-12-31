@@ -131,8 +131,18 @@ public actor ClipboardExchange {
         return !pendingBulkCancellations.isEmpty
     }
     public func items() -> [IncomingClipboardItem] {
-        incomingOrder.reversed().compactMap { id in
+        itemSnapshot().items
+    }
+
+    /// Expirations and the displayed state must use the same instant.
+    package func itemSnapshot() -> (items: [IncomingClipboardItem], maintenanceDelay: Duration?) {
+        let time = instant()
+        var nextExpiry: UInt64?
+        let items = incomingOrder.reversed().compactMap { id -> IncomingClipboardItem? in
             guard let entry = incoming[id], let historyID = entry.historyID, !entry.offer.concealed else { return nil }
+            if !entry.available, entry.deadline > time {
+                nextExpiry = min(nextExpiry ?? entry.deadline, entry.deadline)
+            }
             let text = entry.offer.representations.first { $0.type == "public.utf8-plain-text" }?.inlineBytes.flatMap { String(data: $0, encoding: .utf8) }
             let title = text.map { String($0.prefix(120)) } ?? (entry.offer.representations.contains { $0.type == "public.png" || $0.type == "public.tiff" } ? "图片" : "剪贴板内容")
             let total = totalBytes(entry.offer)
@@ -150,9 +160,17 @@ public actor ClipboardExchange {
             }
             return IncomingClipboardItem(offerID: id, historyID: historyID, title: title, locallyAvailable: entry.available,
                                          requiresBulk: total > ClipboardWireMessage.maximumMainBlobBytes,
-                                         expired: !entry.available && instant() >= entry.deadline,
+                                         expired: !entry.available && time >= entry.deadline,
                                          byteCount: total, receivedBytes: received)
         }
+        if download != nil || bulkDownload != nil || !serving.isEmpty || !bulkServing.isEmpty || !pendingBulkCancellations.isEmpty {
+            return (items, .milliseconds(500))
+        }
+        // Concealed payloads never appear in the list but must still expire in memory.
+        for entry in outgoing.values where entry.concealedBytes != nil {
+            nextExpiry = min(nextExpiry ?? entry.deadline, entry.deadline)
+        }
+        return (items, nextExpiry.map { .milliseconds(max(time, $0) - time) })
     }
     public func share(_ historyID: UUID) async throws -> [ClipboardExchangeEffect] {
         try beginOperation(); defer { operationInProgress = false }; prune()

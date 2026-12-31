@@ -125,10 +125,12 @@ final class DevicesModel: ObservableObject {
     }
     var inputRetryDisplay: ScreenLayoutDisplayKey?
     let pointerControls = PointerControls()
+    var gameMonitor: ForegroundGameMonitor?
+    @Published private(set) var gameActive = false
     @Published var screenCrossing = false {
         didSet {
             guard oldValue != screenCrossing else { return }
-            if screenCrossing { pointerControls.register(for: self) } else { pointerControls.stop() }
+            if screenCrossing { pointerControls.register(for: self) } else { pointerControls.stop(preservingLock: gameActive) }
         }
     }
     @Published var usesArbitraryScreenLayout = false
@@ -352,6 +354,7 @@ final class DevicesModel: ObservableObject {
                 self?.mouseHardware.requestLocalG502Stop()
             }
         }
+        if !ephemeral { gameMonitor = ForegroundGameMonitor(self) }
     }
 
     @concurrent private static func loadIdentity(ephemeral: Bool) async throws -> sending NativeIdentity {
@@ -545,8 +548,30 @@ final class DevicesModel: ObservableObject {
     }
 
     func refreshPointerTrail() {
-        pointerControls.trail.setEnabled(!ephemeral && !stopping && connectionBlocks.isEmpty &&
+        pointerControls.trail.setEnabled(!ephemeral && !stopping && !gameActive && connectionBlocks.isEmpty &&
             runtime?.preferences.isFeatureEnabled(.input) == true)
+    }
+
+    func setGameActive(_ active: Bool) {
+        guard gameActive != active else { return }
+        gameActive = active
+        if active {
+            // Invalidate a pending grant or cursor return before detaching the taps.
+            inputGeneration += 1
+            boundaryReturn = nil
+            inputCapture?.stopWithoutWarp()
+            stopFreeHandoffMonitor()
+            setScreenCrossing(false)
+            layoutPreview.reset()
+            runtime?.fileShelf.stop()
+        } else {
+            boundaryCooldown = NativePairingClock.milliseconds + ScreenLayoutLimits.returnRecrossGuardMilliseconds
+            if let runtime { runtime.fileShelf.start(runtime: runtime) }
+        }
+        mouseProfilesModel.setGameActive(active)
+        mouseHardware.setGameActive(active)
+        refreshPointerTrail()
+        tickInputEnvironment(broadcastNow: true)
     }
 
     func connectionEnvironmentChanged(_ blocks: Set<NativeConnectionEnvironmentObserver.Block>) {
@@ -555,6 +580,10 @@ final class DevicesModel: ObservableObject {
         let locking = !wasBlocked && blocks == [.lockedScreen]
         let unlocking = connectionBlocks == [.lockedScreen] && blocks.isEmpty
         connectionBlocks = blocks
+        if wasBlocked && blocks.isEmpty { gameMonitor?.refresh() }
+        // Reapply the elected controller's normal lock-screen policy before
+        // choosing which binding to retain, then restore the foreground policy on unlock.
+        if gameActive && (locking || unlocking) { tickInputEnvironment(broadcastNow: true) }
         refreshPointerTrail()
         if locking {
             if NativePairingClock.milliseconds >= suppressScreenLockBroadcastUntil {
@@ -1627,6 +1656,7 @@ final class DevicesModel: ObservableObject {
 
     func close() async {
         stopping = true; generation += 1
+        gameMonitor = nil
         pointerControls.trail.setEnabled(false)
         pointerControls.stop()
         inputGeneration += 1

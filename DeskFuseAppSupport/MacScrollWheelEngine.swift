@@ -30,7 +30,7 @@ public final class MacScrollWheelEngine {
         retry = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
-                if self?.install() != false { return }
+                guard !Task.isCancelled, self?.install() == false else { return }
             }
         }
     }

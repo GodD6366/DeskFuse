@@ -148,23 +148,30 @@ public final class NativeAIMCPHTTPServer: @unchecked Sendable {
     private let preferredPort: UInt16
     private let apiKey: String
     private let appVersion: String
+    private let mcpAccess: (@Sendable (String) async -> String?)?
+    private let mcpHandler: (@Sendable (MCPAppRequest) async -> MCPAppReply?)?
     private let handler: ContextHandler
     private let queue = DispatchQueue(label: "cc.godd.deskfuse.ai.mcp.http", qos: .userInitiated)
     private let lock = NSLock()
     private var listener: NWListener?
     private var activePort: UInt16 = 0
     private var clients: [ObjectIdentifier: NWConnection] = [:]
+    private var mcpRequests: [ObjectIdentifier: Task<Void, Never>] = [:]
     private static let maxClients = 16
 
     public init(
         preferredPort: UInt16 = NativeAIEndpointStore.defaultPort,
         apiKey: String,
         appVersion: String = "0.0.0",
+        mcpAccess: (@Sendable (String) async -> String?)? = nil,
+        mcpHandler: (@Sendable (MCPAppRequest) async -> MCPAppReply?)? = nil,
         handler: @escaping ContextHandler
     ) {
         self.preferredPort = preferredPort
         self.apiKey = apiKey
         self.appVersion = appVersion
+        self.mcpAccess = mcpAccess
+        self.mcpHandler = mcpHandler
         self.handler = handler
     }
 
@@ -188,8 +195,11 @@ public final class NativeAIMCPHTTPServer: @unchecked Sendable {
         activePort = 0
         let connections = Array(clients.values)
         clients.removeAll()
+        let requests = Array(mcpRequests.values)
+        mcpRequests.removeAll()
         lock.unlock()
         current?.cancel()
+        for request in requests { request.cancel() }
         for connection in connections { connection.cancel() }
     }
 
@@ -252,13 +262,21 @@ public final class NativeAIMCPHTTPServer: @unchecked Sendable {
         connection.stateUpdateHandler = { [weak self] state in
             switch state {
             case .failed, .cancelled:
-                self?.lock.withLock { self?.clients[id] = nil }
+                guard let self else { return }
+                let request = self.lock.withLock {
+                    self.clients[id] = nil
+                    return self.mcpRequests.removeValue(forKey: id)
+                }
+                request?.cancel()
             default: break
             }
         }
-        // One HTTP request per connection. Bound slow reads and blocked sends,
-        // allowing the same execution window as the CLI client.
-        queue.asyncAfter(deadline: .now() + 35) { [weak connection] in connection?.cancel() }
+        // Keep slow reads and CLI execution bounded. A parsed MCP request may
+        // need to wait for a 90-second native confirmation before sending.
+        queue.asyncAfter(deadline: .now() + 35) { [weak self, weak connection] in
+            guard let self, let connection, self.lock.withLock({ self.mcpRequests[id] == nil }) else { return }
+            connection.cancel()
+        }
         connection.start(queue: queue)
         receiveHTTPRequest(on: connection, buffer: Data())
     }
@@ -290,13 +308,22 @@ public final class NativeAIMCPHTTPServer: @unchecked Sendable {
                 return
             }
             if let parsed = request {
-                Task { [weak self] in
-                    guard let self else {
+                let processing = Task { [weak self] in
+                    guard let self, !Task.isCancelled else {
                         connection.cancel()
                         return
                     }
                     let response = await self.route(parsed)
+                    guard !Task.isCancelled else { return }
                     self.sendHTTPResponse(on: connection, status: response.status, contentType: response.contentType, body: response.body)
+                }
+                if parsed.path == "/v1/mcp" {
+                    let id = ObjectIdentifier(connection)
+                    self.lock.withLock {
+                        if self.clients[id] === connection { self.mcpRequests[id] = processing }
+                        else { processing.cancel() }
+                    }
+                    self.queue.asyncAfter(deadline: .now() + 125) { [weak connection] in connection?.cancel() }
                 }
                 return
             }
@@ -316,13 +343,17 @@ public final class NativeAIMCPHTTPServer: @unchecked Sendable {
         let body: Data
     }
 
-    private struct HTTPResponseData: Sendable {
+    struct HTTPResponseData: Sendable {
         let status: String
         let contentType: String
         let body: Data
     }
 
     private static let headerDelimiter = Data([13, 10, 13, 10])
+    private static let singletonHeaders: Set<String> = [
+        "content-length", "host", "origin", "authorization", "x-deskfuse-key",
+        "mcp-protocol-version", "mcp-method", "mcp-name"
+    ]
 
     private enum RequestError: Error { case malformed }
 
@@ -351,7 +382,7 @@ public final class NativeAIMCPHTTPServer: @unchecked Sendable {
             let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
             let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
             guard !key.isEmpty, key != "transfer-encoding",
-                  key != "content-length" || headers[key] == nil else { throw RequestError.malformed }
+                  !singletonHeaders.contains(key) || headers[key] == nil else { throw RequestError.malformed }
             headers[key] = value
         }
 
@@ -367,11 +398,16 @@ public final class NativeAIMCPHTTPServer: @unchecked Sendable {
     }
 
     private func route(_ req: ParsedHTTPRequest) async -> HTTPResponseData {
-        // Reject DNS rebinding by validating Host header when present.
-        if let host = req.headers["host"]?.lowercased() {
-            let hostname = host.split(separator: ":").first.map(String.init) ?? host
-            guard hostname == "127.0.0.1" || hostname == "localhost" else {
-                return jsonError(status: "403 Forbidden", message: "forbidden host")
+        let port = lock.withLock { activePort }
+        let localHosts = ["127.0.0.1", "localhost"]
+        let authorities = localHosts.map { "\($0):\(port)" }
+        if let host = req.headers["host"]?.lowercased(), !localHosts.contains(host), !authorities.contains(host) {
+            return jsonError(status: "403 Forbidden", message: "forbidden host")
+        }
+        if let origin = req.headers["origin"]?.lowercased() {
+            let allowed = port == 80 ? authorities + localHosts : authorities
+            guard allowed.contains(where: { origin == "http://\($0)" }) else {
+                return jsonError(status: "403 Forbidden", message: "forbidden origin")
             }
         }
 
@@ -379,16 +415,28 @@ public final class NativeAIMCPHTTPServer: @unchecked Sendable {
             return HTTPResponseData(status: "200 OK", contentType: "application/json; charset=utf-8", body: Data("{\"ok\":true}".utf8))
         }
 
-        guard isAuthorized(headers: req.headers) else {
-            return jsonError(status: "401 Unauthorized", message: "missing or invalid API key")
+        let unauthorized = jsonError(status: "401 Unauthorized", message: "missing or invalid API key")
+        let bearer: String?
+        if let auth = req.headers["authorization"] {
+            guard auth.lowercased().hasPrefix("bearer ") else { return unauthorized }
+            bearer = String(auth.dropFirst("bearer ".count)).trimmingCharacters(in: .whitespaces)
+        } else {
+            bearer = nil
+        }
+        guard let provided = bearer ?? req.headers["x-deskfuse-key"], !provided.isEmpty else { return unauthorized }
+        if !Self.constantTimeEquals(provided, apiKey) {
+            // Restricted credentials can never reach /v1/cli, even on a legacy request.
+            guard req.method == "POST", req.path == "/v1/mcp", let bearer,
+                  let scope = await mcpAccess?(bearer), !scope.isEmpty else { return unauthorized }
+            return await handleMCPEndpoint(req, scope: scope)
         }
 
         switch (req.method, req.path) {
         case ("POST", "/v1/cli"):
             return await handleCLIEndpoint(req)
         case ("POST", "/v1/mcp"):
-            return await handleMCPEndpoint(req)
-        case ("GET", "/v1/mcp"):
+            return await handleMCPEndpoint(req, scope: nil)
+        case ("GET", "/v1/mcp"), ("DELETE", "/v1/mcp"):
             return HTTPResponseData(
                 status: "405 Method Not Allowed",
                 contentType: "application/json; charset=utf-8",
@@ -397,19 +445,6 @@ public final class NativeAIMCPHTTPServer: @unchecked Sendable {
         default:
             return jsonError(status: "404 Not Found", message: "not found")
         }
-    }
-
-    private func isAuthorized(headers: [String: String]) -> Bool {
-        let provided: String?
-        if let auth = headers["authorization"], auth.lowercased().hasPrefix("bearer ") {
-            provided = String(auth.dropFirst("bearer ".count)).trimmingCharacters(in: .whitespaces)
-        } else if let direct = headers["x-deskfuse-key"] {
-            provided = direct.trimmingCharacters(in: .whitespaces)
-        } else {
-            provided = nil
-        }
-        guard let provided else { return false }
-        return Self.constantTimeEquals(provided, apiKey)
     }
 
     private static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
@@ -444,80 +479,78 @@ public final class NativeAIMCPHTTPServer: @unchecked Sendable {
         return HTTPResponseData(status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
     }
 
-    private func handleMCPEndpoint(_ req: ParsedHTTPRequest) async -> HTTPResponseData {
-        guard let obj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any],
-              let method = obj["method"] as? String else {
-            return mcpJSONRPCError(id: nil, code: -32700, message: "Invalid JSON-RPC request")
+    private func handleMCPEndpoint(_ req: ParsedHTTPRequest, scope: String?) async -> HTTPResponseData {
+        let rpc = MCPWireRequest(req, appVersion: appVersion)
+        if let failure = rpc.validationFailure() { return failure }
+        if rpc.method.hasPrefix("notifications/") {
+            let accepted = !rpc.modern && (rpc.method == "notifications/initialized" || rpc.method == "notifications/cancelled")
+            return HTTPResponseData(status: accepted ? "202 Accepted" : "400 Bad Request",
+                                    contentType: "application/json; charset=utf-8", body: Data())
         }
-        let id = obj["id"]
-        let params = obj["params"] as? [String: Any] ?? [:]
 
-        switch method {
-        case "initialize":
-            let clientVersion = params["protocolVersion"] as? String
-            let negotiated = clientVersion?.isEmpty == false ? clientVersion! : MCPProtocol.protocolVersion
-            let result: [String: Any] = [
-                "protocolVersion": negotiated,
-                "capabilities": [
-                    "tools": [
-                        "listChanged": false,
-                    ],
-                ],
-                "serverInfo": [
-                    "name": MCPProtocol.serverName,
-                    "version": appVersion,
-                ],
-            ]
-            return mcpJSONRPCResult(id: id, result: result)
-
-        case "notifications/initialized", "notifications/cancelled":
-            return HTTPResponseData(status: "202 Accepted", contentType: "application/json; charset=utf-8", body: Data())
-
-        case "ping":
-            return mcpJSONRPCResult(id: id, result: [:])
-
-        case "tools/list":
-            return mcpJSONRPCResult(id: id, result: ["tools": MCPProtocol.toolsCatalog()])
-
-        case "tools/call":
-            guard let toolName = params["name"] as? String, !toolName.isEmpty else {
-                return mcpJSONRPCError(id: id, code: -32602, message: "Missing tool name")
+        let label = Self.inferMCPClientLabel(userAgent: rpc.clientName ?? req.headers["user-agent"])
+        let caller = CLICallCaller(pid: 0, processName: "mcp", parentProcessName: nil, displayLabel: label)
+        if let mcpHandler {
+            guard let params = try? JSONSerialization.data(withJSONObject: rpc.params) else {
+                return rpc.error(-32602, "Invalid MCP parameters")
             }
-            let toolArgs = params["arguments"] as? [String: Any] ?? [:]
+            let request = MCPAppRequest(method: rpc.method, params: params, modern: rpc.modern, scope: scope,
+                                        caller: caller, requestID: rpc.requestID)
+            if let reply = await mcpHandler(request) { return rpc.appResponse(reply) }
+        }
+
+        switch rpc.method {
+        case "server/discover":
+            return rpc.result([
+                "supportedVersions": MCPProtocol.supportedVersions,
+                "capabilities": ["tools": [String: Any]()],
+            ])
+        case "initialize" where !rpc.modern:
+            var capabilities: [String: Any] = ["tools": ["listChanged": false]]
+            if mcpHandler != nil {
+                capabilities["prompts"] = ["listChanged": false]
+                capabilities["resources"] = ["listChanged": false, "subscribe": false]
+            }
+            return rpc.result([
+                "protocolVersion": MCPProtocol.legacyProtocolVersion,
+                "capabilities": capabilities,
+                "serverInfo": rpc.serverInfo,
+            ])
+        case "ping" where !rpc.modern:
+            return rpc.result([:])
+        case "tools/list":
+            return rpc.result(["tools": scope == nil ? MCPProtocol.toolsCatalog() : []])
+        case "tools/call":
+            // Application grants are limited to explicitly handled methods.
+            // They must never fall through to the unrestricted CLI dispatcher.
+            guard scope == nil else { return rpc.error(-32602, "Tool unavailable for this grant") }
+            guard let toolName = rpc.params["name"] as? String else { return rpc.error(-32602, "Missing tool name") }
+            let arguments = rpc.params["arguments"] as? [String: Any] ?? [:]
             let action: CLIAction
             do {
-                action = try MCPProtocol.parseToolCall(name: toolName, arguments: toolArgs)
+                action = try MCPProtocol.parseToolCall(name: toolName, arguments: arguments)
+            } catch MCPDispatchError.invalidArguments(let message) where rpc.modern {
+                return rpc.result(["content": [["type": "text", "text": message]], "isError": true])
             } catch {
-                return mcpJSONRPCError(id: id, code: -32602, message: error.localizedDescription)
+                return rpc.error(-32602, error.localizedDescription)
             }
 
-            let userAgent = req.headers["user-agent"]
-            let callerLabel = Self.inferMCPClientLabel(userAgent: userAgent)
-            let caller = CLICallCaller(pid: 0, processName: "mcp", parentProcessName: userAgent, displayLabel: callerLabel)
             let cliResponse = await handler(CLIRequest(action: action), CLIRequestContext(source: .mcp, caller: caller))
-
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let payloadText: String
-            if let encoded = try? encoder.encode(cliResponse), let text = String(data: encoded, encoding: .utf8) {
-                payloadText = text
-            } else {
-                payloadText = cliResponse.error?.message ?? (cliResponse.ok ? "ok" : "error")
+            guard let data = try? encoder.encode(cliResponse), let text = String(data: data, encoding: .utf8) else {
+                return rpc.error(-32603, "Unable to encode tool result")
             }
-
-            let mcpResult: [String: Any] = [
-                "content": [
-                    [
-                        "type": "text",
-                        "text": payloadText,
-                    ],
-                ],
+            var result: [String: Any] = [
+                "content": [["type": "text", "text": text]],
                 "isError": !cliResponse.ok,
             ]
-            return mcpJSONRPCResult(id: id, result: mcpResult)
-
+            if rpc.modern {
+                result["structuredContent"] = try? JSONSerialization.jsonObject(with: data)
+            }
+            return rpc.result(result)
         default:
-            return mcpJSONRPCError(id: id, code: -32601, message: "Method not found: \(method)")
+            return rpc.error(-32601, "Method not found")
         }
     }
 
@@ -529,29 +562,6 @@ public final class NativeAIMCPHTTPServer: @unchecked Sendable {
         if lower.contains("windsurf") { return "Windsurf (MCP)" }
         if lower.contains("cindy") { return "Cindy (MCP)" }
         return "MCP 客户端"
-    }
-
-    private func mcpJSONRPCResult(id: Any?, result: [String: Any]) -> HTTPResponseData {
-        var payload: [String: Any] = [
-            "jsonrpc": "2.0",
-            "result": result,
-        ]
-        if let id { payload["id"] = id }
-        let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data()
-        return HTTPResponseData(status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
-    }
-
-    private func mcpJSONRPCError(id: Any?, code: Int, message: String) -> HTTPResponseData {
-        var payload: [String: Any] = [
-            "jsonrpc": "2.0",
-            "error": [
-                "code": code,
-                "message": message,
-            ] as [String: Any],
-        ]
-        payload["id"] = id ?? NSNull()
-        let data = (try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys])) ?? Data()
-        return HTTPResponseData(status: "200 OK", contentType: "application/json; charset=utf-8", body: data)
     }
 
     private func jsonError(status: String, message: String) -> HTTPResponseData {
@@ -569,7 +579,8 @@ public final class NativeAIMCPHTTPServer: @unchecked Sendable {
         contentType: String = "application/json; charset=utf-8",
         body: Data
     ) {
-        let header = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
+        let allow = status == "405 Method Not Allowed" ? "Allow: POST\r\n" : ""
+        let header = "HTTP/1.1 \(status)\r\n\(allow)Content-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n"
         var response = Data(header.utf8)
         response.append(body)
         connection.send(content: response, completion: .contentProcessed { _ in

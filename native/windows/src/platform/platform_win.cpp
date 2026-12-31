@@ -724,6 +724,61 @@ std::optional<std::string> queryWin32WifiSsid() {
 }
 #endif
 
+// Sample on the engine thread, never in a low-level input hook.
+bool foregroundGame(HWND window, bool wasPlaying) {
+    if (!window || window == GetDesktopWindow() || window == GetShellWindow()) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    if (pid == GetCurrentProcessId()) return false;
+    WINDOWINFO info{};
+    info.cbSize = sizeof(info);
+    if (!GetWindowInfo(window, &info) || !(info.dwStyle & WS_VISIBLE) || (info.dwStyle & WS_MINIMIZE)) return false;
+    wchar_t name[128]{};
+    GetClassNameW(window, name, static_cast<int>(std::size(name)));
+    const std::wstring_view type(name);
+    if (type == L"WorkerW" || type == L"Progman" || type == L"Shell_TrayWnd" || type == L"Shell_SecondaryTrayWnd") return false;
+
+    const auto cursorHidden = [window] {
+        CURSORINFO cursor{};
+        cursor.cbSize = sizeof(cursor);
+        return GetCursorInfo(&cursor) && cursor.flags == 0 &&
+               GetAncestor(WindowFromPoint(cursor.ptScreenPos), GA_ROOT) == window;
+    };
+    // ClipCursor also covers windowed games. The default rectangle spans the
+    // virtual desktop. Ignore visible slider and drag constraints within a window.
+    const auto& client = info.rcClient;
+    RECT clip{};
+    if (GetClipCursor(&clip) &&
+        (clip.right - clip.left < GetSystemMetrics(SM_CXVIRTUALSCREEN) ||
+         clip.bottom - clip.top < GetSystemMetrics(SM_CYVIRTUALSCREEN)) &&
+        clip.left >= client.left && clip.top >= client.top &&
+        clip.right <= client.right && clip.bottom <= client.bottom) {
+        const bool centerLock = clip.right - clip.left <= 2 && clip.bottom - clip.top <= 2 &&
+            std::abs(clip.left + clip.right - client.left - client.right) <= 4 &&
+            std::abs(clip.top + clip.bottom - client.top - client.bottom) <= 4;
+        if (EqualRect(&clip, &client) || centerLock || cursorHidden()) return true;
+    }
+
+    MONITORINFO display{};
+    display.cbSize = sizeof(display);
+    if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &display)) return false;
+    const auto& screen = display.rcMonitor;
+    if (client.left > screen.left || client.top > screen.top ||
+        client.right < screen.right || client.bottom < screen.bottom) return false;
+    // Borderless games can show a cursor in their menus. For unknown windows,
+    // require an actively hidden cursor, not just F11 or an idle video player.
+    if (type.starts_with(L"Chrome_WidgetWin_") || type == L"MozillaWindowClass") return false;
+    const bool borderless = !(info.dwStyle & (WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZE));
+    if (borderless && (type == L"UnityWndClass" || type == L"UnrealWindow" || type == L"Valve001" ||
+                       type == L"GLFW30" || type == L"SDL_app" || type == L"SDL_Window")) return true;
+    QUERY_USER_NOTIFICATION_STATE state{};
+    if (SUCCEEDED(SHQueryUserNotificationState(&state)) && state == QUNS_RUNNING_D3D_FULL_SCREEN) return true;
+    if (!borderless || !cursorHidden()) return false;
+    LASTINPUTINFO input{};
+    input.cbSize = sizeof(input);
+    return wasPlaying || (GetLastInputInfo(&input) && GetTickCount() - input.dwTime < 500);
+}
+
 }  // namespace
 
 class Win32Platform final : public Platform {
@@ -798,6 +853,21 @@ class Win32Platform final : public Platform {
 
     Bytes localWallpaperJpeg() override {
         return encodeWallpaperJpeg(resolveWallpaperPath());
+    }
+
+    bool foregroundWindowChanged() const override {
+        const HWND window = GetForegroundWindow();
+        return window && window != sampledWindow_;
+    }
+
+    bool pollForegroundGame() override {
+        const HWND window = GetForegroundWindow();
+        // Activation can briefly clear the foreground between two windows.
+        if (!window && IsWindow(gameWindow_.load())) return true;
+        sampledWindow_ = window;
+        const bool active = foregroundGame(window, window == gameWindow_.load());
+        gameWindow_ = active ? window : nullptr;
+        return active;
     }
 
     bool foregroundFullscreen() override {
@@ -1772,6 +1842,8 @@ class Win32Platform final : public Platform {
     FileDragSTA fileDrag_;
     std::thread captureThread_;
     std::atomic<bool> captureActive_{false};
+    HWND sampledWindow_ = nullptr;
+    std::atomic<HWND> gameWindow_{nullptr};
     std::function<void(const CaptureEvent&)> captureCallback_;
     DWORD captureThreadId_ = 0;
     HHOOK keyboardHandle_ = nullptr;
@@ -1921,6 +1993,8 @@ Win32Platform* Win32Platform::edgeOwner_ = nullptr;
 // application's WM_SETCURSOR cannot expose the local pointer during capture.
 class CaptureCursor {
   public:
+    void relinquish() { moved_ = false; }
+
     bool park(POINT& frozen) {
         if (!GetCursorPos(&origin_)) return false;
         WNDCLASSW cls{};
@@ -1972,7 +2046,8 @@ class CaptureCursor {
 
 void Win32Platform::captureLoop(const std::shared_ptr<std::promise<bool>>& started) {
     captureThreadId_ = GetCurrentThreadId();
-    // Park before installing WH_MOUSE_LL. Restore after unhooking on all exits.
+    // Park before installing WH_MOUSE_LL. A game owns the current position
+    // when it takes over, so never warp back to the old seam on that exit.
     CaptureCursor cursor;
     if (shareMouse_ && !cursor.park(freezePoint_)) {
         started->set_value(false);
@@ -2006,19 +2081,22 @@ void Win32Platform::captureLoop(const std::shared_ptr<std::promise<bool>>& start
     if (mouseHandle_) UnhookWindowsHookEx(mouseHandle_);
     keyboardHandle_ = mouseHandle_ = nullptr;
     if (captureOwner_ == this) captureOwner_ = nullptr;
+    if (gameWindow_.load()) cursor.relinquish();
 }
 
 void Win32Platform::edgeLoop(const std::shared_ptr<std::promise<bool>>& started) {
     edgeThreadId_ = GetCurrentThreadId();
     edgeOwner_ = this;
     HINSTANCE instance = GetModuleHandleW(nullptr);
-    edgeMouseHandle_ = SetWindowsHookExW(WH_MOUSE_LL, edgeMouseHook, instance, 0);
-    if (!edgeMouseHandle_) {
+    const bool watchMouse = !gameWindow_.load();
+    if (watchMouse) edgeMouseHandle_ = SetWindowsHookExW(WH_MOUSE_LL, edgeMouseHook, instance, 0);
+    const HHOOK activationKeys = SetWindowsHookExW(WH_KEYBOARD_LL, activationKeyHook, instance, 0);
+    if (watchMouse ? !edgeMouseHandle_ : !activationKeys) {
+        if (activationKeys) UnhookWindowsHookEx(activationKeys);
         edgeOwner_ = nullptr;
         started->set_value(false);
         return;
     }
-    const HHOOK activationKeys = SetWindowsHookExW(WH_KEYBOARD_LL, activationKeyHook, instance, 0);
     started->set_value(true);
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
@@ -2123,13 +2201,13 @@ LRESULT Win32Platform::handleEdgeMouse(WPARAM wParam, LPARAM lParam) {
 
 LRESULT CALLBACK Win32Platform::keyboardHook(int code, WPARAM wParam, LPARAM lParam) {
     auto* owner = captureOwner_;
-    if (code < 0 || !owner || !owner->captureActive_) return CallNextHookEx(nullptr, code, wParam, lParam);
+    if (code < 0 || !owner || !owner->captureActive_ || owner->gameWindow_.load()) return CallNextHookEx(nullptr, code, wParam, lParam);
     return owner->handleKeyboard(wParam, lParam);
 }
 
 LRESULT CALLBACK Win32Platform::mouseHook(int code, WPARAM wParam, LPARAM lParam) {
     auto* owner = captureOwner_;
-    if (code < 0 || !owner || !owner->captureActive_) return CallNextHookEx(nullptr, code, wParam, lParam);
+    if (code < 0 || !owner || !owner->captureActive_ || owner->gameWindow_.load()) return CallNextHookEx(nullptr, code, wParam, lParam);
     return owner->handleMouse(wParam, lParam);
 }
 

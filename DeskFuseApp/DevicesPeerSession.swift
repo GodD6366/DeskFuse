@@ -159,7 +159,10 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     @Published private(set) var receiveClipboard = false
     @Published private(set) var transferItems: [IncomingTransfer] = []
     @Published private(set) var outgoingFiles: [TransferManifest] = []
-    @Published private(set) var outgoingFileStatus: [UUID: OutgoingTransferState] = [:]
+    weak var trackedTransfers: AITransferStore?
+    @Published private(set) var outgoingFileStatus: [UUID: OutgoingTransferState] = [:] {
+        didSet { trackedTransfers?.observe(peer: id.fingerprint, previous: oldValue, current: outgoingFileStatus) }
+    }
     @Published private(set) var receiveFiles = false
     @Published private(set) var transferBusy = false
     @Published private(set) var transferError: String? {
@@ -1527,6 +1530,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             dragTarget.admissionFailure = { [weak self, weak files] acceptedDrop in
                 guard let self, self.transfer === files, let coordinator = self.coordinator else { return "stale-connection" }
                 guard !coordinator.inputEmergencyPaused else { return "emergency-pause" }
+                if coordinator.gameActive && !acceptedDrop { return "game-active" }
                 guard coordinator.connectionBlocks.isEmpty else { return "connection-blocked" }
                 if let issue = self.fileDragAvailabilityIssue { return issue }
                 guard self.receiveFiles else { return "file-reception-off" }
@@ -1870,25 +1874,64 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         await shareFiles(panel.urls)
     }
 
-    /// Explicit drag-and-drop path. It uses the same immutable snapshot and
-    /// announcement path as the file picker.
-    func shareFiles(_ urls: [URL]) async {
-        guard filesAvailable, !transferBusy, !urls.isEmpty else { return }
-        do { try await sendFiles(urls) } catch { recordFile(error) }
+    /// Start each load during the drop, then submit one batch in Finder order.
+    func shareDroppedFiles(_ providers: [NSItemProvider]) {
+        var urls = [URL?](repeating: nil, count: providers.count)
+        var remaining = providers.count
+        let loaded: @MainActor (Int, URL?) async -> Void = { [weak self] index, url in
+            urls[index] = url
+            remaining -= 1
+            guard remaining == 0, let self else { return }
+            let missing = urls.indices.filter { urls[$0]?.isFileURL != true }
+            if !missing.isEmpty {
+                let positions = missing.prefix(5).map { String($0 + 1) }.joined(separator: "、")
+                let items = missing.count > 5 ? "第 \(positions) 项等共 \(missing.count) 项" : "第 \(positions) 项"
+                self.transferError = "\(items)无法读取，整批未发送。请在访达中重新选择文件。"
+                return
+            }
+            await self.shareFiles(urls.compactMap { $0 })
+        }
+        for (index, provider) in providers.enumerated() {
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                Task { @MainActor in await loaded(index, url) }
+            }
+        }
+    }
+
+    private func shareFiles(_ urls: [URL]) async {
+        if let reason = fileSendUnavailableReason {
+            transferError = reason
+            return
+        }
+        // Only the Files page accepts a full manifest of explicitly picked or dropped roots.
+        let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
+        defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
+        do {
+            try await sendFiles(urls, revealInDownloads: false, rootLimit: TransferManifest.maximumEntries)
+        } catch { recordFile(error) }
     }
 
     func sendFiles(_ urls: [URL]) async throws {
         try await sendFiles(urls, revealInDownloads: false)
     }
 
-    func sendFiles(_ urls: [URL], revealInDownloads: Bool) async throws {
+    func sendFiles(_ urls: [URL], revealInDownloads: Bool,
+                   rootLimit: Int = TransferSourceStore.defaultRootLimit,
+                   admitted: @escaping @MainActor () -> Bool = { true },
+                   beforeOffer: (@MainActor (UUID) async throws -> Void)? = nil) async throws {
         guard filesAvailable, let files = transfer else { throw TransferError.closed }
         guard !transferBusy else { throw TransferError.inUse }
         transferBusy = true; transferError = nil
         defer { transferBusy = false }
-        try await files.share(urls, revealInDownloads: revealInDownloads && main?.downloadRevealAvailable == true)
+        try await files.share(urls, revealInDownloads: revealInDownloads && main?.downloadRevealAvailable == true,
+                              rootLimit: rootLimit, admitted: admitted, beforeOffer: beforeOffer)
         guard transfer === files else { throw TransferError.closed }
         transferStatus = "已发送文件任务"
+    }
+
+    func cancelTrackedTransfer(_ transferID: UUID) async throws {
+        guard filesAvailable, let files = transfer else { throw TransferError.closed }
+        try await files.cancelOutgoing(transferID)
     }
 
     func announceFiles(_ manifest: TransferManifest) async {
@@ -2911,6 +2954,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             case .controllerPresence, .controllerSelection, .forgetControllerEnvironment:
                 self.coordinator?.receiveInputEnvironment(message, from: self)
             case .request:
+                self.coordinator?.gameMonitor?.refresh()
                 try target.receiveLease(message)
             case .renew, .release:
                 try target.receiveLease(message)
@@ -2970,7 +3014,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             await previous?.value
             guard let self, let opened, self.main === opened, opened.isActive else { return }
             let outgoing: InputLeaseWireMessage
-            if self.coordinator?.inputEmergencyPaused == true,
+            if self.coordinator?.inputSharingPaused == true,
                case let .controllerPresence(isController, ssid, preferred, claimed, _) = message {
                 outgoing = .controllerPresence(isController: isController, ssid: ssid, preferredController: preferred,
                                                claimedAtMs: claimed, receiverPaused: true)
@@ -3224,7 +3268,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     func setInputTargetAllowed(_ allowed: Bool) throws {
-        try inputTarget?.setAllowed(allowed)
+        try inputTarget?.setAllowed(allowed, revocation: coordinator?.gameActive == true ? .leave : .permissionRevoked)
     }
 
     func revokeInputTarget() {

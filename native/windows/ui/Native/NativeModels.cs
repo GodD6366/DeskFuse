@@ -250,6 +250,7 @@ public sealed class EngineState
     [JsonPropertyName("clipboardEnabled")] public bool ClipboardEnabled { get; set; } = true;
     [JsonPropertyName("inputAllowed")] public bool InputAllowed { get; set; }
     [JsonPropertyName("canControl")] public bool CanControl { get; set; }
+    [JsonPropertyName("gameActive")] public bool GameActive { get; set; }
     [JsonPropertyName("controlling")] public bool Controlling { get; set; }
     [JsonPropertyName("controlledByMac")] public bool ControlledByMac { get; set; }
     [JsonPropertyName("inputRoleState")] public string InputRoleState { get; set; } = "waitingForController";
@@ -333,6 +334,8 @@ public sealed class ClipboardItem
     [JsonPropertyName("kind")] public string Kind { get; set; } = "text";
     [JsonPropertyName("title")] public string Title { get; set; } = "";
     [JsonPropertyName("customTitle")] public string CustomTitle { get; set; } = "";
+    [JsonPropertyName("otherTitles")] public string[] OtherTitles { get; set; } = [];
+    [JsonPropertyName("hasFoldedText")] public bool HasFoldedText { get; set; }
     [JsonPropertyName("preview")] public string Preview { get; set; } = "";
     [JsonPropertyName("formatLabel")] public string FormatLabel { get; set; } = "纯文本";
     [JsonPropertyName("source")] public string Source { get; set; } = "本机";
@@ -347,6 +350,10 @@ public sealed class ClipboardItem
     [JsonPropertyName("richPath")] public string RichPath { get; set; } = "";
     [JsonPropertyName("imagePath")] public string ImagePath { get; set; } = "";
     [JsonPropertyName("listIds")] public List<string> ListIds { get; set; } = new();
+    [JsonPropertyName("listPositions")] public Dictionary<string, long>? ListPositions { get; set; }
+    [JsonIgnore] public bool IsCollectionProtected => Favorite || !string.IsNullOrEmpty(CustomTitle) || ListIds is { Count: > 0 };
+    public bool MatchesTitle(string term) => Title.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+        Array.Exists(OtherTitles, title => title.Contains(term, StringComparison.OrdinalIgnoreCase));
 }
 
 public sealed class ClipboardHistoryData

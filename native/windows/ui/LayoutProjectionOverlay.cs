@@ -28,7 +28,7 @@ internal sealed class LayoutProjectionOverlay : IDisposable
 
     internal void UpdateState(EngineState state)
     {
-        _connected = state.Connected && state.PeerIncludedInLayout && !state.InputEmergencyPaused;
+        _connected = state.Connected && state.PeerIncludedInLayout && !state.InputEmergencyPaused && !state.GameActive;
         UpdateTimer();
     }
 

@@ -137,6 +137,8 @@ class Platform {
     virtual bool inputDesktopAvailable() { return true; }
     virtual void applyInput(const InjectionBatch& batch) = 0;
     virtual void releaseInput() = 0;
+    virtual bool foregroundWindowChanged() const { return false; }
+    virtual bool pollForegroundGame() { return false; }
     virtual bool foregroundFullscreen() { return false; }
     virtual void setCursorPosition(double x, double y) {
         (void)x;

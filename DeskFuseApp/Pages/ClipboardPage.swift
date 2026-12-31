@@ -241,6 +241,9 @@ struct ClipboardPageView: View {
 
     private var deletionDialogMessage: String {
         guard let plan = model.pendingDeletion else { return "删除后无法恢复。" }
+        if plan.entries.contains(where: \.hasFoldedText) {
+            return "删除记录时，同一正文的所有格式、标题、收藏和列表归属都会一起删除，且无法恢复。"
+        }
         if plan.totalCount == 1, let entry = plan.entries.first {
             let listNames = entry.listIDs.compactMap { id in model.lists.first(where: { $0.id == id })?.name }
             if !entry.title.isEmpty {
@@ -682,6 +685,12 @@ struct ClipboardPageView: View {
 
                 Spacer(minLength: 4)
 
+                Button("用 AI 整理") {
+                    runtime.readyAIIntegration?.selectionStore.present(ids: model.batch.ids, rows: model.rows)
+                }
+                .buttonStyle(.df(.secondary, compact: true))
+                .disabled(count == 0 || model.actionBusy)
+
                 Button {
                     model.requestDeleteSelected()
                 } label: {
@@ -779,6 +788,9 @@ struct ClipboardPageView: View {
         if model.isSelecting, model.selectedIDs.contains(entry.id), model.selectedIDs.count > 1 {
             let count = model.selectedIDs.count
             let needsConfirm = model.selectedProtectedCount > 0
+            Button("用 AI 整理已选的 \(count) 条…") {
+                runtime.readyAIIntegration?.selectionStore.present(ids: model.batch.ids, rows: model.rows)
+            }
             Button(needsConfirm ? "删除已选中的 \(count) 条…" : "删除已选中的 \(count) 条", role: .destructive) {
                 model.requestDeleteSelected()
             }
@@ -789,6 +801,7 @@ struct ClipboardPageView: View {
             Button("复制") { model.selection = entry.id; Task { await model.copy() } }
                 .disabled(entry.availability != .local)
             if !entry.formats.contains(FinderHistoryReference.format) {
+                Button("用 AI 整理…") { runtime.readyAIIntegration?.selectionStore.present(entries: [entry]) }
                 Button(HistoryMasonryLayout.hasImage(entry) ? "图片另存为…" : "文本另存为…") {
                     HistoryPanelController.saveFile(entry, runtime: runtime)
                 }
@@ -1208,6 +1221,9 @@ struct ClipboardPageView: View {
 
     private func moreButton(_ entry: HistoryEntry) -> some View {
         Menu {
+            if !entry.formats.contains(FinderHistoryReference.format) {
+                Button("用 AI 整理…") { runtime.readyAIIntegration?.selectionStore.present(entries: [entry]) }
+            }
             Menu("加入列表") {
                 if model.lists.isEmpty {
                     Button("还没有列表") {}.disabled(true)

@@ -18,6 +18,8 @@ public final class RemoteAppVirtualSpaceCoordinator {
         public let availableWindows: [RemoteAppWindowInfo]
         public let visibleWindowCount: Int
         public let pinnedPrimaryFrame: CGRect?
+        /// 主窗口及同屏弹窗实际占用的 Quartz 区域。没有可靠主窗口时保留整屏。
+        let applicationFrame: CGRect?
     }
 
     private let pid: pid_t
@@ -26,6 +28,11 @@ public final class RemoteAppVirtualSpaceCoordinator {
     private let displayID: CGDirectDisplayID
     private var savedPhysicalFrames: [CGWindowID: CGRect] = [:]
     private var primaryWindowID: CGWindowID?
+    /// 用户切换焦点到弹窗时，仍以最后贴合虚拟屏的标准窗口为准。
+    private var fittedWindowID: CGWindowID?
+    private var canRetryFit = false
+    /// 启动较晚的主窗口也要在第一次调整前记录原尺寸。
+    private(set) var initialPrimarySize: CGSize?
     /// Where the primary window was fitted. It must stay there: the capture region is fixed, so a
     /// window dragged off this frame shows up cut off with the host's wallpaper beside it.
     private var pinnedFrame: CGRect?
@@ -107,8 +114,8 @@ public final class RemoteAppVirtualSpaceCoordinator {
         standardCandidates.sort { $0.area > $1.area }
         if let primary = standardCandidates.first {
             primaryWindowID = primary.wid
-            Self.fitWindow(primary.element, to: visibleQuartzFrame)
-            pin(primary.element)
+            if initialPrimarySize == nil { initialPrimarySize = primary.frame.size }
+            fitPrimaryWindow(primary.element, to: visibleQuartzFrame)
             for secondary in standardCandidates.dropFirst() {
                 let target = RemoteVirtualDisplayLayout.clampedChildWindowFrame(secondary.frame, into: visibleQuartzFrame)
                 Self.placeWindow(secondary.element, to: target)
@@ -141,9 +148,8 @@ public final class RemoteAppVirtualSpaceCoordinator {
 
         for win in axWindows {
             let wid = RemoteAXWindowLookup.windowID(of: win)
-            if let primaryWindowID, let wid, wid == primaryWindowID {
-                Self.fitWindow(win, to: visibleQuartzFrame)
-                pin(win)
+            if let primaryWindowID, let wid, wid == primaryWindowID, Self.isStandardWindow(win) {
+                fitPrimaryWindow(win, to: visibleQuartzFrame)
                 matchedPrimary = true
             }
         }
@@ -158,8 +164,7 @@ public final class RemoteAppVirtualSpaceCoordinator {
                 .sorted { $0.2 > $1.2 }
             if let first = standard.first {
                 primaryWindowID = first.1
-                Self.fitWindow(first.0, to: visibleQuartzFrame)
-                pin(first.0)
+                fitPrimaryWindow(first.0, to: visibleQuartzFrame)
             }
         }
 
@@ -192,6 +197,7 @@ public final class RemoteAppVirtualSpaceCoordinator {
         expectedPrimaryID: UInt32?,
         expectedPrimaryTitle: String,
         expectedPrimaryPinnedFrame: CGRect?,
+        expectedApplicationFrame: CGRect? = nil,
         expectedWindows: [RemoteAppWindowInfo]
     ) -> QuickWindowCheckResult {
         if kill(pid, 0) != 0 && errno == ESRCH { return .needsReconcile }
@@ -201,22 +207,30 @@ public final class RemoteAppVirtualSpaceCoordinator {
         }
         var foundIDs: Set<UInt32> = []
         var primaryFound = false
+        var applicationFrame = CGRect.null
         for info in infoList {
             guard let ownerPID = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
                   ownerPID == pid,
                   let layer = (info[kCGWindowLayer as String] as? NSNumber)?.intValue,
-                  layer == 0,
+                  layer >= 0, layer <= 20,
                   let wid = (info[kCGWindowNumber as String] as? NSNumber)?.uint32Value,
                   let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: boundsDict),
-                  bounds.width >= 40, bounds.height >= 40 else { continue }
+                  bounds.width >= 60, bounds.height >= 48 else { continue }
+            if let alpha = (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue, alpha <= 0.01 { continue }
             let center = CGPoint(x: bounds.midX, y: bounds.midY)
             if !displayBounds.contains(center) {
                 return .needsReconcile
             }
             foundIDs.insert(wid)
+            applicationFrame = applicationFrame.union(bounds)
             if let expectedPrimaryID, wid == expectedPrimaryID {
                 primaryFound = true
+                // 应用可能在跨屏迁移完成后自行收小窗口，单看原点移动会漏掉这次变化。
+                if let previous = expectedWindows.first(where: { $0.windowID == wid }),
+                   previous.width != bounds.width || previous.height != bounds.height {
+                    return .needsReconcile
+                }
                 if let expectedPrimaryPinnedFrame, Self.isMove(from: expectedPrimaryPinnedFrame, to: bounds) {
                     return .needsReconcile
                 }
@@ -226,6 +240,10 @@ public final class RemoteAppVirtualSpaceCoordinator {
             }
         }
         guard primaryFound, foundIDs.count == expectedWindows.count else {
+            return .needsReconcile
+        }
+        // 已有弹窗也可能移出当前采集区域，窗口列表不变时仍要重新计算。
+        if let expectedApplicationFrame, applicationFrame != expectedApplicationFrame {
             return .needsReconcile
         }
         for win in expectedWindows where !foundIDs.contains(win.windowID) {
@@ -245,7 +263,8 @@ public final class RemoteAppVirtualSpaceCoordinator {
                 primaryTitle: appName,
                 availableWindows: [],
                 visibleWindowCount: 0,
-                pinnedPrimaryFrame: nil
+                pinnedPrimaryFrame: nil,
+                applicationFrame: nil
             )
         }
 
@@ -265,19 +284,22 @@ public final class RemoteAppVirtualSpaceCoordinator {
                 let center = CGPoint(x: frame.midX, y: frame.midY)
                 let onThisDisplay = displayBounds.contains(center)
 
-                if primaryWindowID == nil, Self.isStandardWindow(win), frame.width >= 200, frame.height >= 160 {
+                if primaryWindowID == nil || fittedWindowID == nil, Self.isStandardWindow(win), frame.width >= 200, frame.height >= 160 {
                     primaryWindowID = wid
-                    if !onThisDisplay {
-                        Self.fitWindow(win, to: visibleQuartzFrame)
-                    }
-                    pin(win)
+                    fitPrimaryWindow(win, to: visibleQuartzFrame)
                     continue
                 }
 
                 if wid != nil, wid == primaryWindowID {
-                    if !onThisDisplay {
+                    // 跨屏后部分应用会异步恢复旧尺寸。只补一次贴合，仍然受限就按实测范围采集。
+                    let retryFit = canRetryFit && wid == fittedWindowID
+                        && (frame.width < visibleQuartzFrame.width - 2 || frame.height < visibleQuartzFrame.height - 2)
+                    if !onThisDisplay || retryFit {
+                        canRetryFit = false
                         Self.fitWindow(win, to: visibleQuartzFrame)
                         pin(win)
+                    } else if wid == fittedWindowID, pinnedFrame?.size != frame.size {
+                        pinnedFrame = frame
                     } else {
                         restoreIfMoved(win, frame: frame)
                     }
@@ -305,6 +327,20 @@ public final class RemoteAppVirtualSpaceCoordinator {
         else { return false }
         RemoteAXWindowLookup.setPosition(pinnedFrame.origin, on: element)
         return true
+    }
+
+    private func fitPrimaryWindow(_ element: AXUIElement, to frame: CGRect) {
+        if let wid = primaryWindowID, savedPhysicalFrames[wid] == nil,
+           let original = RemoteAXWindowLookup.frame(of: element) {
+            if initialPrimarySize == nil { initialPrimarySize = original.size }
+            if !Self.isPointOnDisplays(CGPoint(x: original.midX, y: original.midY), displayIDs: RemoteVirtualDisplayManager.shared.ownedVirtualDisplayIDs) {
+                savedPhysicalFrames[wid] = original
+            }
+        }
+        fittedWindowID = primaryWindowID
+        canRetryFit = true
+        Self.fitWindow(element, to: frame)
+        pin(element)
     }
 
     private func pin(_ element: AXUIElement) {
@@ -435,7 +471,7 @@ public final class RemoteAppVirtualSpaceCoordinator {
 
     // MARK: - Internal Inspection & AX Helpers
 
-    private func snapshot(visibleQuartzFrame: CGRect) -> ReconcileSnapshot {
+    func snapshot(visibleQuartzFrame: CGRect) -> ReconcileSnapshot {
         let terminated = Self.isTerminated(pid: pid)
         guard !terminated else {
             return ReconcileSnapshot(
@@ -444,7 +480,8 @@ public final class RemoteAppVirtualSpaceCoordinator {
                 primaryTitle: appName,
                 availableWindows: [],
                 visibleWindowCount: 0,
-                pinnedPrimaryFrame: nil
+                pinnedPrimaryFrame: nil,
+                applicationFrame: nil
             )
         }
 
@@ -452,6 +489,13 @@ public final class RemoteAppVirtualSpaceCoordinator {
         let cgWindows = Self.visibleCGWindows(for: pid)
         let onVirtualWindows = cgWindows.filter { displayBounds.intersects($0.bounds) }
         let windowsForList = onVirtualWindows.isEmpty ? cgWindows : onVirtualWindows
+        let applicationFrame: CGRect?
+        if let main = onVirtualWindows.first(where: { $0.windowID == fittedWindowID }),
+           visibleQuartzFrame.contains(main.bounds) {
+            applicationFrame = onVirtualWindows.reduce(main.bounds) { $0.union($1.bounds) }
+        } else {
+            applicationFrame = nil
+        }
 
         let infos = windowsForList.map { win in
             RemoteAppWindowInfo(
@@ -469,7 +513,8 @@ public final class RemoteAppVirtualSpaceCoordinator {
             primaryTitle: title,
             availableWindows: infos,
             visibleWindowCount: windowsForList.count,
-            pinnedPrimaryFrame: pinnedFrame
+            pinnedPrimaryFrame: pinnedFrame,
+            applicationFrame: applicationFrame
         )
     }
 

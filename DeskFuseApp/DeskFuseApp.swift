@@ -296,7 +296,11 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             statusItem?.menu = nil
             return
         }
-        toggleHistoryPanel(atPointer: false, statusButton: sender)
+        if runtime.preferences.isFeatureEnabled(.clipboard) {
+            toggleHistoryPanel(atPointer: false, statusButton: sender)
+        } else {
+            showMainWindow()
+        }
     }
 
     @objc private func showMainWindow() { presentMain(nil) }
@@ -310,10 +314,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             next.didClose = { [weak self] in self?.controller = nil }
             controller = next
         }
-        if let settingsTopic {
-            controller?.state.settingsCategory = .general
-            controller?.state.settingsTopic = settingsTopic
-        }
+        if page == .settings { controller?.state.settingsTopic = settingsTopic ?? .basics }
         controller?.present(page)
     }
     @objc private func showHistoryPanel() { presentHistoryPanel(atPointer: true, statusButton: nil) }
@@ -326,7 +327,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
         if historyPanelController == nil {
             let next = HistoryPanelController(
                 runtime: runtime,
-                onOpenMainWindow: { [weak self] in self?.presentMain(nil) },
+                onOpenMainWindow: { [weak self] in self?.showHistory() },
                 onOpenSettings: { [weak self] in self?.presentMain(.settings, settingsTopic: .clipboard) },
                 onFeedback: { DeskFuseSupport.feedback() },
                 onQuit: { MainRunLoopTerminationScheduler.scheduleDefaultTerminate() }
@@ -1306,7 +1307,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
                              category: NativeSettingsCategory? = nil,
                              name: String, evidence: URL) async throws -> [String] {
         if let category { controller.state.settingsCategory = category }
-        controller.state.page = page
+        else { controller.state.page = page }
         if page.needsDevices { _ = controller.state.startDevices() }
         try await Task.sleep(for: .milliseconds(page == .remoteControl ? 4000 : 700))
         try snapshot(controller, at: evidence.appendingPathComponent("\(name).png"))

@@ -135,11 +135,13 @@ public actor HistorySession {
     }
 
     public func rows(query: String, favorites: Bool, limit: Int = 100, offset: Int = 0, listID: String? = nil,
-                     kind: HistoryKind? = nil, manualOrder: Bool = false) async throws -> [HistoryEntry] {
+                     kind: HistoryKind? = nil, manualOrder: Bool = false,
+                     sourceDevice: DeviceID? = nil, usedFrom: Int64? = nil, usedThrough: Int64? = nil) async throws -> [HistoryEntry] {
         try requireOpen()
         try Task.checkCancellation()
         return try await store.search(query, limit: limit, offset: offset, favoritesOnly: favorites,
-                                      listID: listID, kind: kind, manualOrder: manualOrder)
+                                      listID: listID, kind: kind, manualOrder: manualOrder,
+                                      sourceDevice: sourceDevice, usedFrom: usedFrom, usedThrough: usedThrough)
     }
     public func moveHistoryEntry(_ source: UUID, across visible: [UUID], listID: String?) async throws {
         try requireOpen()
@@ -168,6 +170,10 @@ public actor HistorySession {
         return result
     }
     public func markUsed(_ id: UUID) async throws { try requireOpen(); try await store.markUsed(id) }
+    public func recallDownloadedText(_ id: UUID, snapshot: MaterializedClipboard) async throws -> Bool {
+        try requireOpen()
+        return try await store.recallDownloadedText(id, snapshot: snapshot)
+    }
     public func setTitle(_ id: UUID, title: String?) async throws {
         try requireOpen()
         try await store.setTitle(id, title: title)
@@ -378,7 +384,7 @@ public actor HistorySession {
     public func insertText(_ text: String, sourceAppID: String? = nil) async throws -> UUID {
         try requireOpen()
         let snapshot = try MaterializedClipboard(source: source, bytes: ["public.utf8-plain-text": Data(text.utf8)])
-        return try await store.storeLanUpload(snapshot, sourceAppID: sourceAppID)
+        return try await store.storeUserContent(snapshot, sourceAppID: sourceAppID)
     }
 
     /// Saves edited text (and optional styled RTF) from the in-app content editor
@@ -399,23 +405,28 @@ public actor HistorySession {
             bytes["public.rtf"] = rtf
         }
         let snapshot = try MaterializedClipboard(source: source, bytes: bytes)
-        let nextID = try await store.storeLanUpload(snapshot, sourceAppID: sourceAppID)
+        let nextID = try await store.storeUserContent(snapshot, sourceAppID: sourceAppID)
         let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Editing only the formatting can put both IDs in one card. Move metadata by raw ID.
         if let trimmedTitle, !trimmedTitle.isEmpty {
-            try? await store.setTitle(nextID, title: trimmedTitle)
+            try await store.setTitle(nextID, title: trimmedTitle, includeFoldedText: false)
         }
         if favorite {
-            try? await store.favorite(nextID, mode: .reference)
+            try await store.favorite(nextID, mode: .reference)
         }
         for listID in listIDs {
-            try? await store.addListMember(nextID, to: listID)
+            do { try await store.addListMember(nextID, to: listID) }
+            catch HistoryError.immutableConflict { continue }
         }
         if nextID != id {
             if favorite {
-                try? await store.favorite(id, mode: .none)
+                try? await store.favorite(id, mode: .none, includeFoldedText: false)
             }
             for listID in listIDs {
-                try? await store.removeListMember(id, from: listID)
+                try? await store.removeListMember(id, from: listID, includeFoldedText: false)
+            }
+            if let trimmedTitle, !trimmedTitle.isEmpty {
+                try? await store.setTitle(id, title: nil, includeFoldedText: false)
             }
             try? await store.remove(id, options: .explicitUnprotected)
         }
@@ -455,7 +466,7 @@ public actor HistorySession {
         var bytes = [identifier: rawData]
         if identifier != UTType.png.identifier, identifier != UTType.tiff.identifier { bytes[UTType.png.identifier] = preview }
         let snapshot = try MaterializedClipboard(source: source, bytes: bytes)
-        let id = try await store.storeLanUpload(snapshot, sourceAppID: sourceAppID)
+        let id = try await store.storeUserContent(snapshot, sourceAppID: sourceAppID)
         if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
             try? await store.setTitle(id, title: title)
         }
@@ -688,6 +699,21 @@ public actor HistorySession {
         return result
     }
 
+    public func previewBytes(_ id: UUID, format: NativeHistoryExportFormat) async throws -> Data {
+        try requireOpen()
+        let data = try await store.previewBytes(id, type: format.uti)
+        try Task.checkCancellation()
+        try requireOpen()
+        return data
+    }
+
+    public func recognizedText(_ id: UUID) async throws -> HistoryRecognizedText? {
+        try requireOpen()
+        let result = try await store.recognizedText(id)
+        try requireOpen()
+        return result
+    }
+
     public func recognizeText(_ id: UUID) async throws -> HistoryRecognizedText {
         guard !closed else { throw LocalOCRError.unavailable }
         guard !recognizing else { throw LocalOCRError.busy }
@@ -847,13 +873,6 @@ public actor HistorySession {
     }
 }
 
-private extension ClipboardHistoryStore {
-    func storeLanUpload(_ snapshot: MaterializedClipboard, sourceAppID: String?) throws -> UUID {
-        try Task.checkCancellation()
-        return try storeMaterialized(snapshot, sourceAppID: sourceAppID)
-    }
-}
-
 public enum HistoryPresentation {
     public static func title(_ entry: HistoryEntry) -> String {
         let text = entry.preview.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -926,7 +945,7 @@ public enum HistoryPresentation {
         }
         if let error = error as? HistoryError {
             switch error {
-            case .protectedCapacity: return "剪贴板历史已达上限，且剩余内容受收藏、列表或正在同步的内容保护。可在「设置 → 通用 → 剪贴板历史」调大上限或设置保存时间。"
+            case .protectedCapacity: return "剪贴板历史已达上限，且剩余内容受收藏、列表或正在同步的内容保护。可在「设置 → 剪贴板」调大上限或设置保存时间。"
             case .protectedEntry: return "当前内容受收藏或自定义列表保护。请取消收藏、移出列表或确认后再删除。"
             case .missingBlob, .referenceOnly: return "内容尚未保存在本机。来源设备未连接或引用已过期，请在对端重新复制；引用仍保留。"
             case .integrityFailure: return "本地内容校验失败，未复制。请重新获取原内容，并通过反馈入口附上诊断。"

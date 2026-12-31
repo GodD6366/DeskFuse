@@ -324,15 +324,11 @@ internal sealed partial class ClipboardHistoryWindow
         var flyout = new MenuFlyout();
         AttachFlyoutAutoDismissGuard(flyout);
 
-        var viewAll = new MenuFlyoutItem { Text = "查看全部" };
+        var viewAll = new MenuFlyoutItem { Text = "查看全部历史" };
         viewAll.Click += (_, _) => { Dismiss(); _host.OpenMainWindow(); };
         flyout.Items.Add(viewAll);
 
         flyout.Items.Add(new MenuFlyoutSeparator());
-
-        var toggleLayout = new MenuFlyoutItem { Text = _isDockMode ? "切换为竖版面板" : "切换为横版面板" };
-        toggleLayout.Click += (_, _) => ToggleLayout();
-        flyout.Items.Add(toggleLayout);
 
         var currentTheme = _host.GetTheme();
         var themeSub = new MenuFlyoutSubItem { Text = "外观" };
@@ -348,12 +344,6 @@ internal sealed partial class ClipboardHistoryWindow
             themeSub.Items.Add(item);
         }
         flyout.Items.Add(themeSub);
-
-        flyout.Items.Add(new MenuFlyoutSeparator());
-
-        var openApp = new MenuFlyoutItem { Text = "打开 DeskFuse" };
-        openApp.Click += (_, _) => { Dismiss(); _host.OpenMainWindow(); };
-        flyout.Items.Add(openApp);
 
         var settings = new MenuFlyoutItem { Text = "设置…" };
         settings.Click += (_, _) => { Dismiss(); _host.OpenSettings(); };
@@ -494,6 +484,14 @@ internal sealed partial class ClipboardHistoryWindow
 
     private void RebuildCards(bool preserveSelection)
     {
+        // History and OCR refreshes must not detach the card holding the pointer.
+        if (_dockDrag is { } drag)
+        {
+            drag.NeedsRefresh = preserveSelection && _isDockMode;
+            if (drag.NeedsRefresh) return;
+            EndDockDrag();
+        }
+        _renderedHistoryHeadMs = _history.Items.FirstOrDefault()?.CreatedAtMs;
         if (!preserveSelection)
         {
             _cardLimit = CardPageSize;
@@ -583,7 +581,7 @@ internal sealed partial class ClipboardHistoryWindow
     private static bool MatchesQuery(ClipboardItem item, string query)
     {
         if (string.IsNullOrEmpty(query)) return true;
-        return item.Title.Contains(query, StringComparison.OrdinalIgnoreCase)
+        return item.MatchesTitle(query)
             || item.OcrText.Contains(query, StringComparison.OrdinalIgnoreCase)
             || item.Preview.Contains(query, StringComparison.OrdinalIgnoreCase)
             || item.FormatLabel.Contains(query, StringComparison.OrdinalIgnoreCase)
@@ -934,12 +932,34 @@ internal sealed partial class ClipboardHistoryWindow
         var (card, wash, bodyHost) = CreateCeramicCardShell(selected, cornerRadius: 16);
         card.Width = DockCardWidth;
         card.Height = DockCardHeight;
+        // The entire card, including its text, preview and badges, is one pointer target.
+        bodyHost.IsHitTestVisible = false;
 
+        bool hasTitle = effectiveKind != "image" && !string.IsNullOrWhiteSpace(item.CustomTitle);
         var layout = new Grid
         {
             RowSpacing = 9,
             Padding = new Thickness(13, 12, 13, 11),
         };
+        if (hasTitle)
+        {
+            bodyHost.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            bodyHost.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            Grid.SetRowSpan(wash, 2);
+            Grid.SetRow(layout, 1);
+            bodyHost.Children.Add(new Border
+            {
+                Background = DFTheme.Brush("DFGlassBlockSubtleBrush"),
+                CornerRadius = new CornerRadius(14, 14, 0, 0),
+                Padding = new Thickness(13, 8, 13, 8),
+                Child = new TextBlock
+                {
+                    Text = item.CustomTitle, FontWeight = FontWeights.SemiBold, FontSize = 13,
+                    Foreground = DFTheme.Brush("DFPrimaryTextBrush"), TextAlignment = TextAlignment.Center,
+                    MaxLines = 1, TextTrimming = TextTrimming.CharacterEllipsis,
+                },
+            });
+        }
         layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(22) });
 
@@ -1000,7 +1020,7 @@ internal sealed partial class ClipboardHistoryWindow
                 Text = bodyText,
                 FontSize = 13,
                 LineHeight = 20,
-                MaxLines = 6,
+                MaxLines = hasTitle ? 5 : 6,
                 TextWrapping = TextWrapping.Wrap,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
@@ -1267,13 +1287,6 @@ internal sealed partial class ClipboardHistoryWindow
                 OnDockCardPointerEntered(itemCopy.Id);
             }
         };
-        card.PointerMoved += (_, _) =>
-        {
-            if (isDockCard && _hoverMachine.IsSuppressed)
-            {
-                OnDockCardPointerEntered(itemCopy.Id);
-            }
-        };
         card.PointerExited += (_, _) =>
         {
             handle.IsHovering = false;
@@ -1286,9 +1299,23 @@ internal sealed partial class ClipboardHistoryWindow
                 OnDockCardPointerExited(itemCopy.Id);
             }
         };
-        _host.CardOrder.Attach(card, item.Id, _filteredItems, _activeFilter.ListId, horizontal: isDockCard);
+        DockDrag? press = null;
+        if (isDockCard)
+        {
+            card.PointerPressed += (_, e) => press = BeginDockDrag(card, index, e);
+            card.PointerMoved += (_, e) =>
+            {
+                if (_dockDrag != null) TrackDockDrag(e, release: false);
+                else if (_hoverMachine.IsSuppressed) OnDockCardPointerEntered(itemCopy.Id);
+            };
+            card.PointerReleased += (_, e) => TrackDockDrag(e, release: true);
+            card.PointerCanceled += (_, e) => CancelDockPointer(e);
+            card.PointerCaptureLost += (_, e) => CancelDockPointer(e);
+        }
+        else _host.CardOrder.Attach(card, item.Id, _filteredItems, _activeFilter.ListId);
         card.Tapped += (_, _) =>
         {
+            if (press?.Moved == true) return;
             FocusPanelSink();
             bool extending = IsKeyDown(VirtualKey.Shift);
             SelectItem(itemCopy.Id, extending: extending);
@@ -1305,7 +1332,7 @@ internal sealed partial class ClipboardHistoryWindow
         };
         card.DoubleTapped += (_, e) =>
         {
-            if (IsBatchMode || IsKeyDown(VirtualKey.Control) || IsKeyDown(VirtualKey.Shift))
+            if (press?.Moved == true || IsBatchMode || IsKeyDown(VirtualKey.Control) || IsKeyDown(VirtualKey.Shift))
             {
                 e.Handled = true;
                 return;
@@ -1463,8 +1490,7 @@ internal sealed partial class ClipboardHistoryWindow
         previewItem.Click += (_, _) => OpenQuickPreviewForItem(itemCopy);
         flyout.Items.Add(previewItem);
 
-        bool isProtected = itemCopy.Favorite || itemCopy.ListIds.Count > 0;
-        var deleteItem = new MenuFlyoutItem { Text = isProtected ? "删除…" : "删除" };
+        var deleteItem = new MenuFlyoutItem { Text = itemCopy.IsCollectionProtected ? "删除…" : "删除" };
         deleteItem.Click += (_, _) => _ = RequestDeleteItemAsync(itemCopy);
         flyout.Items.Add(deleteItem);
 
@@ -1579,8 +1605,7 @@ internal sealed partial class ClipboardHistoryWindow
 
     private async Task RequestDeleteItemAsync(ClipboardItem item)
     {
-        bool isProtected = item.Favorite || item.ListIds.Count > 0;
-        if (!isProtected)
+        if (!item.IsCollectionProtected)
         {
             _engine.DeleteHistoryItem(item.Id);
             _host.RefreshNow();
@@ -1601,8 +1626,9 @@ internal sealed partial class ClipboardHistoryWindow
                 (true, true) => $"这条记录已收藏且属于{listsText}。删除后将同时取消收藏并移出列表，且无法恢复。",
                 (true, false) => "这条记录已收藏。删除后将同时取消收藏，且无法恢复。",
                 (false, true) => $"这条记录属于{listsText}。删除后将同时从列表中移除，且无法恢复。",
-                _ => "删除后无法恢复。",
+                _ => "这条记录已命名。删除后将同时清除标题，且无法恢复。",
             };
+            if (item.HasFoldedText) message += "同一正文的其他格式和标题也会一起删除。";
 
             var dialog = new ContentDialog
             {

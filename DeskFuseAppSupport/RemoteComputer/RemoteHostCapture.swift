@@ -70,6 +70,8 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
     private let sampleQueue = DispatchQueue(label: "cc.godd.deskfuse.v2.remote-capture", qos: .userInteractive)
     private let encoder: RemoteVideoEncoder
     private let stateLock = NSLock()
+    private var configuring = false
+    private var configurationWaiters: [CheckedContinuation<Void, Never>] = []
 
     private var stream: SCStream?
     private var output: StreamOutput?
@@ -97,6 +99,9 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
     private var currentApplicationState: RemoteApplicationWindowState = .active
     private var lastAvailableWindows: [RemoteAppWindowInfo] = []
     private var lastPinnedPrimaryFrame: CGRect?
+    private var lastApplicationFrame: CGRect?
+    private var needsApplicationLayoutCheck = true
+    private var pendingAppClientSize: CGSize?
     private var emptyWindowsSince: ContinuousClock.Instant?
     private var lastTitlebarTint: RemoteTitlebarTint?
     private var lastCornerRadius: Double?
@@ -247,6 +252,9 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
 
     public func switchDisplay(_ displayID: UInt32) async throws {
         guard kind == .desktop else { return }
+        await beginConfiguration()
+        defer { endConfiguration() }
+        guard !stateLock.withLock({ stopped }) else { return }
         try Self.checkAccess()
         await restorePhysicalDisplayModeIfNeeded()
         let content = try await Self.fetchShareableContent()
@@ -317,9 +325,12 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
         // upscaled with HiDPI if the original window is very small).
         var originalSize = await MainActor.run { RemoteAppVirtualSpaceCoordinator.primaryWindowSize(for: pid) }
         if originalSize == nil {
-            let deadline = ContinuousClock.now.advanced(by: .seconds(2.5))
+            // 把原来迁移后的 3.5 秒等待也用于测量。先拿到冷启动窗口的原始大小，
+            // 避免它刚出现就被临时虚拟屏强制压成 1040 × 700。
+            let deadline = ContinuousClock.now.advanced(by: .seconds(6))
             while ContinuousClock.now < deadline {
                 try Task.checkCancellation()
+                guard !stateLock.withLock({ stopped }) else { throw CancellationError() }
                 try await Task.sleep(for: .milliseconds(120))
                 if let measured = await MainActor.run(body: { RemoteAppVirtualSpaceCoordinator.primaryWindowSize(for: pid) }) {
                     originalSize = measured
@@ -328,9 +339,10 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
             }
         }
 
+        let clientSize = CGSize(width: Double(clientMaxWidth), height: Double(clientMaxHeight))
         let targetLayout = RemoteWindowSizing.applicationTargetLayout(
             originalWindowSize: originalSize,
-            clientVisibleSize: CGSize(width: Double(clientMaxWidth), height: Double(clientMaxHeight)),
+            clientVisibleSize: clientSize,
             clientScaleFactor: scaleFactor
         )
 
@@ -399,7 +411,7 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
             // If the app was freshly launched and still spawning its first window, give it a brief moment
             // to appear and migrate it into the virtual display before sending initial surface metadata.
             var resolvedSnap = initialSnap
-            if resolvedSnap.visibleWindowCount == 0 {
+            if originalSize != nil && resolvedSnap.visibleWindowCount == 0 {
                 let deadline = ContinuousClock.now.advanced(by: .seconds(3.5))
                 while ContinuousClock.now < deadline {
                     try Task.checkCancellation()
@@ -447,6 +459,9 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
                 }
             }
 
+            if !showsMenuBar {
+                activeRegion = activeRegion.fittedToApplication(resolvedSnap.applicationFrame)
+            }
             let logical = activeRegion.sourceRect.size
             let preset = stateLock.withLock { quality }
             let pixels = Self.computePixelSize(
@@ -473,6 +488,8 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
                 currentApplicationState = resolvedSnap.visibleWindowCount == 0 ? .emptyWindows : .active
                 lastAvailableWindows = resolvedSnap.availableWindows
                 lastPinnedPrimaryFrame = resolvedSnap.pinnedPrimaryFrame
+                lastApplicationFrame = resolvedSnap.applicationFrame
+                pendingAppClientSize = originalSize == nil || resolvedSnap.pinnedPrimaryFrame == nil ? clientSize : nil
                 emptyWindowsSince = resolvedSnap.visibleWindowCount == 0 ? ContinuousClock.now : nil
             }
 
@@ -504,7 +521,49 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
 
     // MARK: - Runtime Controls (Virtual Resize, Menu Bar Crop, Pause, Focus)
 
+    // SCStream 的重配会挂起。让切档、调整窗口、菜单栏和巡检按顺序读取并应用最新配置，
+    // 防止自动升档带着旧采集区域覆盖刚刚校正的画面。等待期间不持有 stateLock。
+    private func beginConfiguration() async {
+        await withCheckedContinuation { continuation in
+            let ready = stateLock.withLock {
+                if configuring {
+                    configurationWaiters.append(continuation)
+                    return false
+                }
+                configuring = true
+                return true
+            }
+            if ready { continuation.resume() }
+        }
+    }
+
+    private func endConfiguration() {
+        let next = stateLock.withLock { () -> CheckedContinuation<Void, Never>? in
+            guard configurationWaiters.isEmpty else { return configurationWaiters.removeFirst() }
+            configuring = false
+            return nil
+        }
+        next?.resume()
+    }
+
+    @MainActor
+    private func refitWindows(on displayID: UInt32, showsMenuBar: Bool) -> (RemoteVirtualCaptureRegion, CGRect?) {
+        let region = RemoteVirtualDisplayManager.shared.captureRegion(for: displayID, showsMenuBar: showsMenuBar)
+        guard kind == .application, let appCoordinator else { return (region, nil) }
+        appCoordinator.refitAfterDisplayResize(visibleQuartzFrame: region.visibleQuartzFrame)
+        let snap = appCoordinator.snapshot(visibleQuartzFrame: region.visibleQuartzFrame)
+        return (showsMenuBar ? region : region.fittedToApplication(snap.applicationFrame), snap.pinnedPrimaryFrame)
+    }
+
     public func resizeVirtualDisplay(width: Int, height: Int, scaleFactor: Double) async {
+        await beginConfiguration()
+        defer { endConfiguration() }
+        // 显式调整优先于尚未到达的首次测量。
+        stateLock.withLock { pendingAppClientSize = nil }
+        await applyDisplaySize(width: width, height: height, scaleFactor: scaleFactor)
+    }
+
+    private func applyDisplaySize(width: Int, height: Int, scaleFactor: Double) async {
         let (isVirtual, isStopped, showBar, displayID) = stateLock.withLock {
             (isVirtualDisplay, stopped, showsMenuBar, currentDisplayID)
         }
@@ -541,26 +600,15 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
             return
         }
 
-        let (latestShowBar, preset) = stateLock.withLock { (showsMenuBar, quality) }
         var resolvedHandle = updated
-        var (region, updatedPinned) = await MainActor.run { () -> (RemoteVirtualCaptureRegion, CGRect?) in
-            let reg = RemoteVirtualDisplayManager.shared.captureRegion(
-                for: updated.displayID,
-                showsMenuBar: latestShowBar
-            )
-            if self.kind == .application {
-                self.appCoordinator?.refitAfterDisplayResize(visibleQuartzFrame: reg.visibleQuartzFrame)
-                return (reg, self.appCoordinator?.currentPinnedFrame)
-            }
-            return (reg, nil)
-        }
+        var (region, updatedPinned) = await refitWindows(on: updated.displayID, showsMenuBar: showBar)
 
         if kind == .application,
            let expanded = RemoteVirtualDisplayLayout.expandedLogicalSizeIfWindowOverflowed(
                visibleSize: region.visibleQuartzFrame.size,
                actualWindowSize: updatedPinned?.size
            ) {
-            let inset = latestShowBar
+            let inset = showBar
                 ? 0
                 : max(0, Int((CGDisplayBounds(resolvedHandle.displayID).height - region.visibleQuartzFrame.height).rounded()))
             if let adjusted = try? await RemoteVirtualDisplayManager.shared.resizeDisplay(
@@ -570,56 +618,21 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
                 scaleFactor: resolvedHandle.scaleFactor
             ) {
                 resolvedHandle = adjusted
-                (region, updatedPinned) = await MainActor.run { () -> (RemoteVirtualCaptureRegion, CGRect?) in
-                    let reg = RemoteVirtualDisplayManager.shared.captureRegion(
-                        for: adjusted.displayID,
-                        showsMenuBar: latestShowBar
-                    )
-                    self.appCoordinator?.refitAfterDisplayResize(visibleQuartzFrame: reg.visibleQuartzFrame)
-                    return (reg, self.appCoordinator?.currentPinnedFrame)
-                }
+                (region, updatedPinned) = await refitWindows(on: adjusted.displayID, showsMenuBar: showBar)
             }
         }
 
-        let logical = region.sourceRect.size
-        let pixels = Self.computePixelSize(
-            logicalSize: logical,
-            scaleFactor: resolvedHandle.scaleFactor,
-            maxLongEdge: preset.maxLongEdge
-        )
-
-        let target: RemoteCaptureTargetInfo = stateLock.withLock {
-            hasMenuBar = region.hasMenuBar
-            currentSourceRect = region.sourceRect
-            currentQuartzBounds = region.quartzBounds
-            currentLogicalSize = logical
-            currentPixelSize = pixels
-            if self.kind == .application {
-                lastPinnedPrimaryFrame = updatedPinned
-            }
-            currentScaleFactor = resolvedHandle.scaleFactor
-            if kind == .application, let pid = currentAppPID {
-                return .application(
-                    pid: pid,
-                    bundleIdentifier: currentAppBundleID,
-                    appName: currentAppName ?? "应用",
-                    displayID: resolvedHandle.displayID,
-                    quartzBounds: region.quartzBounds
-                )
-            }
-            return .desktop(displayID: resolvedHandle.displayID, quartzBounds: region.quartzBounds)
+        stateLock.withLock { needsApplicationLayoutCheck = true }
+        guard await applyVirtualRegion(
+            region,
+            displayID: resolvedHandle.displayID,
+            showsMenuBar: showBar,
+            scaleFactor: resolvedHandle.scaleFactor
+        ) else { return }
+        stateLock.withLock {
+            lastPinnedPrimaryFrame = updatedPinned
+            pendingAppClientSize = nil
         }
-
-        let sourceRect = kind == .application ? region.sourceRect : .zero
-        let config = makeStreamConfiguration(
-            pixelSize: pixels,
-            sourceRect: sourceRect
-        )
-        if let active = stateLock.withLock({ stream }) {
-            try? await active.updateConfiguration(config)
-            encoder.requestKeyFrame()
-        }
-        onTargetChanged(target)
         emitSurface(availableDisplays: nil, availableWindows: nil)
     }
 
@@ -778,29 +791,54 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
     }
 
     public func setMenuBarVisible(_ visible: Bool) async {
-        guard kind == .application else { return }
-        let (displayID, scale, preset, wasStopped) = stateLock.withLock {
-            (currentDisplayID, currentScaleFactor, quality, stopped)
-        }
-        guard !wasStopped, let displayID else { return }
-
+        await beginConfiguration()
+        defer { endConfiguration() }
+        guard kind == .application, let displayID = activeDisplayID else { return }
         let region = await MainActor.run {
-            RemoteVirtualDisplayManager.shared.captureRegion(for: displayID, showsMenuBar: visible)
+            let base = RemoteVirtualDisplayManager.shared.captureRegion(for: displayID, showsMenuBar: visible)
+            guard !visible, let coordinator = self.appCoordinator else { return base }
+            return base.fittedToApplication(coordinator.snapshot(visibleQuartzFrame: base.visibleQuartzFrame).applicationFrame)
         }
+        if await applyVirtualRegion(region, displayID: displayID, showsMenuBar: visible) {
+            emitSurface(availableDisplays: nil, availableWindows: nil)
+        }
+    }
+
+    /// 采集配置成功后才切换输入映射，并以同一矩形上报窗口逻辑尺寸。
+    private func applyVirtualRegion(
+        _ region: RemoteVirtualCaptureRegion,
+        displayID: UInt32,
+        showsMenuBar visible: Bool,
+        scaleFactor: Double? = nil
+    ) async -> Bool {
+        let (active, scale, preset) = stateLock.withLock {
+            (stream, scaleFactor ?? currentScaleFactor, quality)
+        }
+        guard let active else { return false }
         let logical = region.sourceRect.size
         let pixels = Self.computePixelSize(
             logicalSize: logical,
             scaleFactor: scale,
             maxLongEdge: preset.maxLongEdge
         )
+        let config = makeStreamConfiguration(pixelSize: pixels, sourceRect: kind == .application ? region.sourceRect : .zero)
+        do {
+            try await active.updateConfiguration(config)
+        } catch {
+            return false
+        }
 
         let target: RemoteCaptureTargetInfo? = stateLock.withLock {
+            guard !stopped, stream === active, currentDisplayID == displayID else { return nil }
             showsMenuBar = visible
+            lastTitlebarSampleAt = 0
             hasMenuBar = region.hasMenuBar
             currentSourceRect = region.sourceRect
             currentQuartzBounds = region.quartzBounds
             currentLogicalSize = logical
             currentPixelSize = pixels
+            currentScaleFactor = scale
+            if kind == .desktop { return .desktop(displayID: displayID, quartzBounds: region.quartzBounds) }
             guard let pid = currentAppPID else { return nil }
             return .application(
                 pid: pid,
@@ -811,21 +849,15 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
             )
         }
 
-        let config = makeStreamConfiguration(
-            pixelSize: pixels,
-            sourceRect: region.sourceRect
-        )
-        if let active = stateLock.withLock({ stream }) {
-            try? await active.updateConfiguration(config)
-            encoder.requestKeyFrame()
-        }
-        if let target {
-            onTargetChanged(target)
-        }
-        emitSurface(availableDisplays: nil, availableWindows: nil)
+        guard let target else { return false }
+        onTargetChanged(target)
+        encoder.requestKeyFrame()
+        return true
     }
 
     public func setPaused(_ paused: Bool) async {
+        await beginConfiguration()
+        defer { endConfiguration() }
         let changed = stateLock.withLock { () -> Bool in
             guard !stopped, streamPaused != paused else { return false }
             streamPaused = paused
@@ -878,18 +910,25 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
     }
 
     public func updateQuality(_ preset: RemoteQualityPreset) async {
-        let (logical, scale, sourceRect) = stateLock.withLock {
+        await beginConfiguration()
+        defer { endConfiguration() }
+        guard !stateLock.withLock({ stopped }) else { return }
+        let (logical, scale, sourceRect, previousPixels, previousQuality) = stateLock.withLock {
+            (currentLogicalSize, currentScaleFactor, kind == .application ? currentSourceRect : .zero, currentPixelSize, quality)
+        }
+        let pixels = Self.computePixelSize(logicalSize: logical, scaleFactor: scale, maxLongEdge: preset.maxLongEdge)
+        // 小于档位上限的应用仅需更新编码码率，无需重新配置采集区域。
+        if pixels != previousPixels || preset.targetFPS != previousQuality.targetFPS {
+            let config = makeStreamConfiguration(pixelSize: pixels, sourceRect: sourceRect, quality: preset)
+            if let active = stateLock.withLock({ stream }) {
+                do { try await active.updateConfiguration(config) } catch { return }
+            }
+        }
+        stateLock.withLock {
             quality = preset
-            return (currentLogicalSize, currentScaleFactor, kind == .application ? currentSourceRect : .zero)
+            currentPixelSize = pixels
         }
         encoder.updateQuality(preset)
-        let pixels = Self.computePixelSize(logicalSize: logical, scaleFactor: scale, maxLongEdge: preset.maxLongEdge)
-        stateLock.withLock { currentPixelSize = pixels }
-        let config = makeStreamConfiguration(pixelSize: pixels, sourceRect: sourceRect)
-        if let active = stateLock.withLock({ stream }) {
-            try? await active.updateConfiguration(config)
-            encoder.requestKeyFrame()
-        }
         emitSurface(availableDisplays: nil, availableWindows: nil)
     }
 
@@ -983,9 +1022,10 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
 
     private func makeStreamConfiguration(
         pixelSize: CGSize,
-        sourceRect: CGRect
+        sourceRect: CGRect,
+        quality presetOverride: RemoteQualityPreset? = nil
     ) -> SCStreamConfiguration {
-        let (preset, paused) = stateLock.withLock { (quality, streamPaused) }
+        let (preset, paused) = stateLock.withLock { (presetOverride ?? quality, streamPaused) }
         let fps = paused ? 1 : max(1, preset.targetFPS)
         let config = SCStreamConfiguration()
         config.width = max(2, Int(pixelSize.width) & ~1)
@@ -1048,13 +1088,15 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
         if kind == .application {
             let now = CFAbsoluteTimeGetCurrent()
             let shouldSample = stateLock.withLock { () -> Bool in
-                guard now - lastTitlebarSampleAt >= 1.25 else { return false }
+                // 首帧可能早于 startCapture 返回。此时不提前发送分辨率协商需要的画面信息。
+                guard stream != nil, !showsMenuBar, now - lastTitlebarSampleAt >= 1.25 else { return false }
                 lastTitlebarSampleAt = now
                 return true
             }
             if shouldSample, let pixels = RemoteTitlebarSampler.cornerRadiusPixels(buffer: pixelBuffer) {
+                // 编码档位可能已把采集画面缩小，用实际采集宽度换算回远端逻辑点。
+                let points = (pixels * Double(logicalSize.width) / Double(CVPixelBufferGetWidth(pixelBuffer))).rounded()
                 let changed = stateLock.withLock { () -> Bool in
-                    let points = (pixels / max(1, currentScaleFactor)).rounded()
                     guard lastCornerRadius != points else { return false }
                     lastCornerRadius = points
                     return true
@@ -1112,8 +1154,22 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
     }
 
     private func pollApplicationVirtualSpace() async {
-        let (displayID, pid, showBar, prevTitle, prevWindows, prevState, prevWindowID, prevPinnedFrame) = stateLock.withLock {
-            (currentDisplayID, currentAppPID, showsMenuBar, currentTitle, lastAvailableWindows, currentApplicationState, currentWindowID, lastPinnedPrimaryFrame)
+        await beginConfiguration()
+        defer { endConfiguration() }
+        guard !stateLock.withLock({ stopped }) else { return }
+        // 会话已显示空窗口时，稍后出现的首个主窗口仍应以迁移前的大小打开。
+        let (clientSize, scale) = stateLock.withLock { (pendingAppClientSize, currentScaleFactor) }
+        if let clientSize, let original = await MainActor.run(body: { self.appCoordinator?.initialPrimarySize }) {
+            let layout = RemoteWindowSizing.applicationTargetLayout(
+                originalWindowSize: original, clientVisibleSize: clientSize, clientScaleFactor: scale
+            )
+            await applyDisplaySize(
+                width: Int(layout.logicalSize.width), height: Int(layout.logicalSize.height),
+                scaleFactor: layout.virtualDisplayScale
+            )
+        }
+        let (displayID, pid, showBar, prevTitle, prevWindows, prevState, prevWindowID, prevPinnedFrame, prevFrame) = stateLock.withLock {
+            (currentDisplayID, currentAppPID, showsMenuBar, currentTitle, lastAvailableWindows, currentApplicationState, currentWindowID, lastPinnedPrimaryFrame, lastApplicationFrame)
         }
         guard let displayID else { return }
 
@@ -1124,13 +1180,16 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
         // on @MainActor whenever the target app is alive, all its windows stay inside this
         // virtual display, the primary window hasn't moved off its pinned frame, and the window
         // list & titles are unchanged.
-        if let pid, prevWindowID != nil, !prevWindows.isEmpty, prevState == .active {
+        // 首次迁移和虚拟屏改尺寸后，等系统完成布局再核对一次实际窗口边界。
+        if !stateLock.withLock({ needsApplicationLayoutCheck }),
+           let pid, prevWindowID != nil, !prevWindows.isEmpty, prevState == .active {
             let quick = RemoteAppVirtualSpaceCoordinator.quickWindowCheck(
                 pid: pid,
                 displayBounds: displayBounds,
                 expectedPrimaryID: prevWindowID,
                 expectedPrimaryTitle: prevTitle,
                 expectedPrimaryPinnedFrame: prevPinnedFrame,
+                expectedApplicationFrame: prevFrame,
                 expectedWindows: prevWindows
             )
             if quick == .steady {
@@ -1138,15 +1197,16 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
             }
         }
 
-        let snap = await MainActor.run { () -> RemoteAppVirtualSpaceCoordinator.ReconcileSnapshot? in
+        let result = await MainActor.run { () -> (RemoteAppVirtualSpaceCoordinator.ReconcileSnapshot, RemoteVirtualCaptureRegion)? in
             guard let coordinator = self.appCoordinator else { return nil }
             let region = RemoteVirtualDisplayManager.shared.captureRegion(for: displayID, showsMenuBar: showBar)
-            return coordinator.reconcileWindows(
+            let snap = coordinator.reconcileWindows(
                 displayBounds: displayBounds,
                 visibleQuartzFrame: region.visibleQuartzFrame
             )
+            return (snap, region)
         }
-        guard let snap else { return }
+        guard let (snap, region) = result else { return }
 
         if snap.isProcessTerminated {
             onFailure(RemoteHostCaptureError.appExited.localizedDescription, .appExited)
@@ -1173,19 +1233,27 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
             || nextState != prevState
             || snap.primaryWindowID != prevWindowID
 
-        if changed {
-            stateLock.withLock {
+        let fitted = region.fittedToApplication(snap.applicationFrame)
+        let regionChanged = !showBar && snap.visibleWindowCount > 0 && stateLock.withLock {
+            fitted.quartzBounds != currentQuartzBounds || fitted.sourceRect != currentSourceRect
+        }
+        if regionChanged {
+            // 失败时保留旧快照，下一轮仍能检测到差异并重试。
+            guard await applyVirtualRegion(fitted, displayID: displayID, showsMenuBar: false) else { return }
+        }
+        stateLock.withLock {
+            needsApplicationLayoutCheck = false
+            lastApplicationFrame = snap.applicationFrame
+            lastPinnedPrimaryFrame = snap.pinnedPrimaryFrame
+            if changed {
                 currentTitle = snap.primaryTitle
                 currentWindowID = snap.primaryWindowID
                 currentApplicationState = nextState
                 lastAvailableWindows = snap.availableWindows
-                lastPinnedPrimaryFrame = snap.pinnedPrimaryFrame
             }
+        }
+        if changed || regionChanged {
             emitSurface(availableDisplays: nil, availableWindows: snap.availableWindows)
-        } else if snap.pinnedPrimaryFrame != prevPinnedFrame {
-            stateLock.withLock {
-                lastPinnedPrimaryFrame = snap.pinnedPrimaryFrame
-            }
         }
     }
 

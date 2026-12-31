@@ -453,6 +453,7 @@ struct Engine::Link {
     std::uint32_t inputId = 0;
     std::uint32_t motionId = 0;
     Binding inputBinding;
+    std::set<Uuid> gameCancelledRequests;
     bool layoutPreviewAvailable = false;
     struct LayoutProjection {
         std::optional<Bytes> outbound, inbound;
@@ -978,7 +979,16 @@ void Engine::run() {
     updateSnapshot();
 
     std::uint64_t lastTick = 0;
+    std::uint64_t nextGamePoll = 0;
     while (!stop_) {
+        // Check focus before forwarding queued captures or injecting peer input.
+        // A game can also switch display mode without changing its window.
+        const auto inputNow = nowMs();
+        const bool sharing = controllerCapturing_ || controllerRequesting_ || lease_;
+        if (inputNow >= nextGamePoll || (sharing && platform_.foregroundWindowChanged())) {
+            nextGamePoll = inputNow + (sharing ? 60 : 120);
+            refreshGameActivity();
+        }
         bool ioProgress = false;
         {
             std::deque<EngineCommand> pending;
@@ -1407,6 +1417,8 @@ void Engine::handleCommand(const EngineCommand& command) {
             saveConfig();
             break;
         case EngineCommand::Kind::controlMac:
+            refreshGameActivity();
+            if (gameActive_) break;
             if (config_.freeHandoff && !controllerCapturing_ && !controllerRequesting_ &&
                 (!config_.peerIncludedInLayout || roleMachine_.peerReceiverPaused() || fileDragActive() ||
                  !claimForCrossing())) break;
@@ -1609,12 +1621,19 @@ void Engine::handleCommand(const EngineCommand& command) {
                     if (config_.clipboardEnabled && anyClipboardPeerReady()) {
                         sendLocalClipboard(*formats, formatsFp, true);
                     }
+                    std::lock_guard lock(historyMutex_);
+                    history_.markListedItemUsed(command.itemId, epochMs());
                 } else {
                     appendLog("写入剪贴板失败", "ERROR", "clipboard");
                 }
             }
             if (!formats || formats->empty()) appendLog("复制历史记录失败 reason=missing-formats", "WARN", "clipboard");
             if (copiedSerial == 0 && command.clipboardCopyResult) command.clipboardCopyResult(0);
+            break;
+        }
+        case EngineCommand::Kind::markHistoryItemUsed: {
+            std::lock_guard lock(historyMutex_);
+            history_.markListedItemUsed(command.itemId, epochMs());
             break;
         }
         case EngineCommand::Kind::toggleFavorite: {
@@ -4435,8 +4454,9 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
     const bool ownsLease = lease_ && lease_->peer == link.peerId && lease_->binding == link.inputBinding;
     switch (message.kind) {
         case LeaseKind::request: {
+            refreshGameActivity();
             if (lease_ && nowMs() >= lease_->expiresAt) revokeLease(1);
-            if (lease_ && nowMs() < lease_->expiresAt) {
+            if (gameActive_ || (lease_ && nowMs() < lease_->expiresAt)) {
                 InputLeaseMessage denied = message;
                 denied.kind = LeaseKind::denied;
                 denied.reason = 2;  // busy
@@ -4568,10 +4588,14 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
             }
             break;
         case LeaseKind::grant:
-            if (mainLink_.get() == &link && !controllerCapturing_ && message.requestId == controllerRequestId_)
+            if (mainLink_.get() != &link) break;
+            refreshGameActivity();
+            if (link.gameCancelledRequests.erase(message.requestId) ||
+                (!controllerCapturing_ && message.requestId == controllerRequestId_))
                 beginControllerGrant(message);
             break;
         case LeaseKind::denied:
+            link.gameCancelledRequests.erase(message.requestId);
             if (controllerRequesting_ && message.requestId == controllerRequestId_) {
                 controllerRequesting_ = false;
                 pendingCrossEntry_.reset();
@@ -5083,7 +5107,7 @@ bool Engine::handleFileDrag(const Bytes& payload) {
     Reader reader(std::span<const std::uint8_t>(payload).subspan(9));
     const auto id = reader.uuid();
     if (tag == 12) {
-        if (fileDragActive() || lease_ || controllerCapturing_ || controllerRequesting_ ||
+        if (gameActive_ || fileDragActive() || lease_ || controllerCapturing_ || controllerRequesting_ ||
             !roleMachine_.shouldAllowIncomingControl(mainActive_, (mainCapabilities_ & capInputEnvironment) != 0)) {
             sendDragEnd(id, 1);
             return true;
@@ -6125,7 +6149,8 @@ void Engine::toggleControlMac() {
 
 void Engine::startControlMac(const std::string& displayId,
                              std::optional<std::pair<double, double>> entryPoint) {
-    if (sessionLocked_ || config_.inputEmergencyPaused || (!config_.shareLocalMouse && (!config_.shareLocalKeyboard || entryPoint))) return;
+    if (gameActive_ || sessionLocked_ || config_.inputEmergencyPaused ||
+        (!config_.shareLocalMouse && (!config_.shareLocalKeyboard || entryPoint))) return;
     if (!mainActive_ || !mainLink_ || (mainCapabilities_ & capInput) == 0) {
         appendLog("主会话尚未支持键鼠输入", "WARN", "input");
         return;
@@ -6183,7 +6208,11 @@ void Engine::beginControllerGrant(const InputLeaseMessage& grant) {
         release.leaseId = grant.leaseId;
         sendLease(release);
     };
-    if (!controllerRequesting_) return releaseGrant();  // cancelled while the grant was in flight
+    // A game may have cancelled this request before a new crossing replaced it.
+    if (!controllerRequesting_ || grant.requestId != controllerRequestId_) {
+        if (grant.leaseId != controllerLeaseId_) releaseGrant();
+        return;
+    }
     controllerRequesting_ = false;
     const bool carrying = fileDrag_ && fileDrag_->role == FileDrag::Role::source;
     const bool dragChanged = pendingCrossEntry_ && platform_.leftButtonHeld() != carrying;
@@ -6382,6 +6411,30 @@ void Engine::stopControlMac(bool notifyPeer, const char* reason) {
               "INFO", "input");
 }
 
+void Engine::refreshGameActivity() {
+    const bool active = platform_.pollForegroundGame();
+    if (active == gameActive_) return;
+    gameActive_ = active;
+    // Recreate the monitor with only the emergency key during play. On return
+    // it samples a new local position instead of crossing from the pre-game one.
+    if (edgeMonitorRunning_) {
+        platform_.stopEdgeMonitor();
+        edgeMonitorRunning_ = false;
+    }
+    lastEdgeKey_.clear();
+    pointerPassUntil_ = 0;
+    if (active) {
+        if (controllerRequesting_ && mainLink_) mainLink_->gameCancelledRequests.insert(controllerRequestId_);
+        stopControlMac(true, "foreground-game");
+        if (lease_) revokeLease(11);  // leave, not a permission change
+        if (fileDrag_ && !fileDrag_->released) endFileDrag(1);
+    } else {
+        boundaryCooldownUntil_ = nowMs() + 250;
+    }
+    broadcastControllerPresence(true);
+    syncEdgeMonitor();
+}
+
 bool Engine::permitCrossing(const CrossingDecision& edge) {
     if (edge.sourceDevice == edge.targetDevice) return true;
     const auto now = nowMs();
@@ -6411,7 +6464,8 @@ bool Engine::permitCrossing(const CrossingDecision& edge) {
 }
 
 void Engine::pointerAction(int action) {
-    if (sessionLocked_ || config_.inputEmergencyPaused || !config_.pointer.shortcuts || !screenCrossingEnabled_ || !mainActive_ ||
+    refreshGameActivity();
+    if (gameActive_ || sessionLocked_ || config_.inputEmergencyPaused || !config_.pointer.shortcuts || !screenCrossingEnabled_ || !mainActive_ ||
         roleMachine_.roleState(mainActive_, lease_.has_value()) != InputRoleState::activeController) return;
     if (action == 0) {
         pointerLocked_ = !pointerLocked_;
@@ -6521,6 +6575,8 @@ void Engine::handleCapture(const CaptureEvent& raw) {
                                                      rawNextY, false);
             }
             if (cross.crossed && ((fileDrag_ && !fileDrag_->released) || permitCrossing(cross))) {
+                refreshGameActivity();
+                if (gameActive_) return;
                 if (cross.targetIsLocal) {
                     boundaryCooldownUntil_ = nowMs() + 100;
                     stopControlMac(true, "crossed-back");
@@ -6568,7 +6624,8 @@ void Engine::handleCapture(const CaptureEvent& raw) {
 }
 
 bool Engine::acceptsFreeHandoff() const {
-    return !config_.inputEmergencyPaused && !sessionLocked_ && config_.freeHandoff && (config_.shareLocalKeyboard || config_.shareLocalMouse) && mainActive_ && mainLink_ && identity_ &&
+    return !gameActive_ && !config_.inputEmergencyPaused && !sessionLocked_ && config_.freeHandoff &&
+           (config_.shareLocalKeyboard || config_.shareLocalMouse) && mainActive_ && mainLink_ && identity_ &&
            (mainCapabilities_ & capInput) && (mainCapabilities_ & capInputEnvironment) &&
            screenCrossingEnabled_ && config_.peerIncludedInLayout && !peerTargets_.empty() &&
            !controllerCapturing_ && !controllerRequesting_ &&
@@ -6590,8 +6647,9 @@ bool Engine::claimForCrossing() {
 }
 
 void Engine::handleEdgeSample(const EdgeSample& sample) {
-    if (config_.inputEmergencyPaused || sessionLocked_) return;
+    if (gameActive_ || config_.inputEmergencyPaused || sessionLocked_) return;
     if (sample.localActivation) {
+        refreshGameActivity();
         if (!acceptsFreeHandoff() || !held_.empty() || fileDragActive() ||
             !(sample.keyboardActivation ? config_.shareLocalKeyboard : config_.shareLocalMouse)) return;
         // All role changes, including revocation, stay serialized on the engine
@@ -6619,6 +6677,8 @@ void Engine::handleEdgeSample(const EdgeSample& sample) {
                                                 sample.curX, sample.curY, true);
     }
     if (decision.crossed && !decision.targetIsLocal && (sample.leftButtonHeld || permitCrossing(decision))) {
+        refreshGameActivity();
+        if (gameActive_) return;
         boundaryCooldownUntil_ = nowMs() + 100;
         if (sample.leftButtonHeld) {
             // An active file drag, a text selection and a moved window all
@@ -6657,7 +6717,7 @@ void Engine::syncEdgeMonitor() {
     platform_.setSharedDevices(config_.shareLocalKeyboard, config_.shareLocalMouse);
     platform_.setHandoffOnly(handoffOnly);
     const bool shouldRun = handoffOnly || (monitorEscape && !controllerCapturing_) ||
-        (!config_.inputEmergencyPaused && !sessionLocked_ && config_.shareLocalMouse &&
+        (!gameActive_ && !config_.inputEmergencyPaused && !sessionLocked_ && config_.shareLocalMouse &&
         mainActive_ && (mainCapabilities_ & capInput) != 0 && role == InputRoleState::activeController &&
         screenCrossingEnabled_ && config_.peerIncludedInLayout && !peerTargets_.empty() &&
         !controllerCapturing_ && !controllerRequesting_ && !lease_.has_value());
@@ -7113,7 +7173,8 @@ void Engine::broadcastControllerPresence(bool force) {
 // capInputEnvironment but stays silent splits the election: one Mac elects us, another never sees us.
 void Engine::sendEnvironmentLease(const InputLeaseMessage& requested) {
     auto message = requested;
-    if (message.kind == LeaseKind::controllerPresence && config_.inputEmergencyPaused) message.receiverPaused = true;
+    if (message.kind == LeaseKind::controllerPresence && (gameActive_ || config_.inputEmergencyPaused))
+        message.receiverPaused = true;
     const bool isSelection = (message.kind == LeaseKind::controllerSelection);
     if (mainActive_ && (mainCapabilities_ & capInputEnvironment) != 0) {
         if (!isSelection || roleMachine_.peerIsSameDesk()) {
@@ -7311,13 +7372,14 @@ bool Engine::hasSnapshotChanges() {
         snapshot_.pendingPairRequest.has_value() != pendingPairRequest_.has_value() ||
         snapshot_.controlling != (controllerCapturing_ || controllerRequesting_) ||
         snapshot_.controlledByMac != lease_.has_value() ||
+        snapshot_.gameActive != gameActive_ ||
         snapshot_.inputRoleState != roleState ||
         snapshot_.pointer != config_.pointer || snapshot_.pointerLocked != pointerLocked_ ||
         snapshot_.groupPauseEnabled != config_.groupPauseEnabled ||
         snapshot_.inputEmergencyPaused != config_.inputEmergencyPaused ||
         snapshot_.freeHandoff != config_.freeHandoff ||
         snapshot_.handoffReady != acceptsFreeHandoff() ||
-        snapshot_.fileDragAvailable != fileDragAllowed() ||
+        snapshot_.fileDragAvailable != (!gameActive_ && fileDragAllowed()) ||
         snapshot_.shareLocalKeyboard != config_.shareLocalKeyboard ||
         snapshot_.shareLocalMouse != config_.shareLocalMouse ||
         snapshotMeshController_ != roleMachine_.electedMeshController() ||
@@ -7345,6 +7407,9 @@ void Engine::updateSnapshot() {
         toggledFavoriteId = history_.toggledFavoriteId();
     }
     const auto roleState = roleMachine_.roleState(mainActive_, lease_.has_value());
+    const bool sharingEnabled = !gameActive_ && !config_.inputEmergencyPaused;
+    const bool inputAllowed = sharingEnabled && roleMachine_.shouldAllowIncomingControl(
+        mainActive_, (mainCapabilities_ & capInputEnvironment) != 0);
     const std::string peerLabel = config_.peerName.empty() ? "Mac" : config_.peerName;
     const std::string activeRemote = controllerCapturing_ ? controllerDisplayId_ : std::string();
     Json layoutJson;
@@ -7413,8 +7478,7 @@ void Engine::updateSnapshot() {
             ps.mainPort = config_.mainPort;
             ps.listenPort = mainListener_.isOpen() ? mainListener_.port() : 0;
             ps.clipboardEnabled = config_.clipboardEnabled;
-            ps.inputAllowed = !config_.inputEmergencyPaused && roleMachine_.shouldAllowIncomingControl(
-                mainActive_, (mainCapabilities_ & capInputEnvironment) != 0);
+            ps.inputAllowed = inputAllowed;
             ps.status = status_;
         } else if (auto it = meshSessions_.find(rec.deviceId); it != meshSessions_.end()) {
             const auto& s = it->second;
@@ -7427,7 +7491,7 @@ void Engine::updateSnapshot() {
             ps.mainPort = rec.mainPort;
             ps.listenPort = s.listener.isOpen() ? s.listener.port() : 0;
             ps.clipboardEnabled = config_.clipboardEnabled;
-            ps.inputAllowed = !config_.inputEmergencyPaused && s.active && roleMachine_.allowsMeshController(ps.deviceKey);
+            ps.inputAllowed = sharingEnabled && s.active && roleMachine_.allowsMeshController(ps.deviceKey);
             if (s.active) {
                 ps.status = "已连接 " + ps.name;
             } else if (s.link) {
@@ -7486,9 +7550,9 @@ void Engine::updateSnapshot() {
     snapshot_.peerName = config_.peerName;
     snapshot_.peerFingerprint = config_.trusted ? deviceIdFingerprint(config_.peer) : "";
     snapshot_.clipboardEnabled = config_.clipboardEnabled;
-    snapshot_.inputAllowed = !config_.inputEmergencyPaused && roleMachine_.shouldAllowIncomingControl(
-        mainActive_, (mainCapabilities_ & capInputEnvironment) != 0);
-    snapshot_.canControl = !config_.inputEmergencyPaused && mainActive_ && (mainCapabilities_ & capInput) != 0 &&
+    snapshot_.gameActive = gameActive_;
+    snapshot_.inputAllowed = inputAllowed;
+    snapshot_.canControl = sharingEnabled && mainActive_ && (mainCapabilities_ & capInput) != 0 &&
                            !peerTargets_.empty() && !lease_.has_value() &&
                            roleState == InputRoleState::activeController;
     snapshot_.controlling = controllerCapturing_ || controllerRequesting_;
@@ -7504,7 +7568,7 @@ void Engine::updateSnapshot() {
     snapshot_.inputEmergencyPaused = config_.inputEmergencyPaused;
     snapshot_.freeHandoff = config_.freeHandoff;
     snapshot_.handoffReady = acceptsFreeHandoff();
-    snapshot_.fileDragAvailable = fileDragAllowed();
+    snapshot_.fileDragAvailable = !gameActive_ && fileDragAllowed();
     snapshot_.shareLocalKeyboard = config_.shareLocalKeyboard;
     snapshot_.shareLocalMouse = config_.shareLocalMouse;
     snapshot_.localControllerEnabled = roleMachine_.localControllerEnabled();

@@ -123,7 +123,7 @@ public sealed class InputPage : Grid, IRefreshablePage
             previous.HandoffReady == state.HandoffReady &&
             previous.TransferAvailable == state.TransferAvailable &&
             previous.FreeHandoff == state.FreeHandoff && previous.GroupPauseEnabled == state.GroupPauseEnabled &&
-            previous.InputEmergencyPaused == state.InputEmergencyPaused &&
+            previous.InputEmergencyPaused == state.InputEmergencyPaused && previous.GameActive == state.GameActive &&
             previous.ShareLocalKeyboard == state.ShareLocalKeyboard && previous.ShareLocalMouse == state.ShareLocalMouse &&
             previous.InputRoleState == state.InputRoleState && previous.ActivePeerKey == state.ActivePeerKey &&
             previous.InputControllerName == state.InputControllerName && previous.DisplayPeerName == state.DisplayPeerName &&
@@ -169,32 +169,37 @@ public sealed class InputPage : Grid, IRefreshablePage
         _sessionBadge = null;
         _dragStatus = null;
 
-        if (_state.InputEmergencyPaused)
+        if (_state.InputEmergencyPaused || _state.GameActive)
         {
             var pause = new StackPanel { Spacing = 10 };
             pause.Children.Add(DFIcons.Make(DFIconKind.AlertCircle, 26, DFTheme.Brush("DFWarningBrush")));
             pause.Children.Add(new TextBlock
             {
-                Text = "键鼠共享已紧急暂停", FontSize = 20, FontWeight = FontWeights.SemiBold,
+                Text = _state.InputEmergencyPaused ? "键鼠共享已紧急暂停" : "游戏期间已暂停键鼠共享",
+                FontSize = 20, FontWeight = FontWeights.SemiBold,
                 Foreground = DFTheme.Brush("DFPrimaryTextBrush"), TextAlignment = TextAlignment.Center,
             });
             pause.Children.Add(new TextBlock
             {
-                Text = "键鼠操作只在本机生效。其他设备需要分别恢复共享。",
+                Text = _state.InputEmergencyPaused ? "键鼠操作只在本机生效。其他设备需要分别恢复共享。" :
+                    "切出或退出游戏后，将按原设置自动恢复。",
                 Foreground = DFTheme.Brush("DFSecondaryTextBrush"), FontSize = 12,
                 TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap,
             });
-            var resume = new Button
+            if (_state.InputEmergencyPaused)
             {
-                Content = "恢复本机共享", Style = DFTheme.Style("DFPrimaryCtaButton"),
-                HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 6, 0, 0),
-            };
-            resume.Click += (_, _) =>
-            {
-                _shell.Engine.ResumeInputLocally();
-                _shell.RefreshNow();
-            };
-            pause.Children.Add(resume);
+                var resume = new Button
+                {
+                    Content = "恢复本机共享", Style = DFTheme.Style("DFPrimaryCtaButton"),
+                    HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 6, 0, 0),
+                };
+                resume.Click += (_, _) =>
+                {
+                    _shell.Engine.ResumeInputLocally();
+                    _shell.RefreshNow();
+                };
+                pause.Children.Add(resume);
+            }
             Children.Add(new Border
             {
                 Style = DFTheme.Style("DFCardBorder"), MaxWidth = 420, Padding = new Thickness(24),
@@ -1325,7 +1330,7 @@ public sealed class InputPage : Grid, IRefreshablePage
         return row;
     }
 
-    private bool CanResizeLayout => ShowsLayout && !_state.InputEmergencyPaused && !_state.Controlling &&
+    private bool CanResizeLayout => ShowsLayout && !_state.InputEmergencyPaused && !_state.GameActive && !_state.Controlling &&
         _state.Connected && _state.PeerIncludedInLayout && _state.ScreenLayout is { Seams.Count: > 0 } layout &&
         layout.Displays.Any(d => d.IsLocal) && layout.Displays.Any(d => !d.IsLocal);
 

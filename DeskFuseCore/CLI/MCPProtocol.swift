@@ -1,11 +1,27 @@
+import CoreFoundation
 import Foundation
 
 public enum MCPProtocol {
-    public static let protocolVersion = "2025-03-26"
+    public static let protocolVersion = "2026-07-28"
+    public static let legacyProtocolVersion = "2025-03-26"
+    public static let supportedVersions = [protocolVersion, legacyProtocolVersion]
     public static let serverName = "deskfuse"
+    private static let maximumOffset = 200_000 // ClipboardHistoryStore.search
 
     public static func toolsCatalog() -> [[String: Any]] {
-        [
+        let categories = ["text", "image", "rich", "link", "file"]
+        let filters: [String: [String: Any]] = [
+            "category": ["type": "string", "enum": categories, "description": "按分类筛选（例如 image 只查图片与截图 OCR）"],
+            "kind": ["type": "string", "enum": categories, "description": "category 的兼容别名"],
+            "limit": ["type": "integer", "minimum": 1, "maximum": 100, "description": "每页条数（1-100，默认 20）"],
+            "page": ["type": "integer", "minimum": 1, "maximum": maximumOffset + 1, "description": "页码（从 1 开始，默认 1）"],
+            "offset": ["type": "integer", "minimum": 0, "maximum": maximumOffset, "description": "偏移量（传入 page 时自动按 (page-1)*limit 计算）"],
+            "favorites": ["type": "boolean", "description": "是否仅返回收藏条目"],
+            "list_id": ["type": "string", "description": "自定义列表 ID"],
+        ]
+        var search = filters
+        search["query"] = ["type": "string", "description": "搜索关键词"]
+        return [
             tool(
                 name: "deskfuse_status",
                 description: "查看本机 DeskFuse 运行状态、剪贴板历史统计、在线设备数、文件暂存抽屉数及局域网快传状态。",
@@ -33,30 +49,13 @@ public enum MCPProtocol {
             tool(
                 name: "deskfuse_clip_list",
                 description: "按时间倒序分页列出剪贴板历史，默认每页 20 条，支持按分类（category/kind：text/image/rich/link/file）、页码（page）与收藏过滤。",
-                properties: [
-                    "category": ["type": "string", "enum": ["text", "image", "rich", "link", "file"], "description": "按分类筛选（例如 image 只查图片）"],
-                    "kind": ["type": "string", "enum": ["text", "image", "rich", "link", "file"], "description": "category 的兼容别名"],
-                    "limit": ["type": "integer", "description": "每页条数（1-100，默认 20）"],
-                    "page": ["type": "integer", "description": "页码（从 1 开始，默认 1）"],
-                    "offset": ["type": "integer", "description": "偏移量（传入 page 时自动按 (page-1)*limit 计算）"],
-                    "favorites": ["type": "boolean", "description": "是否仅返回收藏条目"],
-                    "list_id": ["type": "string", "description": "自定义列表 ID"],
-                ],
+                properties: filters,
                 required: []
             ),
             tool(
                 name: "deskfuse_clip_search",
                 description: "搜索跨设备剪贴板历史，同时匹配文本内容、文件名以及截图的本地 OCR 识别文字，默认每页 20 条，支持按分类筛选与分页。",
-                properties: [
-                    "query": ["type": "string", "description": "搜索关键词"],
-                    "category": ["type": "string", "enum": ["text", "image", "rich", "link", "file"], "description": "按分类筛选（例如 image 只搜图片与截图 OCR）"],
-                    "kind": ["type": "string", "enum": ["text", "image", "rich", "link", "file"], "description": "category 的兼容别名"],
-                    "limit": ["type": "integer", "description": "每页条数（1-100，默认 20）"],
-                    "page": ["type": "integer", "description": "页码（从 1 开始，默认 1）"],
-                    "offset": ["type": "integer", "description": "偏移量"],
-                    "favorites": ["type": "boolean", "description": "是否仅搜索收藏条目"],
-                    "list_id": ["type": "string", "description": "自定义列表 ID"],
-                ],
+                properties: search,
                 required: ["query"]
             ),
             tool(
@@ -182,14 +181,54 @@ public enum MCPProtocol {
         ]
     }
 
+    // JSONSerialization bridges both JSON booleans and numbers as NSNumber.
+    static func integer(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+        return number as? Int
+    }
+
+    // Validate the small schema subset used by DeskFuse's built-in tools before
+    // applying defaults. In particular an invalid optional target cannot mean "all".
+    private static func validate(name: String, arguments: [String: Any]) throws {
+        guard let tool = toolsCatalog().first(where: { $0["name"] as? String == name }),
+              let schema = tool["inputSchema"] as? [String: Any],
+              let properties = schema["properties"] as? [String: [String: Any]],
+              let required = schema["required"] as? [String] else {
+            throw MCPDispatchError.unknownTool(name)
+        }
+        for key in required where arguments[key] == nil {
+            throw MCPDispatchError.invalidArguments("缺少必填参数 \(key)")
+        }
+        for (key, value) in arguments {
+            guard let spec = properties[key] else {
+                throw MCPDispatchError.invalidArguments("工具收到未声明的参数。")
+            }
+            let invalid = MCPDispatchError.invalidArguments("参数 \(key) 的类型或取值不正确。")
+            switch spec["type"] as? String {
+            case "integer":
+                guard let n = integer(value), n >= (spec["minimum"] as? Int ?? 0),
+                      n <= (spec["maximum"] as? Int ?? Int.max) else { throw invalid }
+            case "boolean":
+                guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { throw invalid }
+            case "string":
+                guard let text = value as? String, !text.isEmpty else { throw invalid }
+                if key != "text", text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { throw invalid }
+                if let choices = spec["enum"] as? [String], !choices.contains(text) { throw invalid }
+                if key == "output_path", text.utf8.contains(0) { throw invalid }
+            case "array":
+                guard let paths = value as? [String], !paths.isEmpty,
+                      paths.allSatisfy({ !$0.utf8.contains(0) && ($0.hasPrefix("/") || $0.hasPrefix("~/")) }) else {
+                    throw invalid
+                }
+            default: throw invalid
+            }
+        }
+    }
+
     public static func parseToolCall(name: String, arguments: [String: Any]) throws -> CLIAction {
+        try validate(name: name, arguments: arguments)
         func stringArg(_ key: String) -> String? {
             arguments[key] as? String
-        }
-        func intArg(_ key: String, default value: Int) -> Int {
-            if let v = arguments[key] as? Int { return v }
-            if let v = arguments[key] as? NSNumber { return v.intValue }
-            return value
         }
         func boolArg(_ key: String, default value: Bool) -> Bool {
             if let v = arguments[key] as? Bool { return v }
@@ -208,27 +247,15 @@ public enum MCPProtocol {
             return .devicesList
         case "deskfuse_clip_categories":
             return .clipCategories
-        case "deskfuse_clip_list":
-            let limit = max(1, min(intArg("limit", default: 20), 100))
-            let explicitPage = arguments["page"] != nil ? max(1, intArg("page", default: 1)) : nil
-            let offset = explicitPage.map { ($0 - 1) * limit } ?? max(0, intArg("offset", default: 0))
-            return .clipList(
-                query: nil,
-                limit: limit,
-                offset: offset,
-                kind: stringArg("category") ?? stringArg("kind"),
-                favoritesOnly: boolArg("favorites", default: false),
-                listID: stringArg("list_id")
-            )
-        case "deskfuse_clip_search":
-            guard let query = stringArg("query"), !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw MCPDispatchError.invalidArguments("缺少必填参数 query")
+        case "deskfuse_clip_list", "deskfuse_clip_search":
+            let limit = integer(arguments["limit"]) ?? 20
+            var offset = integer(arguments["offset"]) ?? 0
+            if let page = integer(arguments["page"]) {
+                guard page - 1 <= maximumOffset / limit else { throw MCPDispatchError.invalidArguments("页码过大。") }
+                offset = (page - 1) * limit
             }
-            let limit = max(1, min(intArg("limit", default: 20), 100))
-            let explicitPage = arguments["page"] != nil ? max(1, intArg("page", default: 1)) : nil
-            let offset = explicitPage.map { ($0 - 1) * limit } ?? max(0, intArg("offset", default: 0))
             return .clipList(
-                query: query,
+                query: stringArg("query"),
                 limit: limit,
                 offset: offset,
                 kind: stringArg("category") ?? stringArg("kind"),

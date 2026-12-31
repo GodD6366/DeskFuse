@@ -244,7 +244,7 @@
             </Grid>
 
             <!-- Dock Horizontal Card Rail -->
-            <Grid Grid.Row="1">
+            <Grid x:Name="DockDropZone" Grid.Row="1" Background="Transparent">
                 <ScrollViewer x:Name="DockRailScroll"
                               HorizontalScrollMode="Auto"
                               HorizontalScrollBarVisibility="Hidden"
@@ -253,6 +253,9 @@
                               Padding="14,4,14,14">
                     <StackPanel x:Name="DockCardsRow" Orientation="Horizontal" Spacing="10" VerticalAlignment="Top" />
                 </ScrollViewer>
+                <Border x:Name="DockDropMarker" Margin="0,4,0,14" VerticalAlignment="Top" CornerRadius="16" BorderThickness="2"
+                        HorizontalAlignment="Left" IsHitTestVisible="False" Visibility="Collapsed"
+                        BorderBrush="{ThemeResource DFAccentBrush}" />
                 <Border x:Name="DockStartHost"
                         Visibility="Collapsed"
                         HorizontalAlignment="Left"

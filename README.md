@@ -63,7 +63,7 @@ python3 interop/build-native-dev-app.py
 open "artifacts/v2-native/DeskFuse Native Dev.app"
 ```
 
-[贡献指南](CONTRIBUTING.md) · [macOS 开发](docs/v2-native/MACOS_DEV_GUIDE.md) · [Windows 构建](native/windows/README.md) · [架构](docs/v2-native/README.md) · [设计规范](DESIGN.md) · [发行](docs/RELEASING.md)
+[贡献指南](CONTRIBUTING.md) · [macOS 开发](docs/v2-native/MACOS_DEV_GUIDE.md) · [Windows 构建](native/windows/README.md) · [iOS 开发版](native/ios/README.md) · [架构](docs/v2-native/README.md) · [设计规范](DESIGN.md) · [发行](docs/RELEASING.md)
 
 ## 许可与致谢
 

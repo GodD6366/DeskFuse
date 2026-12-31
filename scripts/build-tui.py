@@ -171,10 +171,10 @@ class Screen:
     def write(self, text: str) -> None:
         self.out.write(text); self.out.flush()
 
-    def clear(self) -> None:
-        if self.lines:
-            self.write(f"\r\x1b[{self.lines - 1}A\x1b[J" if self.lines > 1 else "\r\x1b[J")
-            self.lines = 0
+    def clear(self, replacement: str = "") -> None:
+        prefix = (f"\r\x1b[{self.lines - 1}A\x1b[J" if self.lines > 1 else "\r\x1b[J" if self.lines else "")
+        self.write(prefix + replacement)
+        self.lines = 0
 
     def draw(self, state: BuildState, started: float, tick: int) -> None:
         cols = shutil.get_terminal_size((100, 24)).columns
@@ -201,15 +201,13 @@ class Screen:
         rows.append("")
         rows.append(f"  {DIM}总进度{RESET} {bar(overall, max(min(cols - 34, 40), 10), tick)} "
                     f"{int(overall * 100):3d}%  {DIM}{done}/{total} 步 · {clock(now - started)}{RESET}")
-        self.clear()
-        self.write("\n".join(fit(row, cols - 1) for row in rows))
+        self.clear("\n".join(fit(row, cols - 1) for row in rows))
         self.lines = len(rows)
 
     def stage_done(self, stage: Stage) -> None:
-        self.clear()
         cols = shutil.get_terminal_size((100, 24)).columns
         elapsed = (stage.finished or 0) - (stage.started or 0)
-        self.write(fit(f"  {GREEN}✓{RESET} {pad(stage.name, self.name_cols)}{DIM}{clock(elapsed)}{RESET}", cols - 1) + "\n")
+        self.clear(fit(f"  {GREEN}✓{RESET} {pad(stage.name, self.name_cols)}{DIM}{clock(elapsed)}{RESET}", cols - 1) + "\n")
 
 
 def run(title: str, command: list[str]) -> int:

@@ -41,6 +41,7 @@ private enum DeskFuseCLI {
       clip export <id> <output-path>        导出图片或文本条目到本地文件
 
       send <path...> --to <device>          发送本地文件/文件夹到可信设备「下载」目录
+      transfer status <transferId>          按传输编号查询对端接收回执
 
       shelf list                            查看文件暂存抽屉
       shelf add <path...>                   添加文件到暂存抽屉
@@ -184,6 +185,11 @@ private enum DeskFuseCLI {
             action = try parseClip(tail)
         case "send":
             action = try parseSend(tail)
+        case "transfer":
+            guard tail.count == 2, tail[0] == "status", UUID(uuidString: tail[1]) != nil else {
+                throw CLIUsageError.message("用法：deskfuse transfer status <transferId>")
+            }
+            action = .transferStatus(id: tail[1])
         case "shelf":
             action = try parseShelf(tail)
         case "share":
@@ -606,6 +612,9 @@ private enum DeskFuseCLI {
             for p in s.paths {
                 print("  - \(p)")
             }
+
+        case .transferStatus(let state):
+            print("[\(state.status)] \(state.message)")
 
         case .shelf(let s):
             if let message = s.message {

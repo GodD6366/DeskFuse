@@ -153,6 +153,7 @@ extension DevicesModel {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(2))
                 guard let self, !self.stopping, !Task.isCancelled else { return }
+                self.gameMonitor?.refresh()
                 // Keep a pre-press generation even after the pointer has rested
                 // on a Finder item. The down callback can run after Finder writes.
                 if self.boundaryMonitor != nil, self.sharesLocalMouse, !self.inputEmergencyPaused,
@@ -217,6 +218,11 @@ extension DevicesModel {
 
     var groupPauseEnabled: Bool { runtime?.preferences.groupPauseEnabled == true }
     var inputEmergencyPaused: Bool { runtime?.preferences.inputEmergencyPaused == true }
+    var inputSharingPaused: Bool { inputEmergencyPaused || (gameActive && connectionBlocks.isEmpty) }
+
+    private func canControlInput(on session: DevicesPeerSession) -> Bool {
+        !inputSharingPaused && inputEnvironment?.peerReceiverPaused.contains(session.id.fingerprint) != true
+    }
 
     func setGroupPauseEnabled(_ enabled: Bool) {
         runtime?.updatePreferences { $0.groupPauseEnabled = enabled }
@@ -317,7 +323,7 @@ extension DevicesModel {
     /// First use on a receiver may have only a controller-supplied layout.
     /// Never reinstate an explicitly removed peer or a peer from a different desk.
     private var handoffPeer: DevicesPeerSession? {
-        guard !stopping, !inputEmergencyPaused, freeHandoffEnabled, sharesLocalKeyboard || sharesLocalMouse, connectionBlocks.isEmpty, !DFDeveloper.enabled,
+        guard !stopping, !inputSharingPaused, freeHandoffEnabled, sharesLocalKeyboard || sharesLocalMouse, connectionBlocks.isEmpty, !DFDeveloper.enabled,
               runtime?.preferences.isFeatureEnabled(.input) == true,
               let env = inputEnvironment, !env.canConfigureLayout, !env.pendingTransition,
               !env.receiverPausedByUser, controlSession == nil, !startingInput, !switchingInput,
@@ -390,6 +396,7 @@ extension DevicesModel {
 
     @discardableResult
     private func takeOverForLocalInput(toward target: DevicesPeerSession? = nil) -> Bool {
+        gameMonitor?.refresh()
         guard let peer = handoffPeer, receiveOwner?.canYieldToLocalInput != false,
               !fileDragSource.isActive, canChangeLocalInput,
               MacInputEnvironment.cached().accessibilityTrusted, MacInputEnvironment.cached().listenAccess
@@ -958,6 +965,7 @@ extension DevicesModel {
                   inputEnvironment?.selectedController == controller else { return false }
             return controller == session.peer.deviceID.fingerprint
         }
+        guard !gameActive else { return false }
         switch state {
         case .activeController, .controlledPaused:
             return false
@@ -975,7 +983,7 @@ extension DevicesModel {
     /// is the active controller and at least one peer has an active input session,
     /// without requiring the user to open the window or switch to InputPage.
     func autoEnableCrossingIfReady() {
-        guard !stopping, !inputEmergencyPaused, connectionBlocks.isEmpty,
+        guard !stopping, !inputSharingPaused, connectionBlocks.isEmpty,
               canConfigureInputLayout, !DFDeveloper.enabled,
               runtime?.preferences.isFeatureEnabled(.input) != false,
               sharesLocalMouse, screenInputAvailable, !screenCrossing,
@@ -990,7 +998,7 @@ extension DevicesModel {
 
     func setScreenCrossing(_ enabled: Bool) {
         if enabled {
-            guard !inputEmergencyPaused, sharesLocalMouse else { return }
+            guard !inputSharingPaused, sharesLocalMouse else { return }
             guard canConfigureInputLayout else {
                 inputError = "键鼠共享尚未就绪，请先检查接收状态和屏幕排布。"
                 return
@@ -1047,6 +1055,7 @@ extension DevicesModel {
     func beginInputControl(session: DevicesPeerSession, entry: InputAnchor? = nil,
                            boundary: ScreenBoundary? = nil, crossing: ScreenLayoutCrossing? = nil,
                            displayID: String? = nil, fileDrag: FileDragSourceCoordinator.Carry? = nil) async {
+        gameMonitor?.refresh()
         var step = "eligibility"
         @MainActor func blocked(_ reason: String) {
             guard let fileDrag else { return }
@@ -1057,9 +1066,9 @@ extension DevicesModel {
             inputError = "暂时无法跨屏，请确认对方已松开按键并允许接收键鼠。"
             return
         }
-        guard !inputEmergencyPaused, sharesLocalMouse || (sharesLocalKeyboard && fileDrag == nil && crossing == nil && boundary == nil) else {
-            blocked(inputEmergencyPaused ? "paused" : "sharing-off")
-            return
+        guard canControlInput(on: session) else { blocked("paused"); return }
+        guard sharesLocalMouse || (sharesLocalKeyboard && fileDrag == nil && crossing == nil && boundary == nil) else {
+            blocked("sharing-off"); return
         }
         let requestedID = crossing?.targetKey.displayID ?? displayID
         if !startingInput, let requestedID {
@@ -1098,7 +1107,7 @@ extension DevicesModel {
             return session.fileDragAvailabilityIssue ?? drag.invalidReason(forwardsFn: session.inputAppleFnAvailable)
         }
         @MainActor func canStartCapture() -> Bool {
-            guard !stopping, operation == inputGeneration, !Task.isCancelled, !inputEmergencyPaused else {
+            guard !stopping, operation == inputGeneration, !Task.isCancelled, canControlInput(on: session) else {
                 blocked("interrupted"); return false
             }
             guard canConfigureInputLayout, connectionBlocks.isEmpty, controlSession == nil, receiveOwner == nil else {
@@ -1270,7 +1279,7 @@ extension DevicesModel {
 
     func switchInputControl(to target: DevicesPeerSession, entry: InputAnchor?,
                             crossing: ScreenLayoutCrossing? = nil, displayID: String? = nil) async {
-        guard let old = controlSession, old !== target else { return }
+        guard canControlInput(on: target), let old = controlSession, old !== target else { return }
         guard receiveOwner == nil else {
             inputError = "本机正在接收键鼠，无法切换控制。"; return
         }
@@ -1313,6 +1322,7 @@ extension DevicesModel {
         }
         await capture?.close()
         let releasedAt = NativePairingClock.milliseconds
+        guard operation == inputGeneration else { return }
         guard inputStackOwner == .control(old.id) else {
             controlSession = nil
             inputError = "本机输入锁的归属已变化，已停在本机。"
@@ -1613,6 +1623,8 @@ extension DevicesModel {
     private func beginBoundaryCrossing(to session: DevicesPeerSession, dragPress: UInt32?,
                                        draggedEvent: Bool, entry: InputAnchor, crossing: ScreenLayoutCrossing? = nil,
                                        boundary: ScreenBoundary? = nil, displayID: String? = nil, permitPointer: () -> Bool) async {
+        gameMonitor?.refresh()
+        guard canControlInput(on: session) else { return }
         var carry: FileDragSourceCoordinator.Carry?
         defer { carry?.dismissProbe() }
         let landing: InputAnchor

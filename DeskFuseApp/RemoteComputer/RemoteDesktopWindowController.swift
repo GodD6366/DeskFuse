@@ -16,7 +16,7 @@ final class RemoteDesktopNSWindow: NSWindow {
 }
 
 @MainActor
-final class RemoteDesktopWindowModel: ObservableObject {
+final class RemoteDesktopWindowModel: ObservableObject, RemoteResolutionModel {
     @Published var peerName: String
     @Published var displayName: String
     @Published var activeDisplayID: UInt32
@@ -63,7 +63,7 @@ final class RemoteDesktopWindowModel: ObservableObject {
     @Published var resolutionHiDPI: Bool {
         didSet { UserDefaults.standard.set(resolutionHiDPI, forKey: Self.resolutionHiDPIDefaultsKey) }
     }
-    @Published var quality: RemoteQualityPreset = .ultra
+    @Published var manualQuality: RemoteQualityPreset?
     @Published var supports4K = false
     @Published var stats = RemoteStreamStats()
     @Published var rttMilliseconds: UInt64?
@@ -141,10 +141,10 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
     private var rttTask: Task<Void, Never>?
     private let initialWindowFrame: NSRect
     private var hasPresentedInitialFrame = false
-    private var hasSyncedInitialSurface = false
+    private var surfaceSize: CGSize?
     private var isSyncingWindowFrame = false
     private var userHasResized = false
-    private var pendingAspectSnap = true
+    private var pendingAspectSnap = false
     private var streamPaused = false
     private var closed = false
 
@@ -272,7 +272,6 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
 
     func reconnect() {
         model.supports4K = false
-        if model.quality == .uhd { model.quality = .ultra }
         model.failureMessage = nil
         model.isConnecting = true
         model.isStreaming = false
@@ -302,9 +301,8 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
                 self.computerSession?.switchDisplay(sessionID: self.sessionID, displayID: displayID)
             },
             onSelectQuality: { [weak self] preset in
-                guard let self else { return }
-                self.model.quality = preset
-                self.computerSession?.updateQuality(sessionID: self.sessionID, quality: preset)
+                guard let self, let quality = self.model.selectQuality(preset) else { return }
+                self.computerSession?.updateQuality(sessionID: self.sessionID, quality: quality)
             },
             onSelectResolution: { [weak self] preset, dynamic in
                 self?.selectResolution(preset, dynamic: dynamic)
@@ -419,7 +417,9 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
         let callbacks = RemoteViewerCallbacks(
             onSurface: { [weak self] meta in
                 guard let self else { return }
-                self.model.supports4K = meta.supports4K == true
+                if let quality = self.model.updateResolutionSupport(meta.supports4K == true) {
+                    self.computerSession?.updateQuality(sessionID: self.sessionID, quality: quality)
+                }
                 self.model.displayName = meta.title
                 self.model.inputPermitted = meta.inputPermitted
                 self.model.isVirtualDisplay = meta.isVirtualDisplay
@@ -433,9 +433,12 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
                 }
                 self.window?.title = "\(self.model.peerName) — \(meta.title)"
 
-                let firstSurface = !self.hasSyncedInitialSurface
-                self.hasSyncedInitialSurface = true
-                if self.pendingAspectSnap || !self.userHasResized {
+                let firstSurface = self.surfaceSize == nil
+                let logicalSize = CGSize(width: meta.logicalWidth, height: meta.logicalHeight)
+                let sizeChanged = self.surfaceSize != logicalSize
+                self.surfaceSize = logicalSize
+                // 只改变编码分辨率时，保留当前窗口的大小和位置。
+                if sizeChanged && (self.pendingAspectSnap || !self.userHasResized) {
                     self.pendingAspectSnap = false
                     self.syncWindowAspectToRemoteSurface(
                         logicalWidth: meta.logicalWidth,
@@ -488,14 +491,14 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
                 width: Int(contentSize.width.rounded()),
                 height: Int(contentSize.height.rounded()),
                 scaleFactor: scale,
-                quality: model.quality,
+                quality: model.effectiveQuality,
                 callbacks: callbacks
             )
         } else {
             computerSession.startDesktopSession(
                 sessionID: sessionID,
                 displayID: activeDisplayID,
-                quality: model.quality,
+                quality: model.effectiveQuality,
                 callbacks: callbacks
             )
         }
@@ -534,7 +537,7 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
             remoteLogicalSize: CGSize(width: logicalWidth, height: logicalHeight),
             clientScreenFrame: screenFrame,
             clientVisibleFrame: visible,
-            isVirtual: isVirtualSession,
+            isVirtual: isVirtualSession && model.dynamicResolutionEnabled,
             titlebarHeight: titlebarH
         )
         if abs(window.frame.width - targetFrame.width) <= 2 && abs(window.frame.height - targetFrame.height) <= 2 {
@@ -588,7 +591,7 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
     }
 
     private func scheduleDebouncedDynamicResolution(delayMilliseconds: Int = 240) {
-        guard !closed, model.dynamicResolutionEnabled, (isVirtualSession || hasSyncedInitialSurface) else { return }
+        guard !closed, model.dynamicResolutionEnabled, (isVirtualSession || surfaceSize != nil) else { return }
         resizeDebounceTask?.cancel()
         resizeDebounceTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .milliseconds(delayMilliseconds)) } catch { return }
@@ -622,6 +625,7 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
 
     func windowWillStartLiveResize(_ notification: Notification) {
         userHasResized = true
+        pendingAspectSnap = false
         resizeDebounceTask?.cancel()
         resizeDebounceTask = nil
     }
@@ -691,7 +695,7 @@ struct RemoteDesktopOverlayView: View {
     @ObservedObject var model: RemoteDesktopWindowModel
     let canvas: RemoteVideoCanvasView
     let onSwitchDisplay: (UInt32) -> Void
-    let onSelectQuality: (RemoteQualityPreset) -> Void
+    let onSelectQuality: (RemoteQualityPreset?) -> Void
     let onSelectResolution: (RemoteResolutionPreset?, Bool) -> Void
     let onToggleHiDPI: (Bool) -> Void
     let onRefreshKeyFrame: () -> Void
@@ -1005,19 +1009,7 @@ struct RemoteDesktopOverlayView: View {
         }
         menu.addItem(.separator())
         let stream = menu.desktopSubmenu("分辨率", icon: "aspectratio")
-        let pixels = canvas.videoSize
-        if pixels.width > 0 && pixels.height > 0 {
-            stream.addItem(withTitle: "当前  \(Int(pixels.width)) × \(Int(pixels.height))",
-                           action: nil, keyEquivalent: "").isEnabled = false
-            stream.addItem(.separator())
-        }
-        for preset in RemoteQualityPreset.allCases {
-            let available = preset != .uhd || model.supports4K
-            stream.desktopAction(preset.title, checked: model.quality == preset, enabled: available) {
-                guard preset != .uhd || model.supports4K else { return }
-                onSelectQuality(preset)
-            }
-        }
+        stream.addResolutionOptions(model: model, pixels: canvas.videoSize, select: onSelectQuality)
         if !model.isWindowsHost {
             stream.addItem(.separator())
             let resolution = stream.desktopSubmenu("被控端显示设置", icon: "display")
@@ -1095,38 +1087,6 @@ struct RemoteDesktopOverlayView: View {
             in: Capsule()
         )
         .contentShape(Capsule())
-    }
-}
-
-@MainActor
-private final class DesktopMenuAction: NSObject {
-    let run: () -> Void
-    init(_ run: @escaping () -> Void) { self.run = run }
-    @objc func invoke(_ sender: NSMenuItem) { run() }
-}
-
-@MainActor
-private extension NSMenu {
-    @discardableResult
-    func desktopAction(_ title: String, icon: String? = nil, checked: Bool = false, enabled: Bool = true,
-                       action: @escaping () -> Void) -> NSMenuItem {
-        let handler = DesktopMenuAction(action)
-        let item = addItem(withTitle: title, action: #selector(DesktopMenuAction.invoke(_:)), keyEquivalent: "")
-        item.target = handler
-        item.representedObject = handler
-        item.state = checked ? .on : .off
-        item.isEnabled = enabled
-        if let icon { item.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil) }
-        return item
-    }
-
-    func desktopSubmenu(_ title: String, icon: String) -> NSMenu {
-        let child = NSMenu(title: title)
-        child.autoenablesItems = false
-        let item = addItem(withTitle: title, action: nil, keyEquivalent: "")
-        item.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
-        item.submenu = child
-        return child
     }
 }
 

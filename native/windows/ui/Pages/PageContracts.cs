@@ -13,12 +13,6 @@ public enum NavPage
     Files,
     Devices,
     Settings,
-}
-
-public enum SettingsTab
-{
-    General,
-    Permissions,
     About,
 }
 
@@ -34,7 +28,6 @@ public interface IAppShell
     void SetFileShelfEnabled(bool enabled);
     bool PasteAsFileEnabled { get; }
     void SetPasteAsFileEnabled(bool enabled);
-    void NavigateSettings(SettingsTab tab);
     void ShowSupportLinks(FrameworkElement anchor);
     void ShowToast(string message);
     uint HistoryDays { get; }

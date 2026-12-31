@@ -40,19 +40,8 @@ public sealed partial class MainWindow
             PageMenu.Items.Add(MenuAction(name, () => Navigate(page)));
 
         PageMenu.Items.Add(new MenuFlyoutSeparator());
-        foreach (var tab in Enum.GetValues<SettingsTab>())
-        {
-            var title = SettingsPage.TabTitle(tab);
-            var button = new Button
-            {
-                Style = DFTheme.Style("DFNavItemButton"), Tag = tab, Height = 29,
-                Padding = new Thickness(14, 0, 10, 0), CornerRadius = new CornerRadius(7),
-                FontSize = 13, Content = title, HorizontalContentAlignment = HorizontalAlignment.Left,
-            };
-            button.Click += (_, _) => NavigateSettings(tab);
-            SettingsNavigation.Children.Add(button);
-            PageMenu.Items.Add(MenuAction("设置 · " + title, () => NavigateSettings(tab)));
-        }
+        PageMenu.Items.Add(MenuAction("设置", () => Navigate(NavPage.Settings)));
+        PageMenu.Items.Add(MenuAction("关于 DeskFuse", () => Navigate(NavPage.About)));
     }
 
     private void ThemeToggle_Click(object sender, RoutedEventArgs e)
@@ -69,7 +58,7 @@ public sealed partial class MainWindow
 
     private void Feedback_Click(object sender, RoutedEventArgs e) => DeskFuseSupport.OpenFeedback(this);
 
-    private void ExportLogs_Click(object sender, RoutedEventArgs e) => ((SettingsPage)_pages[NavPage.Settings]).ExportLogs(RootGrid.XamlRoot);
+    private void ExportLogs_Click(object sender, RoutedEventArgs e) => ((SettingsPage)_pages[NavPage.About]).ExportLogs(RootGrid.XamlRoot);
 
     private void CopyDiagnostics_Click(object sender, RoutedEventArgs e) => CopyEnvironment();
 
@@ -94,7 +83,7 @@ public sealed partial class MainWindow
         var menu = new MenuFlyout();
         menu.Items.Add(MenuAction("快捷键与使用说明", ShowShortcutHelp));
         menu.Items.Add(MenuAction("反馈问题…", () => DeskFuseSupport.OpenFeedback(this)));
-        menu.Items.Add(MenuAction("导出诊断日志…", () => ((SettingsPage)_pages[NavPage.Settings]).ExportLogs(RootGrid.XamlRoot)));
+        menu.Items.Add(MenuAction("导出诊断日志…", () => ((SettingsPage)_pages[NavPage.About]).ExportLogs(RootGrid.XamlRoot)));
         menu.Items.Add(MenuAction("复制版本与环境信息", CopyEnvironment));
         menu.Items.Add(new MenuFlyoutSeparator());
         menu.Items.Add(MenuAction("官方网站", () => DeskFuseSupport.Open(this, "https://deskfuse.godd.cc")));
@@ -130,8 +119,8 @@ public sealed partial class MainWindow
         if (ShortcutUnavailable)
             menu.Items.Add(MenuAction("快捷键不可用 · 重新设置", NavigateClipboardSettings));
         if (_updateSnapshot.Phase == WindowsUpdatePhase.Failed)
-            menu.Items.Add(MenuAction("更新失败 · 查看详情", () => NavigateSettings(SettingsTab.About)));
-        menu.Items.Add(MenuAction("检查共享权限", () => NavigateSettings(SettingsTab.Permissions)));
+            menu.Items.Add(MenuAction("更新失败 · 查看详情", () => Navigate(NavPage.About)));
+        menu.Items.Add(MenuAction("检查共享权限", NavigatePermissions));
         menu.ShowAt(HealthButton);
     }
 }

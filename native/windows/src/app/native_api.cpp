@@ -282,6 +282,7 @@ DFW_API char* dfw_get_state_json(DfwHandle* handle) {
         root["inputAllowed"] = Json(s.inputAllowed);
         root["canControl"] = Json(s.canControl);
         root["controlling"] = Json(s.controlling);
+        root["gameActive"] = Json(s.gameActive);
         root["controlledByMac"] = Json(s.controlledByMac);
         root["inputRoleState"] = Json(roleStateName(s.inputRoleState));
         root["inputControllerName"] = Json(s.inputControllerName);
@@ -1097,6 +1098,14 @@ DFW_API void dfw_copy_history_item_with_result(DfwHandle* handle, const char* it
         .kind = EngineCommand::Kind::copyHistoryItem,
         .itemId = item_id,
         .clipboardCopyResult = completion,
+    });
+}
+
+DFW_API void dfw_mark_history_item_used(DfwHandle* handle, const char* item_id) {
+    if (!handle || !handle->engine || !item_id) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::markHistoryItemUsed,
+        .itemId = item_id,
     });
 }
 

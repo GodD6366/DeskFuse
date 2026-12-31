@@ -77,8 +77,7 @@ class ClipboardHistoryStore {
     void setSyncActorId(std::string actorId);
     void load();
 
-    // Records a clipboard snapshot (local or remote). Deduplicates by content hash
-    // by updating timestamp and bumping to top. Returns item id if recorded.
+    // Prefer a saved card with the same full text across formatting variants.
     std::optional<std::string> record(const std::map<std::string, Bytes>& formats,
                                       const std::string& source, bool isRemote,
                                       std::uint64_t nowEpochMs,
@@ -87,6 +86,7 @@ class ClipboardHistoryStore {
 
     std::optional<std::map<std::string, Bytes>> loadFormats(const std::string& itemId) const;
     std::string loadText(const std::string& itemId) const;
+    void markListedItemUsed(const std::string& itemId, std::uint64_t nowEpochMs);
 
     bool toggleFavorite(const std::string& itemId, std::uint64_t nowEpochMs = 0);
     bool deleteItem(const std::string& itemId, std::uint64_t nowEpochMs = 0,
@@ -144,6 +144,7 @@ class ClipboardHistoryStore {
     struct BlobMeta {
         std::uint64_t byteCount = 0;
         std::string sha256Hex;
+        bool mergeableText = false;
     };
 
     std::filesystem::path historyDir() const;
@@ -162,7 +163,13 @@ class ClipboardHistoryStore {
     bool save(const ClipboardHistoryItem* changed = nullptr, std::span<const std::string> evicted = {},
               const CollectionChanges* changes = nullptr);
     void restoreCommittedState();
-    std::map<std::string, const ClipboardHistoryItem*> textPairs() const;
+    bool bumpHistoryItem(std::vector<ClipboardHistoryItem>::iterator item, std::uint64_t nowEpochMs);
+    // The first row supplies the visible card ID. All original formats stay on disk.
+    using CardRows = std::vector<std::size_t>;
+    std::optional<BlobMeta> textBody(const ClipboardHistoryItem& item) const;
+    const std::vector<CardRows>& historyCards() const;
+    CardRows cardRows(const std::string& itemId) const;
+    bool saveCardChanges(const CardRows& rows);
     std::size_t eraseItems(const std::set<std::string>& targets, bool includeProtected,
                            std::uint64_t nowEpochMs, std::string_view currentHistoryId);
     void retireItemBlobs(const ClipboardHistoryItem& item);
@@ -212,6 +219,8 @@ class ClipboardHistoryStore {
     std::uint64_t cachedDigestCollectionRevision_ = UINT64_MAX;
     mutable std::vector<CollectionBlobTarget> cachedMissingBlobs_;
     mutable std::uint64_t cachedMissingBlobsRevision_ = UINT64_MAX;
+    mutable std::vector<CardRows> cachedCards_;
+    mutable std::uint64_t cachedCardsRevision_ = UINT64_MAX;
     mutable std::map<std::string, BlobMeta> blobMetaCache_;
 };
 

@@ -13,6 +13,7 @@ struct AIIntegrationPageView: View {
     @State private var timelineExpanded = false
     @State private var confirmingKeyReset = false
     @State private var confirmingTimelineClear = false
+    @State private var showSetup = false
 
     private enum TimelineFilter: String, CaseIterable {
         case all = "全部"
@@ -74,12 +75,21 @@ struct AIIntegrationPageView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DFSpace.xl) {
-                mcpSection
-                skillsSection
-                DisclosureGroup {
-                    capabilitiesCard.padding(.top, DFSpace.s)
+                VStack(alignment: .leading, spacing: DFSpace.m) {
+                    sectionTitle("可用能力")
+                    capabilitiesCard
+                }
+                DisclosureGroup(isExpanded: $showSetup) {
+                    VStack(alignment: .leading, spacing: DFSpace.xl) {
+                        mcpSection
+                        skillsSection
+                    }
+                    .padding(.top, DFSpace.m)
                 } label: {
-                    sectionTitle("查看可用能力")
+                    HStack(spacing: DFSpace.s) {
+                        sectionTitle("接入设置")
+                        DFStatusPill(text: "MCP \(MCPProtocol.protocolVersion) · \(serviceStatus)", tone: serviceTone)
+                    }
                 }
                 timelineSection
             }
@@ -94,7 +104,7 @@ struct AIIntegrationPageView: View {
             Button("重置", role: .destructive) { model.regenerateAPIKey() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("原密钥将失效。请重新复制配置并更新已接入的客户端。")
+            Text("原密钥和本次选区授权将失效，本机 AI 传输回执会清除。请重新复制配置并更新已接入的客户端。")
         }
         .alert("清空全部调用记录？", isPresented: $confirmingTimelineClear) {
             Button("清空全部", role: .destructive) {
@@ -109,7 +119,9 @@ struct AIIntegrationPageView: View {
         .onChange(of: timelineFilter) { _, _ in timelineExpanded = false }
         .onAppear {
             model.refreshStatus()
+            if !model.enabled || model.serviceError != nil { showSetup = true }
         }
+        .onChange(of: model.serviceError) { _, error in if error != nil { showSetup = true } }
         .onDisappear {
             feedbackTask?.cancel()
             feedbackTask = nil
@@ -261,10 +273,7 @@ struct AIIntegrationPageView: View {
 
     private var mcpSection: some View {
         VStack(alignment: .leading, spacing: DFSpace.m) {
-            HStack(spacing: DFSpace.s) {
-                sectionTitle("本地服务")
-                DFStatusPill(text: serviceStatus, tone: serviceTone)
-            }
+            sectionTitle("本地服务")
             if let error = model.serviceError {
                 DFNotice(tone: .warning, title: "本地服务启动失败", message: error,
                          actionTitle: "重试", action: { model.setServiceEnabled(true, persist: false) })
@@ -308,7 +317,7 @@ struct AIIntegrationPageView: View {
                     .disabled(!runtime.preferencesLoaded)
                 }
 
-                Text("开启后，MCP 客户端和 deskfuse CLI 可通过本机 HTTP 服务调用 DeskFuse。")
+                Text("开启后，MCP 客户端和 deskfuse CLI 可通过本机 HTTP 服务调用 DeskFuse。第三方客户端可能将内容发送给模型服务商。")
                     .font(DFType.detail)
                     .dfSecondaryText()
                     .fixedSize(horizontal: false, vertical: true)
@@ -347,7 +356,7 @@ struct AIIntegrationPageView: View {
                     .font(DFType.title)
                     .foregroundStyle(.primary)
 
-                Text("可复制 Claude Code、Codex 或通用配置。配置内含 API Key，可调用已开放的功能，请仅粘贴到可信客户端。")
+                Text("配置含全权限密钥，可读取历史和发送文件。请仅粘贴到可信客户端的设置中。只分享选中内容时请用「用 AI 整理」。")
                     .font(DFType.detail)
                     .dfSecondaryText()
                     .fixedSize(horizontal: false, vertical: true)
@@ -439,6 +448,8 @@ struct AIIntegrationPageView: View {
                     .buttonStyle(.df(.secondary, compact: true))
                 }
             }
+
+            AISelectionBanner(store: model.selectionStore)
 
             VStack(alignment: .leading, spacing: 0) {
                 if records.isEmpty {
@@ -611,6 +622,31 @@ struct AIIntegrationPageView: View {
             if copiedFeedback == target {
                 copiedFeedback = nil
             }
+        }
+    }
+}
+
+private struct AISelectionBanner: View {
+    @ObservedObject var store: AISelectionStore
+
+    var body: some View {
+        if store.active {
+            HStack(spacing: DFSpace.m) {
+                DFIcon(.doc, size: 16).foregroundStyle(DFPalette.accent)
+                if let deadline = store.deadline {
+                    Text("等待客户端写回 · 授权至 \(deadline.formatted(date: .omitted, time: .standard))")
+                        .font(DFType.bodyMedium)
+                    Spacer()
+                    Button("撤销授权") { store.revokeAll() }.buttonStyle(.df(.plain, compact: true))
+                    Button("查看任务") { store.present() }.buttonStyle(.df(.primary, compact: true))
+                } else {
+                    Text("本机有一份 AI 草稿，可继续编辑。").font(DFType.bodyMedium)
+                    Spacer()
+                    Button("查看草稿") { store.present() }.buttonStyle(.df(.primary, compact: true))
+                }
+            }
+            .padding(DFMetrics.cardPadding)
+            .dfCard()
         }
     }
 }

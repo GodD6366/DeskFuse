@@ -84,7 +84,7 @@ final class FileShelfController: NSObject, NSWindowDelegate {
 
     func start(runtime: AppRuntime) {
         boundRuntime = runtime
-        guard runtime.preferences.fileShelfAvailable, monitor == nil else { return }
+        guard runtime.preferences.fileShelfAvailable, runtime.devices?.gameActive != true, monitor == nil else { return }
         monitor = FileShelfShakeMonitor(ignore: { [weak self] window in
             guard let self, let window else { return false }
             return self.panels.contains { $0 === window }
@@ -114,7 +114,7 @@ final class FileShelfController: NSObject, NSWindowDelegate {
     }
 
     func toggle(runtime: AppRuntime) {
-        guard runtime.preferences.fileShelfAvailable else { return }
+        guard runtime.preferences.fileShelfAvailable, runtime.devices?.gameActive != true else { return }
         if !panels.isEmpty { close(); return }
         let anchor = pointerAnchor()
         present(runtime: runtime, anchor: anchor)
@@ -122,7 +122,7 @@ final class FileShelfController: NSObject, NSWindowDelegate {
     }
 
     func show(runtime: AppRuntime, anchor: ShelfAnchor? = nil) {
-        guard runtime.preferences.fileShelfAvailable else { return }
+        guard runtime.preferences.fileShelfAvailable, runtime.devices?.gameActive != true else { return }
         present(runtime: runtime, anchor: anchor ?? currentAnchor)
     }
 
@@ -337,6 +337,17 @@ final class FileShelfController: NSObject, NSWindowDelegate {
         if let selectedURL, !shelf.urls.contains(selectedURL) { select(shelf.urls.last) }
     }
     func clear() { remove(shelf.urls) }
+
+    /// Keep the CLI result bound to exactly the batch passed to the transfer connection.
+    func sendCLI(to session: DevicesPeerSession, store: AITransferStore) async throws -> CLISendResult {
+        guard !sending else { throw TransferError.inUse }
+        sending = true; message = nil
+        defer { sending = false }
+        let urls = await shelf.refreshEntries().filter(\.isAvailable).map(\.url)
+        try Task.checkCancellation()
+        guard !urls.isEmpty else { throw NativeFileShelf.SendError.noAvailableFiles }
+        return try await store.sendCLI(urls: urls, target: session)
+    }
 
     func send(to session: DevicesPeerSession) async {
         guard !sending else { return }

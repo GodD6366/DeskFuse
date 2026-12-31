@@ -32,6 +32,7 @@ public enum DFIconKind
     Sun,
     Moon,
     HelpCircle,
+    Info,
     Plus,
     Trash,
     RefreshCw,
@@ -155,6 +156,11 @@ public static class DFIcons
         {
             "M 12,22 A 10,10 0 1 0 12,2 A 10,10 0 1 0 12,22 Z",
             "M 9.09,9 A 3,3 0 0 1 14.92,10 C 14.92,12 12,13 12,13 M 12,17 H 12.01",
+        },
+        [DFIconKind.Info] = new[]
+        {
+            "M 12,22 A 10,10 0 1 0 12,2 A 10,10 0 1 0 12,22 Z",
+            "M 12,11 V 16 M 12,7.5 H 12.01",
         },
         [DFIconKind.Plus] = new[] { "M 12,5 V 19 M 5,12 H 19" },
         [DFIconKind.Trash] = new[]

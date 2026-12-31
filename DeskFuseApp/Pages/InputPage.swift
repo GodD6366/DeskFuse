@@ -22,6 +22,10 @@ struct InputPageView: View {
                     actionTitle: "恢复本机共享", action: { model.resumeInputLocally() }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if model.gameActive {
+                DFEmptyState(icon: .keyboard, title: "游戏期间已暂停键鼠共享",
+                             message: "切出或退出游戏后，将按原设置自动恢复。")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if model.showsInputLayout {
                 layoutView
             } else {
@@ -1866,7 +1870,7 @@ private struct InputMissingPermissionBanner: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("需要开启系统权限：\(missingList)")
                             .font(DFType.bodyMedium)
-                        Text("允许后即可跨屏共享键鼠，完整状态可在「设置 → 权限」查看。")
+                        Text("允许后即可跨屏共享键鼠，可在「设置 → 常规」查看全部权限。")
                             .font(DFType.caption)
                             .dfSecondaryText()
                     }

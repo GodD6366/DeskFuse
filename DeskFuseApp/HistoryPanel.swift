@@ -79,6 +79,7 @@ final class HistoryPanelModel: ObservableObject {
     var onQuickPreviewPaste: ((UUID) -> Void)?
     var hostWindowProvider: (() -> NSWindow?)?
     let previewAnchor = HistoryPanelQuickLookAnchor()
+    let dockReorder = HistoryDockReorder()
 
     private var dockCardAnchors: [UUID: WeakNSViewBox] = [:]
     private var dockHoverMachine = DockHoverPreviewStateMachine<UUID>()
@@ -104,7 +105,7 @@ final class HistoryPanelModel: ObservableObject {
     private var lastPanelEndedAt: Date?
     private var released = false
 
-    private static let idleResetInterval: TimeInterval = 10 * 60
+    private static let idleResetInterval: TimeInterval = 60
 
     private var currentSearch: HistoryPagination.Query {
         HistoryPagination.Query(
@@ -116,10 +117,25 @@ final class HistoryPanelModel: ObservableObject {
     }
 
     func reorder(_ source: UUID, _ target: UUID, _ after: Bool) -> Bool {
-        guard loadedSearch == currentSearch, loadedRevision == runtime.historyRevision else { return false }
+        guard loadedSearch == currentSearch, isDockMode || loadedRevision == runtime.historyRevision else { return false }
         return runtime.moveHistoryEntry(source, relativeTo: target, after: after, rows: rows, listID: listID) { [weak self] in
+            self?.reload(immediate: true)
             self?.error = "未能保存剪贴板顺序，请刷新后重试。"
         }
+    }
+
+    func finishDockReorder(_ event: NSEvent? = nil) {
+        guard dockReorder.isTracking else { return }
+        guard let move = dockReorder.finish(event, rows: rows), move.source != move.destination,
+              reorder(rows[move.source].id, rows[move.destination].id, move.source < move.destination) else {
+            if loadedRevision != runtime.historyRevision { reload(immediate: true) }
+            return
+        }
+        var reordered = rows
+        let source = reordered.remove(at: move.source)
+        reordered.insert(source, at: move.destination)
+        rows = reordered
+        selection = source.id
     }
 
     var nextPage: HistoryPagination.Request? {
@@ -137,7 +153,11 @@ final class HistoryPanelModel: ObservableObject {
         runtime.$historyRevision
             .receive(on: RunLoop.main)
             .dropFirst()
-            .sink { [weak self] _ in self?.reload(immediate: true) }
+            .sink { [weak self] _ in
+                // Keep the grabbed card in place until release. A saved move publishes its own revision.
+                guard let self, self.lastPanelEndedAt == nil, !self.dockReorder.isTracking else { return }
+                self.reload(immediate: true)
+            }
             .store(in: &cancellables)
         runtime.$workflowReady
             .receive(on: RunLoop.main)
@@ -173,9 +193,12 @@ final class HistoryPanelModel: ObservableObject {
         pendingMoves.removeAll()
         scrollRequestID = nil
         // Reuse the scroll views and loaded pages for a quick reopen.
-        if now.timeIntervalSince(lastPanelEndedAt ?? .distantPast) >= Self.idleResetInterval {
+        if let lastPanelEndedAt, now.timeIntervalSince(lastPanelEndedAt) >= Self.idleResetInterval {
             loadedSearch = nil
             loadedPages = 0
+            rows = []
+            totalCount = 0
+            dockScrolledFromStart = false
             selection = nil
             explicitBatchMode = false
             batch = OrderedHistorySelection()
@@ -195,7 +218,6 @@ final class HistoryPanelModel: ObservableObject {
         dismissBubblePreview()
         HistoryPanelQuickPreviewController.shared.close()
         commandHeld = NSEvent.modifierFlags.contains(.command)
-        dockScrolledFromStart = false
         reloadWorkflows()
         reload(immediate: true)
         dockRevealed = true
@@ -237,9 +259,7 @@ final class HistoryPanelModel: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
             do {
-                let detail = try? await session.detail(entry.id)
-                let text = detail?.recognized?.text ?? entry.recognizedPreview ?? ""
-                guard !text.isEmpty else {
+                guard let text = try await session.recognizedText(entry.id)?.text, !text.isEmpty else {
                     self.showStatus("没有识别到可复制的图片文字。", error: true)
                     return
                 }
@@ -326,7 +346,10 @@ final class HistoryPanelModel: ObservableObject {
         let filters = currentSearch
         let revision = runtime.historyRevision
         let sameSearch = filters == loadedSearch
-        if !sameSearch { batch = OrderedHistorySelection() }
+        if !sameSearch {
+            dockReorder.cancel()
+            batch = OrderedHistorySelection()
+        }
         let requestGeneration = sameSearch && search.actionable != nil ? search.beginRefreshing() : search.begin()
         pagination.reset()
         let pages = sameSearch ? max(1, loadedPages) : 1
@@ -384,6 +407,7 @@ final class HistoryPanelModel: ObservableObject {
                 try Task.checkCancellation()
                 guard self.search.current == requestGeneration, filters == self.currentSearch,
                       revision == self.runtime.historyRevision else { return }
+                if sameSearch, self.dockReorder.isTracking, self.loadedRevision != revision { return }
                 self.localDeviceFingerprint = resolvedLocal
                 self.lists = loadedLists
                 if let activeListID, !loadedLists.contains(where: { $0.id == activeListID }) {
@@ -398,6 +422,16 @@ final class HistoryPanelModel: ObservableObject {
                 self.pagination.publish(nextOffset: nextOffset, generation: requestGeneration)
                 var unique = Set<UUID>()
                 found = found.filter { unique.insert($0.id).inserted }
+                // Follow a newly recalled card in All, without interrupting a
+                // search, a batch selection, or an ordinary manual reorder.
+                if sameSearch, filters == HistoryPagination.Query(text: "", favorites: false), !self.batchMode,
+                   self.previewingID == nil, !HistoryPanelQuickPreviewController.shared.isVisible,
+                   let first = found.first, first.isCollectionProtected, !self.rows.isEmpty,
+                   self.rows.allSatisfy({ $0.lastUsedMilliseconds < first.lastUsedMilliseconds }) {
+                    self.dismissDockHoverPreview(suppressPointer: true)
+                    self.selection = first.id
+                    self.scrollRequestID = first.id
+                }
                 self.rows = found
                 self.batch.retain(Set(found.map(\.id)))
                 self.totalCount = resolvedTotal ?? found.count
@@ -716,7 +750,7 @@ final class HistoryPanelModel: ObservableObject {
     }
 
     private var canTriggerDockHoverPreview: Bool {
-        guard isDockMode else { return false }
+        guard isDockMode, NSEvent.pressedMouseButtons & 1 == 0 else { return false }
         guard !HistoryPanelMenuSession.isTracking else { return false }
         guard !HistoryPanelQuickPreviewController.shared.isVisible else { return false }
         guard !HistoryPanelInputPromptController.shared.isVisible else { return false }
@@ -1069,7 +1103,7 @@ final class HistoryPanelModel: ObservableObject {
     func finishCopy() { copying = false }
 
     func resetTransientState() {
-        explicitBatchMode = false
+        dockReorder.cancel()
         batch.endRange()
         pendingMoves.removeAll()
         search.begin()
@@ -1088,7 +1122,6 @@ final class HistoryPanelModel: ObservableObject {
         commandHeld = false
         copying = false
         dockRevealed = false
-        dockScrolledFromStart = false
         if lastPanelEndedAt == nil { lastPanelEndedAt = Date() }
     }
 
@@ -1190,6 +1223,7 @@ struct HistoryPanelView: View {
 
     private var panelDeleteMessage: String {
         guard let entry = model.pendingDeleteEntry else { return "删除后无法恢复。" }
+        if entry.hasFoldedText { return "同一正文的所有格式、标题、收藏和列表归属都会一起删除，且无法恢复。" }
         let listNames = entry.listIDs.compactMap { id in model.lists.first(where: { $0.id == id })?.name }
         switch (entry.favorite, !entry.listIDs.isEmpty) {
         case (true, true):
@@ -1396,6 +1430,7 @@ struct HistoryPanelView: View {
             .onChange(of: model.scrollRequestID) { _, id in
                 guard let id, !model.isDockMode else { return }
                 proxy.scrollTo(id)
+                model.scrollRequestID = nil
             }
             .onChange(of: columnStartRequest) { _, _ in
                 proxy.scrollTo("history-start", anchor: .top)
@@ -1421,6 +1456,11 @@ struct HistoryPanelView: View {
 
     private var pasteActions: some View {
         HStack(spacing: DFSpace.s) {
+            if model.batchMode {
+                Button("用 AI 整理") { prepareAI(model.batch.ids) }
+                    .buttonStyle(.df(.secondary, compact: true))
+                    .disabled(model.copying || model.batch.ids.isEmpty)
+            }
             Button(model.batchMode ? "取消" : "多选") {
                 searchFocused = false
                 model.toggleBatchMode()
@@ -1508,13 +1548,13 @@ struct HistoryPanelView: View {
 
     private var dockRail: some View {
         ScrollViewReader { proxy in
-            Group {
+            GeometryReader { viewport in
                 if model.rows.isEmpty {
                     emptyState
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView(.horizontal) {
-                        LazyHStack(alignment: .top, spacing: 10) {
+                        LazyHStack(alignment: .top, spacing: DockRail.spacing) {
                             ForEach(Array(model.rows.enumerated()), id: \.element.id) { index, entry in
                                 let focused = model.selection == entry.id
                                 HistoryDockCard(
@@ -1527,11 +1567,16 @@ struct HistoryPanelView: View {
                                     session: model.runtime.session,
                                     menuContext: menuContext(for: entry, gridMode: true),
                                     onSelect: {
+                                        guard model.dockReorder.drag == nil else { return }
                                         searchFocused = false
                                         model.click(entry.id, modifiers: NSEvent.modifierFlags)
                                     },
-                                    onPaste: { pasteOnDoubleClick(entry.id) },
+                                    onPaste: {
+                                        guard model.dockReorder.drag == nil else { return }
+                                        pasteOnDoubleClick(entry.id)
+                                    },
                                     onEditTitle: {
+                                        guard model.dockReorder.drag == nil else { return }
                                         model.requestTitleEdit(entry)
                                     },
                                     onHoverChanged: { inside, allowsPreview in
@@ -1541,8 +1586,8 @@ struct HistoryPanelView: View {
                                         model.dockCardHoverMoved(entry.id, allowsPreview: allowsPreview)
                                     }
                                 )
-                                .frame(width: 252, height: 234)
-                                .historyReorder(entry.id, axis: .horizontal, move: model.reorder)
+                                .frame(width: DockRail.cardWidth, height: 234)
+                                .modifier(DockCardMotion(reorder: model.dockReorder, index: index))
                                 .background {
                                     HistoryDockCardAnchorView(
                                         entryID: entry.id,
@@ -1560,12 +1605,14 @@ struct HistoryPanelView: View {
                                 .id(entry.id)
                             }
                         }
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, DockRail.inset)
                         .padding(.top, 4)
                         .padding(.bottom, 14)
+                        .frame(minWidth: viewport.size.width, alignment: .leading)
                         .id("history-start")
                         .background {
                             DockHorizontalScrollObserver(
+                                reorder: model.dockReorder,
                                 hasItems: !model.rows.isEmpty,
                                 isScrolledFromStart: model.dockScrolledFromStart,
                                 scrollToStartToken: dockStartRequest,
@@ -1633,6 +1680,7 @@ struct HistoryPanelView: View {
             .onChange(of: model.scrollRequestID) { _, id in
                 guard let id, model.isDockMode else { return }
                 proxy.scrollTo(id)
+                model.scrollRequestID = nil
             }
         }
     }
@@ -1670,6 +1718,13 @@ struct HistoryPanelView: View {
 
     // MARK: - 卡片右键菜单上下文与共享控件
 
+    private func prepareAI(_ ids: [UUID]) {
+        let rows = model.rows
+        let store = model.runtime.readyAIIntegration?.selectionStore
+        onClose()
+        store?.present(ids: ids, rows: rows)
+    }
+
     private func menuContext(for entry: HistoryEntry, gridMode: Bool) -> HistoryPanelMenuContext {
         HistoryPanelMenuContext(
             entry: entry,
@@ -1700,6 +1755,7 @@ struct HistoryPanelView: View {
             onRecognizeImageText: {
                 model.recognizeImageText(entry)
             },
+            onPrepareAI: { prepareAI(model.batch.members.contains(entry.id) ? model.batch.ids : [entry.id]) },
             onEditTitle: { model.requestTitleEdit(entry) },
             onSave: { onSave(entry) },
             onEditContent: { point in onEditContent(entry, point) },
@@ -1844,14 +1900,11 @@ struct HistoryPanelView: View {
 
     private var moreMenu: some View {
         Menu {
-            Button("查看全部") {
+            Button("查看全部历史") {
                 onClose()
                 onOpenMainWindow()
             }
             Divider()
-            Button(model.isDockMode ? "切换为竖版面板" : "切换为横版面板") {
-                onToggleLayout()
-            }
             Menu("外观") {
                 Picker("外观", selection: Binding(
                     get: { model.appearance },
@@ -1866,10 +1919,6 @@ struct HistoryPanelView: View {
                 .labelsHidden()
             }
             Divider()
-            Button("打开 DeskFuse") {
-                onClose()
-                onOpenMainWindow()
-            }
             Button("设置…") {
                 onClose()
                 onOpenSettings()
@@ -3022,14 +3071,20 @@ private struct DockJumpToStartFloatingButton: View {
 }
 
 private struct DockHorizontalScrollObserver: NSViewRepresentable {
+    let reorder: HistoryDockReorder
     let hasItems: Bool
     let isScrolledFromStart: Bool
     let scrollToStartToken: Int
     let onScrolledFromStartChanged: @MainActor (Bool) -> Void
     let onFallbackScrollToStart: @MainActor () -> Void
 
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ObserverNSView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
     func makeNSView(context: Context) -> ObserverNSView {
         let view = ObserverNSView()
+        reorder.rail = view
         view.hasItems = hasItems
         view.syncExternalScrolledState(isScrolledFromStart)
         view.lastHandledStartToken = scrollToStartToken
@@ -3039,6 +3094,7 @@ private struct DockHorizontalScrollObserver: NSViewRepresentable {
     }
 
     func updateNSView(_ view: ObserverNSView, context: Context) {
+        reorder.rail = view
         view.hasItems = hasItems
         view.syncExternalScrolledState(isScrolledFromStart)
         view.onScrolledFromStartChanged = onScrolledFromStartChanged

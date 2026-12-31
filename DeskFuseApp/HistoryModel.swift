@@ -453,6 +453,7 @@ final class AppRuntime: ObservableObject {
         }
         if previous.isFeatureEnabled(.clipboard), !current.isFeatureEnabled(.clipboard) {
             pendingHistoryInput = nil
+            readyAIIntegration?.selectionStore.revokeAll()
         }
         let wasAutoOCR = previous.automaticImageOCR && previous.isFeatureEnabled(.clipboard)
         let nowAutoOCR = current.automaticImageOCR && current.isFeatureEnabled(.clipboard)
@@ -948,6 +949,8 @@ final class AppRuntime: ObservableObject {
         if isUserInitiated {
             try? await session.markUsed(id)
             historyChanged()
+        } else if (try? await session.recallDownloadedText(id, snapshot: payload)) == true {
+            historyChanged()
         }
     }
 
@@ -1201,6 +1204,7 @@ final class AppRuntime: ObservableObject {
             if preferencesStore != nil { aiIntegration.shutdown() }
             await lanWeb.shutdown()
             await devices?.close()
+            if preferencesStore != nil { await aiIntegration.transferStore.drain() }
         do {
             try publication?.materializeBeforeExit()
             generationMonitor?.cancel()
@@ -1597,8 +1601,10 @@ final class HistoryModel: ObservableObject {
                 let visibleIDs = Set(rows.map(\.id))
                 batch.retain(visibleIDs)
             }
-            if let preferred = pendingSelection, rows.contains(where: { $0.id == preferred }) { selection = preferred }
-            else if !sameSearch || !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
+            if let preferred = pendingSelection {
+                // A new capture may be folded into the recalled card at the head.
+                selection = rows.contains(where: { $0.id == preferred }) ? preferred : rows.first?.id
+            } else if !sameSearch || !rows.contains(where: { $0.id == selection }) { selection = rows.first?.id }
             pendingSelection = nil
         } catch is CancellationError { }
         catch { if generation == searchGeneration { runtime.recordFailure(error); self.error = HistoryPresentation.recovery(error) } }
@@ -1943,12 +1949,13 @@ final class HistoryModel: ObservableObject {
                 return
             }
 
-            if !result.removedIDs.isEmpty && !result.skippedProtectedIDs.isEmpty {
-                self.showNotice("已删除 \(result.removedIDs.count) 条，跳过 \(result.skippedProtectedIDs.count) 条受保护记录")
-            } else if result.removedIDs.count == 1 {
+            let removedCards = removedSet.intersection(targetSet).count
+            if removedCards > 0 && !result.skippedProtectedIDs.isEmpty {
+                self.showNotice("已删除 \(removedCards) 条，跳过 \(result.skippedProtectedIDs.count) 条受保护记录")
+            } else if removedCards == 1 {
                 self.showNotice("已删除历史记录")
-            } else if result.removedIDs.count > 1 {
-                self.showNotice("已删除 \(result.removedIDs.count) 条历史记录")
+            } else if removedCards > 1 {
+                self.showNotice("已删除 \(removedCards) 条历史记录")
             }
         }
     }

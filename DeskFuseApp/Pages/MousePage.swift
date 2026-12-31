@@ -460,24 +460,6 @@ struct MousePageView: View {
             .fixedSize()
             .accessibilityLabel("应用配置范围")
             .accessibilityValue(activeAppInfo?.name ?? "所有 App")
-
-            Button {
-                appPickerPresented.toggle()
-            } label: {
-                DFIcon(.plus, size: 14)
-                    .foregroundStyle(Color.primary)
-                    .frame(width: 30, height: 30)
-                    .background(DFPalette.glassSecondaryButtonFill(scheme), in: Circle())
-                    .overlay {
-                        Circle()
-                            .strokeBorder(DFPalette.glassBlockBorder(scheme), lineWidth: 0.75)
-                    }
-                    .shadow(color: DFPalette.glassAmbientShadow(scheme), radius: 3.5, y: 1.5)
-                    .contentShape(Circle())
-            }
-            .buttonStyle(.dfPressScale)
-            .disabled(!editable)
-            .accessibilityLabel("添加应用专属配置")
             .popover(isPresented: $appPickerPresented, arrowEdge: .bottom) {
                 MouseAppPickerPopover(
                     existingBundleIDs: Set(configuredApplications.map(\.bundleID)),

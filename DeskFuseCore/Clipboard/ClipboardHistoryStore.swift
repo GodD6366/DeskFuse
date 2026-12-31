@@ -108,6 +108,7 @@ public struct HistoryEntry: Sendable {
     public let textByteCount: Int
     public let listIDs: [String]
     public let ocrMatched: Bool
+    public let hasFoldedText: Bool
 
     public init(
         id: UUID,
@@ -124,7 +125,8 @@ public struct HistoryEntry: Sendable {
         byteCount: Int = 0,
         textByteCount: Int = 0,
         listIDs: [String] = [],
-        ocrMatched: Bool = false
+        ocrMatched: Bool = false,
+        hasFoldedText: Bool = false
     ) {
         self.id = id
         self.preview = preview
@@ -141,6 +143,7 @@ public struct HistoryEntry: Sendable {
         self.textByteCount = textByteCount
         self.listIDs = listIDs
         self.ocrMatched = ocrMatched
+        self.hasFoldedText = hasFoldedText
     }
 
     /// Whether this entry is protected by user organization (favorite, custom title, or custom list membership).
@@ -161,7 +164,7 @@ public struct HistoryRemovalOptions: OptionSet, Sendable, Equatable {
     /// Allow deleting entries that are favorited, custom-titled, or belong to custom lists.
     public static let includeProtectedCollections = HistoryRemovalOptions(rawValue: 1 << 2)
 
-    /// Explicitly deleting a visible card also removes its folded plain-text copy.
+    /// Explicitly deleting a visible card also removes its folded text variants.
     public static let includeFoldedText = HistoryRemovalOptions(rawValue: 1 << 3)
 
     /// Explicit deletion for regular history entries (non-favorite and not in any custom list).
@@ -283,7 +286,10 @@ public actor ClipboardHistoryStore {
     var cachedCollectionDigest: String?
     var cachedMissingBlobs: [CollectionBlobTarget]?
     private var cachedKindCounts: HistoryKindCounts?
-    private var textPairsRevision: Int64?
+    private var textCardsRevision: Int64?
+    private var externalTextEligibility: [String: Bool] = [:]
+    private var hasTextGroups = false
+    private var visibleMembers: String { hasTextGroups ? "card_list_members" : "history_list_members" }
     private var shortSearch = HistoryHanIndex()
     private var indexingShortText = false
     private var pendingOCRDirty = true
@@ -314,7 +320,17 @@ public actor ClipboardHistoryStore {
         lastUptime = now.uptimeMilliseconds
         try Self.prepareDiskReclamation(db)
         try Self.schema(db)
-        try db.execute("CREATE TEMP TABLE text_pairs(plain_id TEXT PRIMARY KEY, rich_id TEXT UNIQUE NOT NULL, last_used INTEGER NOT NULL)")
+        try db.execute("""
+            CREATE TEMP TABLE text_cards(history_id TEXT PRIMARY KEY,card_id TEXT NOT NULL,body_hash TEXT NOT NULL,
+                last_used INTEGER NOT NULL,favorite INTEGER NOT NULL,offline_favorite INTEGER NOT NULL)
+            """)
+        try db.execute("CREATE INDEX temp.text_cards_by_card ON text_cards(card_id)")
+        try db.execute("""
+            CREATE TEMP VIEW card_list_members AS
+            SELECT m.list_id,COALESCE(c.card_id,m.history_id) AS history_id,MIN(m.position) AS position
+            FROM history_list_members m LEFT JOIN text_cards c ON c.history_id=m.history_id
+            GROUP BY m.list_id,COALESCE(c.card_id,m.history_id)
+            """)
         // No old process can still own a live read token in this single-owner
         // store. Current-clipboard/favorite protections intentionally survive.
         try db.execute("DELETE FROM protections WHERE kind IN ('read','write')")
@@ -349,7 +365,15 @@ public actor ClipboardHistoryStore {
     public func storeMaterialized(_ snapshot: MaterializedClipboard, sourceAppID: String? = nil) throws -> UUID {
         try store(offer: snapshot.offer, cachedBytes: snapshot.bytes, sourceAppID: sourceAppID)
     }
-    private func store(offer: ClipboardOffer, cachedBytes: [String: Data], sourceAppID: String?) throws -> UUID {
+    package func storeUserContent(_ snapshot: MaterializedClipboard, sourceAppID: String?) throws -> UUID {
+        try Task.checkCancellation()
+        return try store(offer: snapshot.offer, cachedBytes: snapshot.bytes, sourceAppID: sourceAppID, purpose: .userContent)
+    }
+
+    private enum StorePurpose { case capture, userContent, share }
+
+    private func store(offer: ClipboardOffer, cachedBytes: [String: Data], sourceAppID: String?,
+                       purpose: StorePurpose = .capture) throws -> UUID {
         let normalizedSourceAppID = Self.normalizeSourceAppID(sourceAppID)
         let now = try instant()
         var uniqueSizes: [Data: Int] = [:]
@@ -394,6 +418,7 @@ public actor ClipboardHistoryStore {
                 let hash = offer.contentHash.hex
                 let existing = try db.rows("SELECT id FROM history WHERE content_hash=?", [.text(hash)]).first?["id"]?.text
                 let id = existing ?? UUID().uuidString
+                let alreadyOffered = try db.scalar("SELECT COUNT(*) FROM offers WHERE id=?", [.text(offer.entryID.uuidString)]) > 0
                 let plainTextBytes = cachedBytes["public.utf8-plain-text"]
                 let initialText = plainTextBytes.map { String(decoding: $0.prefix(HistoryDiskEstimate.maximumIndexedTextBytes), as: UTF8.self) }
                 let initialPreview = initialText.map { String($0.prefix(16_384)) } ?? ""
@@ -405,13 +430,9 @@ public actor ClipboardHistoryStore {
                         try db.execute("INSERT INTO history_fts(rowid,id,text) VALUES(?,?,?)", [.integer(rowid), .text(id), .text(initialText)])
                         invalidateShortSearch(rowid)
                     }
-                } else if !normalizedSourceAppID.isEmpty {
-                    try db.execute("UPDATE history SET last_used=?,source_app_id=? WHERE id=?",
-                                   [.integer(now.wallMilliseconds), .text(normalizedSourceAppID), .text(id)])
-                } else {
-                    try db.execute("UPDATE history SET last_used=? WHERE id=?", [.integer(now.wallMilliseconds), .text(id)])
+                } else if !alreadyOffered, purpose != .share {
+                    try recordUse(id, at: now.wallMilliseconds, sourceAppID: normalizedSourceAppID)
                 }
-                let alreadyOffered = try db.scalar("SELECT COUNT(*) FROM offers WHERE id=?", [.text(offer.entryID.uuidString)]) > 0
                 if !alreadyOffered {
                     if !limits.unlimitedEntries {
                         if try db.scalar("SELECT COUNT(*) FROM offers") >= Int64(limits.entries * 4) {
@@ -440,6 +461,10 @@ public actor ClipboardHistoryStore {
                 }
                 for representation in offer.representations {
                     if let bytes = cachedBytes[representation.type] { try saveBlob(representation, bytes: bytes) }
+                }
+                if purpose == .capture, !alreadyOffered, let plainTextBytes {
+                    try recallSavedText(for: offer, text: plainTextBytes, id: id,
+                                        at: now.wallMilliseconds, sourceAppID: normalizedSourceAppID)
                 }
                 if existing != nil, let bytes = plainTextBytes {
                     try indexText(bytes, for: id)
@@ -475,37 +500,114 @@ public actor ClipboardHistoryStore {
         }
     }
 
-    // A display pair is not a new offer. Keep both immutable hashes for sync,
-    // retention and in-flight reads. Only fold an unannotated plain-only row
-    // into a fully available rich row with exactly the same UTF-8 payload.
-    private func refreshTextPairs() throws {
-        guard try db.scalar("SELECT total_changes()") != textPairsRevision else { return }
-        textPairsRevision = nil
+    // Keep the captured offer intact for sharing. Across different formatting,
+    // recall only a complete card matching the entire UTF-8 representation.
+    @discardableResult
+    private func recallSavedText(for offer: ClipboardOffer, text: Data, id: String,
+                                 at now: Int64, sourceAppID: String = "") throws -> Bool {
+        guard !text.isEmpty, let plain = offer.representations.first(where: { $0.type == "public.utf8-plain-text" }),
+              offer.representations.allSatisfy({ $0.type == plain.type || $0.type == "public.rtf" || $0.type == "public.html" })
+        else { return false }
+        let match = try db.rows("""
+            SELECT h.id,EXISTS (SELECT 1 FROM history_list_members WHERE history_id=h.id) AS listed
+            FROM representations t JOIN offers o ON o.id=t.offer_id
+            JOIN history h ON h.id=o.history_id
+            WHERE t.hash=? AND t.size=? AND t.type='public.utf8-plain-text'
+              AND (h.title<>'' OR h.favorite=1 OR listed)
+              AND o.rowid=(SELECT MAX(rowid) FROM offers WHERE history_id=h.id)
+              AND NOT EXISTS (SELECT 1 FROM representations r LEFT JOIN blobs b ON b.hash=r.hash
+                              WHERE r.offer_id=o.id AND (b.hash IS NULL OR r.type NOT IN ('public.utf8-plain-text','public.rtf','public.html')))
+            ORDER BY (h.title<>'') DESC,listed DESC,h.favorite DESC,(h.id=?) DESC,h.last_used DESC,h.id LIMIT 1
+            """, [.text(plain.sha256.hex), .integer(Int64(text.count)), .text(id)]).first?["id"]?.text
+        guard let match, match != id, Self.canMergeText(text) else { return false }
+        try recordUse(match, at: now, sourceAppID: sourceAppID)
+        return true
+    }
+
+    // A background prefetch is not a copy. For a deferred text payload wait
+    // until the downloaded content actually reaches the system pasteboard.
+    package func recallDownloadedText(_ id: UUID, snapshot: MaterializedClipboard) throws -> Bool {
+        guard let text = snapshot.bytes["public.utf8-plain-text"],
+              snapshot.offer.representations.contains(where: { $0.type == "public.utf8-plain-text" && $0.inlineBytes == nil })
+        else { return false }
+        let now = try instant().wallMilliseconds
+        return try db.transaction {
+            try recallSavedText(for: snapshot.offer, text: text, id: id.uuidString, at: now)
+        }
+    }
+
+    private static func canMergeText(_ data: Data) -> Bool {
+        data.range(of: Data("\u{FFFC}".utf8)) == nil && data.contains { $0 != 32 && !(9...13).contains($0) }
+    }
+
+    // Inspect the entire body once per duplicated external blob, even beyond the indexed prefix.
+    private func canMergeExternalText(hash: String, size: Int64) -> Bool {
+        if let result = externalTextEligibility[hash] { return result }
+        let url = blobDirectory.appendingPathComponent(hash)
+        guard hash.count == 64, Data(hex: hash) != nil, Self.isRegularFileNoFollow(url),
+              let data = try? Data(contentsOf: url, options: .alwaysMapped), data.count == size else { return false }
+        let result = Self.canMergeText(data)
+        externalTextEligibility[hash] = result
+        return result
+    }
+
+    // One card per complete UTF-8 body, including variants recorded before this session.
+    // Keep the actual offers, sync identities and user annotations on their original rows.
+    private func refreshTextCards() throws {
+        guard try db.scalar("SELECT total_changes()") != textCardsRevision else { return }
+        textCardsRevision = nil
         cachedKindCounts = nil
-        try db.execute("DELETE FROM text_pairs")
+        try db.execute("DELETE FROM text_cards")
         try db.execute("""
-            INSERT INTO text_pairs(plain_id,rich_id,last_used)
-            SELECT plain_id,rich_id,used FROM (
-                SELECT p.id AS plain_id, h.id AS rich_id, MAX(p.last_used,h.last_used) AS used,
-                       ROW_NUMBER() OVER (PARTITION BY p.id ORDER BY h.last_used DESC,h.id) AS preference
-                FROM representations fmt
-                JOIN offers ro ON ro.id=fmt.offer_id
-                JOIN history h ON h.id=ro.history_id
-                JOIN representations rt ON rt.offer_id=ro.id AND rt.type='public.utf8-plain-text' AND rt.size>0
-                JOIN representations pt ON pt.hash=rt.hash AND pt.size=rt.size AND pt.type=rt.type
-                JOIN offers po ON po.id=pt.offer_id
-                JOIN history p ON p.id=po.history_id
-                WHERE fmt.type IN ('public.rtf','public.html') AND fmt.size>0
-                  AND ro.rowid=(SELECT MAX(rowid) FROM offers WHERE history_id=h.id)
-                  AND po.rowid=(SELECT MAX(rowid) FROM offers WHERE history_id=p.id)
-                  AND NOT EXISTS (SELECT 1 FROM representations WHERE offer_id=po.id AND type<>pt.type)
+            WITH candidates AS (
+                SELECT h.id,h.last_used,h.favorite,h.offline_favorite,t.hash,t.size,h.title<>'' AS titled,
+                       EXISTS (SELECT 1 FROM history_list_members m WHERE m.history_id=h.id) AS listed,
+                       EXISTS (SELECT 1 FROM representations r WHERE r.offer_id=o.id AND r.type<>t.type AND r.size>0) AS rich
+                FROM representations t JOIN offers o ON o.id=t.offer_id JOIN history h ON h.id=o.history_id
+                WHERE t.type='public.utf8-plain-text' AND t.size>0
+                  AND o.rowid=(SELECT MAX(rowid) FROM offers WHERE history_id=h.id)
+                  AND EXISTS (SELECT 1 FROM representations v JOIN offers vo ON vo.id=v.offer_id
+                              WHERE v.hash=t.hash AND v.size=t.size AND v.type=t.type AND vo.history_id<>h.id)
                   AND NOT EXISTS (SELECT 1 FROM representations r LEFT JOIN blobs b ON b.hash=r.hash
-                                  WHERE r.offer_id=ro.id AND (b.hash IS NULL OR r.type NOT IN ('public.utf8-plain-text','public.rtf','public.html')))
-                  AND p.favorite=0 AND p.offline_favorite=0 AND p.title=''
-                  AND NOT EXISTS (SELECT 1 FROM history_list_members WHERE history_id=p.id)
-            ) WHERE preference=1
+                                  WHERE r.offer_id=o.id AND (b.hash IS NULL OR r.type NOT IN ('public.utf8-plain-text','public.rtf','public.html')))
+                  AND h.preview<>''
+            ), grouped AS (
+                SELECT id,hash,FIRST_VALUE(id) OVER (body ORDER BY titled DESC,listed DESC,favorite DESC,rich DESC,last_used DESC,id) AS card,
+                       MAX(last_used) OVER body AS used,MAX(favorite) OVER body AS starred,
+                       MAX(offline_favorite) OVER body AS offline,COUNT(*) OVER body AS copies
+                FROM candidates WINDOW body AS (PARTITION BY hash,size)
+            )
+            INSERT INTO text_cards(history_id,card_id,body_hash,last_used,favorite,offline_favorite)
+            SELECT g.id,g.card,g.hash,g.used,g.starred,g.offline FROM grouped g JOIN blobs b ON b.hash=g.hash
+            WHERE g.copies>1 AND (b.inline_data IS NULL OR
+                (instr(b.inline_data,x'EFBFBC')=0 AND trim(CAST(b.inline_data AS TEXT),char(9,10,11,12,13,32))<>''))
             """)
-        textPairsRevision = try db.scalar("SELECT total_changes()")
+        for row in try db.rows("""
+            SELECT c.card_id,b.hash,b.size FROM text_cards c JOIN blobs b ON b.hash=c.body_hash
+            WHERE c.history_id=c.card_id AND b.inline_data IS NULL
+            """) {
+            guard let id = row["card_id"]?.text, let hash = row["hash"]?.text, let size = row["size"]?.int else {
+                throw HistoryError.invalidData
+            }
+            if !canMergeExternalText(hash: hash, size: size) {
+                try db.execute("DELETE FROM text_cards WHERE card_id=?", [.text(id)])
+            }
+        }
+        hasTextGroups = try db.scalar("SELECT EXISTS(SELECT 1 FROM text_cards)") != 0
+        textCardsRevision = try db.scalar("SELECT total_changes()")
+    }
+
+    // Expand only a visible card. A raw offer ID used by the sync layer stays independent.
+    private func foldedTextVariants(_ id: String) throws -> [(id: String, title: String, favorite: Bool, listed: Bool)] {
+        guard hasTextGroups else { return [] }
+        return try db.rows("""
+            SELECT h.id,h.title,h.favorite,EXISTS (SELECT 1 FROM history_list_members WHERE history_id=h.id) AS listed
+            FROM text_cards c JOIN history h ON h.id=c.history_id
+            WHERE c.card_id=? AND c.history_id<>c.card_id
+            """, [.text(id)]).map { row in
+                guard let key = row["id"]?.text else { throw HistoryError.invalidData }
+                return (key, row["title"]?.text ?? "", row["favorite"]?.int == 1, row["listed"]?.int == 1)
+            }
     }
 
     // Re-read committed FTS rows on the store actor. A rolled-back edit just
@@ -540,36 +642,46 @@ public actor ClipboardHistoryStore {
     private func searchFilter(_ query: String, favoritesOnly: Bool, listID: String?,
                               kind: HistoryKind?) throws -> (join: String, whereClause: String, arguments: [SQLiteValue]) {
         guard query.utf8.count <= 4096 else { throw HistoryError.invalidData }
-        try refreshTextPairs()
-        var predicates = ["h.id NOT IN (SELECT plain_id FROM text_pairs)"]
+        try refreshTextCards()
+        var predicates = ["h.id NOT IN (SELECT history_id FROM text_cards WHERE history_id<>card_id)"]
         var arguments: [SQLiteValue] = []
-        if favoritesOnly { predicates.append("h.favorite=1") }
+        if favoritesOnly { predicates.append(hasTextGroups ? "COALESCE(c.favorite,h.favorite)=1" : "h.favorite=1") }
         if let kind { predicates.append(Self.kindPredicate(kind)) }
-        var membershipJoin = ""
+        var membershipJoin = hasTextGroups ? " LEFT JOIN text_cards c ON c.history_id=h.id" : ""
         if let listID {
             let valid = try HistoryCollectionValidation.listID(listID, limits: limits.collections)
             guard try db.rows("SELECT id FROM history_lists WHERE id=?", [.text(valid)]).first != nil else { throw HistoryError.invalidData }
-            membershipJoin = " JOIN history_list_members m ON m.history_id=h.id"
+            membershipJoin += " JOIN \(visibleMembers) m ON m.history_id=h.id"
             predicates.append("m.list_id=?")
             arguments.append(.text(valid))
         }
         if !query.isEmpty {
+            let match: String
             if query.unicodeScalars.count >= 3 && !query.contains("\0") {
                 let phrase = "\"" + query.replacingOccurrences(of: "\"", with: "\"\"") + "\""
-                predicates.append("h.rowid IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ? UNION SELECT rowid FROM history_title_fts WHERE history_title_fts MATCH ? UNION SELECT rowid FROM history_ocr_fts WHERE history_ocr_fts MATCH ?)")
+                match = "h.rowid IN (SELECT rowid FROM history_fts WHERE history_fts MATCH ? UNION SELECT rowid FROM history_title_fts WHERE history_title_fts MATCH ? UNION SELECT rowid FROM history_ocr_fts WHERE history_ocr_fts MATCH ?)"
                 arguments += [.text(phrase), .text(phrase), .text(phrase)]
             } else if let candidates = shortSearchCandidates(query) {
-                predicates.append("""
+                match = """
                     h.rowid IN (SELECT value FROM json_each(?) AS candidate WHERE
                         history_contains((SELECT text FROM history_fts WHERE rowid=candidate.value), ?) OR
                         history_contains((SELECT title FROM history_title_fts WHERE rowid=candidate.value), ?) OR
                         history_contains((SELECT text FROM history_ocr_fts WHERE rowid=candidate.value), ?))
-                    """)
+                    """
                 arguments.append(.text(candidates))
                 arguments += Array(repeating: .text(query), count: 3)
             } else {
-                predicates.append("h.rowid IN (SELECT rowid FROM history_fts WHERE history_contains(text, ?) UNION SELECT rowid FROM history_title_fts WHERE history_contains(title, ?) UNION SELECT rowid FROM history_ocr_fts WHERE history_contains(text, ?))")
+                match = "h.rowid IN (SELECT rowid FROM history_fts WHERE history_contains(text, ?) UNION SELECT rowid FROM history_title_fts WHERE history_contains(title, ?) UNION SELECT rowid FROM history_ocr_fts WHERE history_contains(text, ?))"
                 arguments += Array(repeating: .text(query), count: 3)
+            }
+            if hasTextGroups {
+                predicates.append("""
+                    (\(match) OR h.id IN (SELECT g.card_id FROM text_cards g JOIN history a ON a.id=g.history_id
+                        WHERE g.history_id<>g.card_id AND a.title<>'' AND history_contains(a.title,?)))
+                    """)
+                arguments.append(.text(query))
+            } else {
+                predicates.append(match)
             }
         }
         let filter = " WHERE " + predicates.joined(separator: " AND ")
@@ -584,16 +696,32 @@ public actor ClipboardHistoryStore {
 
     public func search(_ query: String = "", limit: Int = 100, offset: Int = 0,
                        favoritesOnly: Bool = false, listID: String? = nil,
-                       kind: HistoryKind? = nil, manualOrder: Bool = false) throws -> [HistoryEntry] {
+                       kind: HistoryKind? = nil, manualOrder: Bool = false,
+                       sourceDevice: DeviceID? = nil, usedFrom: Int64? = nil, usedThrough: Int64? = nil) throws -> [HistoryEntry] {
         guard (1...200).contains(limit), (0...200_000).contains(offset) else { throw HistoryError.invalidData }
         let clause = try searchFilter(query, favoritesOnly: favoritesOnly, listID: listID, kind: kind)
         let membershipJoin = clause.join
-        let filter = clause.whereClause
+        var filter = clause.whereClause
         var arguments = clause.arguments
         // Preserve the recency index when there is nothing to fold.
-        let paired = try db.scalar("SELECT EXISTS(SELECT 1 FROM text_pairs)") != 0
-        let pairJoin = paired ? " LEFT JOIN text_pairs pair ON pair.rich_id=h.id" : ""
-        let used = paired ? "COALESCE(pair.last_used,h.last_used)" : "h.last_used"
+        let used = hasTextGroups ? "COALESCE(c.last_used,h.last_used)" : "h.last_used"
+        if let usedFrom {
+            filter += " AND \(used)>=?"
+            arguments.append(.integer(usedFrom))
+        }
+        if let usedThrough {
+            filter += " AND \(used)<=?"
+            arguments.append(.integer(usedThrough))
+        }
+        if let sourceDevice {
+            // Match the source displayed on the card, before LIMIT. Local Finder entries have no offer.
+            let localFiles = ClipboardCollectionSyncCodec.actorID(for: sourceDevice) == syncActorID
+                ? " OR EXISTS(SELECT 1 FROM finder_history f WHERE f.history_id=h.id AND f.source IS NULL)" : ""
+            filter += " AND (COALESCE((SELECT f.source FROM finder_history f WHERE f.history_id=h.id),"
+                + "(SELECT o.source FROM offers o WHERE o.history_id=h.id ORDER BY o.rowid DESC LIMIT 1))=?\(localFiles))"
+            arguments.append(.blob(Data(sourceDevice.spkiSHA256)))
+        }
+        let flags = hasTextGroups ? ",c.card_id,c.favorite AS card_favorite,c.offline_favorite AS card_offline" : ""
         var order = "display_used DESC,h.id"
         var position = ""
         var pageOrder = "page.display_used DESC,page.id"
@@ -613,8 +741,8 @@ public actor ClipboardHistoryStore {
         let outerArguments: [SQLiteValue] = query.isEmpty ? arguments : [.text(query)] + arguments
         let rows = try db.rows("""
             SELECT page.*,f.local AS finder_local,f.source AS finder_source,substr(ocr.text,1,120) AS ocr_preview,\(ocrHitColumn) FROM (
-                SELECT h.*\(position),\(used) AS display_used
-                FROM history h\(membershipJoin)\(pairJoin)\(orderJoin)
+                SELECT h.*\(position)\(flags),\(used) AS display_used
+                FROM history h\(membershipJoin)\(orderJoin)
                 \(filter) ORDER BY \(order) LIMIT ? OFFSET ?
             ) page LEFT JOIN history_ocr ocr ON ocr.history_id=page.id LEFT JOIN finder_history f ON f.history_id=page.id
             ORDER BY \(pageOrder)
@@ -642,7 +770,7 @@ public actor ClipboardHistoryStore {
                 ?? sourceBytes.hex.uppercased()
         }
         let memberRows = try db.rows("""
-            SELECT history_id,list_id FROM history_list_members WHERE history_id IN (\(placeholders)) ORDER BY list_id
+            SELECT history_id,list_id FROM \(visibleMembers) WHERE history_id IN (\(placeholders)) ORDER BY list_id
             """, ids)
         let memberships = Dictionary(grouping: memberRows) { $0["history_id"]?.text ?? "" }
         return try rows.map { row in
@@ -658,8 +786,10 @@ public actor ClipboardHistoryStore {
                 ? imageBytes
                 : (textBytes > 0 ? textBytes : Int(types.compactMap { $0["byte_count"]?.int }.max() ?? 0))
             let listIDs = (memberships[text] ?? []).compactMap { $0["list_id"]?.text }
-            return HistoryEntry(id: id, preview: row["preview"]?.text ?? "", title: row["title"]?.text ?? "", favorite: row["favorite"]?.int == 1,
-                                offlineFavorite: row["offline_favorite"]?.int == 1, availability: row["finder_local"]?.int == 1 ? .local : availability,
+            return HistoryEntry(id: id, preview: row["preview"]?.text ?? "", title: row["title"]?.text ?? "",
+                                favorite: (row["card_favorite"]?.int ?? row["favorite"]?.int) == 1,
+                                offlineFavorite: (row["card_offline"]?.int ?? row["offline_favorite"]?.int) == 1,
+                                availability: row["finder_local"]?.int == 1 ? .local : availability,
                                 lastUsedMilliseconds: row["display_used"]?.int ?? 0,
                                 formats: row["finder_local"]?.int != nil ? [FinderHistoryReference.format] : types.compactMap { $0["type"]?.text },
                                 recognizedPreview: row["ocr_preview"]?.text,
@@ -668,7 +798,8 @@ public actor ClipboardHistoryStore {
                                 byteCount: primaryBytes,
                                 textByteCount: textBytes,
                                 listIDs: listIDs,
-                                ocrMatched: row["ocr_hit"]?.int == 1)
+                                ocrMatched: row["ocr_hit"]?.int == 1,
+                                hasFoldedText: row["card_id"]?.text != nil)
         }
     }
 
@@ -712,7 +843,7 @@ public actor ClipboardHistoryStore {
         }
         if let existing = try db.rows("SELECT id FROM history WHERE content_hash=?", [.text(hash)]).first?["id"]?.text,
            let id = UUID(uuidString: existing) {
-            try db.execute("UPDATE history SET last_used=? WHERE id=?", [.integer(now.wallMilliseconds), .text(existing)])
+            try recordUse(existing, at: now.wallMilliseconds, sourceAppID: Self.normalizeSourceAppID(sourceAppID))
             return id
         }
         let id = UUID()
@@ -745,7 +876,7 @@ public actor ClipboardHistoryStore {
     /// depend on the current search or list filter, matching a library index
     /// rather than pretending the filtered page is the whole library.
     public func kindCounts() throws -> HistoryKindCounts {
-        try refreshTextPairs()
+        try refreshTextCards()
         if let cachedKindCounts { return cachedKindCounts }
         let fileExpr = "EXISTS (SELECT 1 FROM finder_history f WHERE f.history_id=h.id)"
         let imageExpr = "EXISTS (SELECT 1 FROM representations r JOIN offers o ON o.id=r.offer_id WHERE o.history_id=h.id AND r.type IN ('public.png','public.tiff'))"
@@ -758,7 +889,7 @@ public actor ClipboardHistoryStore {
                 SUM(CASE WHEN \(imageExpr) THEN 1 ELSE 0 END) AS images,
                 SUM(CASE WHEN \(richExpr) THEN 1 ELSE 0 END) AS riches,
                 SUM(CASE WHEN NOT \(fileExpr) AND NOT \(imageExpr) AND NOT \(richExpr) AND \(linkExpr) THEN 1 ELSE 0 END) AS links
-            FROM history h WHERE h.id NOT IN (SELECT plain_id FROM text_pairs)
+            FROM history h WHERE h.id NOT IN (SELECT history_id FROM text_cards WHERE history_id<>card_id)
             """).first
         let total = Int(row?["total"]?.int ?? 0)
         let values: [HistoryKind: Int] = [
@@ -791,33 +922,50 @@ public actor ClipboardHistoryStore {
     /// `last_used` than every other entry even within the same millisecond.
     public func markUsed(_ id: UUID) throws {
         try requireHistory(id)
-        let now = try instant().wallMilliseconds
-        try db.transaction {
-            let currentMax = try db.scalar("SELECT COALESCE(MAX(last_used), 0) FROM history")
-            let updated = max(now, currentMax + 1)
-            try db.execute("UPDATE history SET last_used=? WHERE id=?", [.integer(updated), .text(id.uuidString)])
-        }
+        try recordUse(id.uuidString, at: instant().wallMilliseconds)
+    }
+
+    private func recordUse(_ id: String, at now: Int64, sourceAppID: String = "") throws {
+        try db.execute("""
+            UPDATE history SET last_used=MAX(?,(SELECT MAX(last_used) FROM history)+1),
+                source_app_id=COALESCE(NULLIF(?,''),source_app_id) WHERE id=?
+            """, [.integer(now), .text(sourceAppID), .text(id)])
     }
 
     /// Titles are user metadata, not content: changing one never mutates an
     /// Offer, Blob, content hash or the original text index.
-    public func setTitle(_ id: UUID, title: String?) throws {
+    public func setTitle(_ id: UUID, title: String?, includeFoldedText: Bool = true) throws {
         try requireHistory(id)
         let now = try instant()
         let value = try HistoryCollectionValidation.title(title, limits: limits.collections)
         let old = try db.rows("SELECT title FROM history WHERE id=?", [.text(id.uuidString)]).first?["title"]?.text ?? ""
-        let growth = HistoryDiskEstimate.titleGrowth(oldByteCount: old.utf8.count, newByteCount: value.utf8.count)
-        if value.utf8.count > old.utf8.count {
-            _ = try ensurePhysicalHeadroom(
-                additionalDatabaseBytes: growth
-            )
+        var growth = value.utf8.count > old.utf8.count
+            ? HistoryDiskEstimate.titleGrowth(oldByteCount: old.utf8.count, newByteCount: value.utf8.count) : 0
+        var targets = [id.uuidString]
+        if includeFoldedText {
+            try refreshTextCards()
+            for variant in try foldedTextVariants(id.uuidString) {
+                // Keep distinct user-assigned names searchable. Update the rows that carry list sync.
+                if (!variant.title.isEmpty && variant.title == old) ||
+                    (variant.title.isEmpty && !value.isEmpty && (variant.listed || variant.favorite)) {
+                    targets.append(variant.id)
+                    if value.utf8.count > variant.title.utf8.count {
+                        growth += HistoryDiskEstimate.titleGrowth(oldByteCount: variant.title.utf8.count, newByteCount: value.utf8.count)
+                    }
+                }
+            }
+        }
+        if growth > 0 {
+            _ = try ensurePhysicalHeadroom(additionalDatabaseBytes: growth)
         } else {
             try refreshDatabasePageLimit()
         }
         try db.transaction {
-            try db.execute("UPDATE history SET title=? WHERE id=?", [.text(value), .text(id.uuidString)])
-            try replaceTitleFTS(for: id.uuidString, title: value)
-            try recordSyncTitle(historyID: id.uuidString, title: value, now: now.wallMilliseconds)
+            for key in targets {
+                try db.execute("UPDATE history SET title=? WHERE id=?", [.text(value), .text(key)])
+                try replaceTitleFTS(for: key, title: value)
+                try recordSyncTitle(historyID: key, title: value, now: now.wallMilliseconds)
+            }
         }
         bestEffortPostWriteMaintenance()
     }
@@ -830,19 +978,21 @@ public actor ClipboardHistoryStore {
     }
 
     public func lists() throws -> [HistoryList] {
-        try db.rows(
-            "SELECT l.id,l.name,l.position,l.created_at,l.updated_at,(SELECT COUNT(*) FROM history_list_members m WHERE m.list_id=l.id) AS members FROM history_lists l ORDER BY l.position,l.id"
+        try refreshTextCards()
+        return try db.rows(
+            "SELECT l.id,l.name,l.position,l.created_at,l.updated_at,(SELECT COUNT(*) FROM \(visibleMembers) m WHERE m.list_id=l.id) AS members FROM history_lists l ORDER BY l.position,l.id"
         ).map(historyList)
     }
 
     public func list(_ id: String) throws -> HistoryListContents {
         let listID = try HistoryCollectionValidation.listID(id, limits: limits.collections)
+        try refreshTextCards()
         guard let row = try db.rows(
-            "SELECT l.id,l.name,l.position,l.created_at,l.updated_at,(SELECT COUNT(*) FROM history_list_members m WHERE m.list_id=l.id) AS members FROM history_lists l WHERE l.id=?",
+            "SELECT l.id,l.name,l.position,l.created_at,l.updated_at,(SELECT COUNT(*) FROM \(visibleMembers) m WHERE m.list_id=l.id) AS members FROM history_lists l WHERE l.id=?",
             [.text(listID)]
         ).first else { throw HistoryError.missingEntry }
         let members = try db.rows(
-            "SELECT m.history_id,m.position,h.title,h.preview FROM history_list_members m JOIN history h ON h.id=m.history_id WHERE m.list_id=? ORDER BY m.position,m.history_id",
+            "SELECT m.history_id,m.position,h.title,h.preview FROM \(visibleMembers) m JOIN history h ON h.id=m.history_id WHERE m.list_id=? ORDER BY m.position,m.history_id",
             [.text(listID)]
         ).map { row in
             guard let text = row["history_id"]?.text, let historyID = UUID(uuidString: text) else {
@@ -1001,20 +1151,22 @@ public actor ClipboardHistoryStore {
         bestEffortPostWriteMaintenance()
     }
 
-    public func removeListMember(_ historyID: UUID, from listID: String) throws {
+    public func removeListMember(_ historyID: UUID, from listID: String, includeFoldedText: Bool = true) throws {
         let listID = try HistoryCollectionValidation.listID(listID, limits: limits.collections)
         try requireList(listID)
-        guard try db.scalar(
-            "SELECT COUNT(*) FROM history_list_members WHERE list_id=? AND history_id=?",
-            [.text(listID), .text(historyID.uuidString)]
-        ) == 1 else { throw HistoryError.missingEntry }
+        if includeFoldedText { try refreshTextCards() }
+        let targets = try db.rows("""
+            SELECT history_id FROM history_list_members WHERE list_id=?
+            AND (history_id=? OR history_id IN (SELECT history_id FROM text_cards WHERE card_id=?))
+            """, [.text(listID), .text(historyID.uuidString), includeFoldedText ? .text(historyID.uuidString) : .null])
+            .compactMap { $0["history_id"]?.text }
+        guard !targets.isEmpty else { throw HistoryError.missingEntry }
         let now = try instant()
         try db.transaction {
-            try recordSyncMembership(historyID: historyID.uuidString, listID: listID, present: false, position: 0, now: now.wallMilliseconds)
-            try db.execute(
-                "DELETE FROM history_list_members WHERE list_id=? AND history_id=?",
-                [.text(listID), .text(historyID.uuidString)]
-            )
+            for key in targets {
+                try recordSyncMembership(historyID: key, listID: listID, present: false, position: 0, now: now.wallMilliseconds)
+                try db.execute("DELETE FROM history_list_members WHERE list_id=? AND history_id=?", [.text(listID), .text(key)])
+            }
             let ordered = try db.rows("SELECT history_id FROM history_list_members WHERE list_id=? ORDER BY position,history_id", [.text(listID)])
             for (index, row) in ordered.enumerated() {
                 guard let id = row["history_id"]?.text else { throw HistoryError.invalidData }
@@ -1040,28 +1192,37 @@ public actor ClipboardHistoryStore {
         if source == visible.first { moved.append(moved.removeFirst()) }
         else { moved.insert(moved.removeLast(), at: 0) }
 
-        if let listID {
-            let members = try db.rows("SELECT history_id FROM history_list_members WHERE list_id=? ORDER BY position,history_id",
-                                      [.text(listID)]).compactMap { $0["history_id"]?.text.flatMap(UUID.init(uuidString:)) }
-            let included = Set(visible)
-            let indices = members.indices.filter { included.contains(members[$0]) }
-            guard indices.map({ members[$0] }) == visible else { throw HistoryError.missingEntry }
-            var updated = members
-            for (index, id) in zip(indices, moved) { updated[index] = id }
-            try reorderListMembers(listID, historyIDs: updated)
+        let visibleIDs = visible.map(\.uuidString)
+        try refreshTextCards()
+        if let rawListID = listID {
+            let listID = try HistoryCollectionValidation.listID(rawListID, limits: limits.collections)
+            let now = try instant()
+            try db.transaction {
+                let slots = try db.rows("""
+                    SELECT history_id,position FROM \(visibleMembers)
+                    WHERE list_id=? AND history_id IN (SELECT value FROM json_each(?))
+                    ORDER BY position,history_id
+                    """, [.text(listID), try Self.jsonText(visibleIDs)])
+                guard slots.compactMap({ $0["history_id"]?.text }) == visibleIDs else { throw HistoryError.missingEntry }
+                for (slot, id) in zip(slots, moved) {
+                    guard let position = slot["position"]?.int else { throw HistoryError.invalidData }
+                    try setListMemberPosition(id.uuidString, in: listID, position: position)
+                }
+                try syncChangedListPositions(listID, now: now.wallMilliseconds)
+            }
+            bestEffortPostWriteMaintenance()
             return
         }
 
-        try refreshTextPairs()
-        let used = "COALESCE(pair.last_used,h.last_used)"
+        let used = "COALESCE(c.last_used,h.last_used)"
         try db.transaction {
             let slots = try db.rows("""
                 SELECT h.id,\(used) AS used,COALESCE(d.slot_time,\(used)) AS slot_time,COALESCE(d.slot_id,h.id) AS slot_id
-                FROM history h LEFT JOIN text_pairs pair ON pair.rich_id=h.id\(Self.displayOrderJoin(used: used))
-                WHERE h.id IN (SELECT value FROM json_each(?)) AND h.id NOT IN (SELECT plain_id FROM text_pairs)
+                FROM history h LEFT JOIN text_cards c ON c.history_id=h.id\(Self.displayOrderJoin(used: used))
+                WHERE h.id IN (SELECT value FROM json_each(?)) AND (c.card_id IS NULL OR c.card_id=h.id)
                 ORDER BY slot_time DESC,slot_id,h.id
-                """, [try Self.jsonText(visible.map(\.uuidString))])
-            guard slots.compactMap({ $0["id"]?.text }) == visible.map(\.uuidString) else { throw HistoryError.missingEntry }
+                """, [try Self.jsonText(visibleIDs)])
+            guard slots.compactMap({ $0["id"]?.text }) == visibleIDs else { throw HistoryError.missingEntry }
             let timestamps = Dictionary(uniqueKeysWithValues: zip(visible, slots))
             for (slot, id) in zip(slots, moved) {
                 guard let time = timestamps[id]?["used"], let slotTime = slot["slot_time"], let tie = slot["slot_id"] else {
@@ -1081,20 +1242,40 @@ public actor ClipboardHistoryStore {
         let values = historyIDs.map(\.uuidString)
         guard Set(values).count == values.count else { throw HistoryError.invalidData }
         let now = try instant()
+        try refreshTextCards()
         try db.transaction {
             let existing = Set(try db.rows(
-                "SELECT history_id FROM history_list_members WHERE list_id=?", [.text(listID)]
+                "SELECT history_id FROM \(visibleMembers) WHERE list_id=?", [.text(listID)]
             ).compactMap { $0["history_id"]?.text })
             guard existing == Set(values) else { throw HistoryError.missingEntry }
             for (position, id) in values.enumerated() {
-                try db.execute(
-                    "UPDATE history_list_members SET position=? WHERE list_id=? AND history_id=?",
-                    [.integer(Int64(position)), .text(listID), .text(id)]
-                )
-                try recordSyncMembership(historyID: id, listID: listID, present: true, position: Int64(position), now: now.wallMilliseconds)
+                try setListMemberPosition(id, in: listID, position: Int64(position))
             }
+            try syncChangedListPositions(listID, now: now.wallMilliseconds)
         }
         bestEffortPostWriteMaintenance()
+    }
+
+    private func setListMemberPosition(_ id: String, in listID: String, position: Int64) throws {
+        try db.execute("""
+            UPDATE history_list_members SET position=? WHERE list_id=?
+            AND (history_id=? OR history_id IN (SELECT history_id FROM text_cards WHERE card_id=?))
+            """, [.integer(position), .text(listID), .text(id), .text(id)])
+    }
+
+    // Earlier inserts and removals can shift local positions without updating their sync rows.
+    private func syncChangedListPositions(_ listID: String, now: Int64) throws {
+        let changes = try db.rows("""
+            SELECT m.history_id,m.position FROM history_list_members m
+            JOIN history h ON h.id=m.history_id
+            LEFT JOIN history_member_sync s ON s.list_id=m.list_id AND s.content_hash=h.content_hash AND s.present=1
+            WHERE m.list_id=? AND s.position IS NOT m.position
+              AND NOT EXISTS (SELECT 1 FROM finder_history f WHERE f.history_id=m.history_id)
+            """, [.text(listID)])
+        for row in changes {
+            guard let id = row["history_id"]?.text, let position = row["position"]?.int else { throw HistoryError.invalidData }
+            try recordSyncMembership(historyID: id, listID: listID, present: true, position: position, now: now)
+        }
     }
 
     public func recognizedText(_ id: UUID) throws -> HistoryRecognizedText? {
@@ -1159,7 +1340,7 @@ public actor ClipboardHistoryStore {
         bestEffortPostWriteMaintenance()
     }
 
-    public func favorite(_ id: UUID, mode: HistoryFavorite) throws {
+    public func favorite(_ id: UUID, mode: HistoryFavorite, includeFoldedText: Bool = true) throws {
         try requireHistory(id)
         let now = try instant()
         if mode == .offline {
@@ -1167,11 +1348,18 @@ public actor ClipboardHistoryStore {
             _ = try prepare(id) // Verify actual bytes, not just cached metadata.
         }
         try refreshDatabasePageLimit()
+        var targets = [id.uuidString]
+        if includeFoldedText, mode == .none {
+            try refreshTextCards()
+            targets += try foldedTextVariants(id.uuidString).compactMap { $0.favorite ? $0.id : nil }
+        }
         try db.transaction {
-            try db.execute("UPDATE history SET favorite=?,offline_favorite=? WHERE id=?", [
-                .integer(mode == .none ? 0 : 1), .integer(mode == .offline ? 1 : 0), .text(id.uuidString),
-            ])
-            try recordSyncFavorite(historyID: id.uuidString, favorite: mode != .none, now: now.wallMilliseconds)
+            for key in targets {
+                try db.execute("UPDATE history SET favorite=?,offline_favorite=? WHERE id=?", [
+                    .integer(mode == .none ? 0 : 1), .integer(mode == .offline ? 1 : 0), .text(key),
+                ])
+                try recordSyncFavorite(historyID: key, favorite: mode != .none, now: now.wallMilliseconds)
+            }
         }
     }
 
@@ -1242,11 +1430,16 @@ public actor ClipboardHistoryStore {
         deadlines.removeValue(forKey: offerID)
     }
 
+    private func firstOfferID(for historyID: UUID) throws -> UUID {
+        guard let row = try db.rows("SELECT id FROM offers WHERE history_id=? ORDER BY id LIMIT 1", [.text(historyID.uuidString)]).first,
+              let id = row["id"]?.text.flatMap(UUID.init(uuidString:)) else { throw HistoryError.missingEntry }
+        return id
+    }
+
     /// Local history access remains valid after the remote Offer's retention. A
     /// network BlobPull must instead use an authorized beginOfferRead token.
     public func prepare(_ historyID: UUID) throws -> PreparedClipboard {
-        guard let row = try db.rows("SELECT id FROM offers WHERE history_id=? ORDER BY id LIMIT 1", [.text(historyID.uuidString)]).first,
-              let id = row["id"]?.text.flatMap(UUID.init(uuidString:)) else { throw HistoryError.missingEntry }
+        let id = try firstOfferID(for: historyID)
         let offer = try loadOffer(id)
         guard offer.representations.reduce(0, { $0 + $1.byteCount }) <= PreparedClipboard.maximumCacheBytes else { throw ClipboardError.cacheLimit }
         var cached: [String: Data] = [:]
@@ -1277,11 +1470,16 @@ public actor ClipboardHistoryStore {
         return .file(url: url, sha256: hash, expectedSize: size)
     }
 
+    /// Local preview verifies only the selected format. Full publication still checks every format.
+    package func previewBytes(_ historyID: UUID, type: String) throws -> Data {
+        try Task.checkCancellation()
+        return try bytes(firstOfferID(for: historyID), type: type, maximum: MaterializedClipboard.maximumBytes)
+    }
+
     /// Local history publication may outlive the remote retention promise. It
     /// fully verifies every representation before returning transient bytes.
     public func materialize(_ historyID: UUID) throws -> MaterializedClipboard {
-        guard let row = try db.rows("SELECT id FROM offers WHERE history_id=? ORDER BY id LIMIT 1", [.text(historyID.uuidString)]).first,
-              let id = row["id"]?.text.flatMap(UUID.init(uuidString:)) else { throw HistoryError.missingEntry }
+        let id = try firstOfferID(for: historyID)
         let offer = try loadOffer(id)
         guard offer.representations.reduce(0, { $0 + $1.byteCount }) <= MaterializedClipboard.maximumBytes else { throw ClipboardError.cacheLimit }
         var values: [String: Data] = [:]
@@ -1310,7 +1508,8 @@ public actor ClipboardHistoryStore {
         let projection = supported.count == representations.count ? offer : try ClipboardOffer(
             entryID: offer.entryID, source: offer.source, representations: supported, retentionMilliseconds: offer.retentionMilliseconds
         )
-        _ = try store(PreparedClipboard(offer: offer))
+        let prepared = try PreparedClipboard(offer: offer)
+        _ = try store(offer: offer, cachedBytes: prepared.cachedBytes, sourceAppID: nil, purpose: .share)
         do {
             // A new local Offer grants a new retention window, but only after
             // every advertised representation has passed bounded full verification.
@@ -1346,13 +1545,13 @@ public actor ClipboardHistoryStore {
         var affectedListIDs = Set<String>()
         var targets = uniqueIDs
         if options.contains(.includeFoldedText) {
-            try refreshTextPairs()
+            try refreshTextCards()
             for id in uniqueIDs {
-                guard let plain = try db.rows("SELECT plain_id FROM text_pairs WHERE rich_id=?", [.text(id.uuidString)]).first?["plain_id"]?.text,
-                      let plainID = UUID(uuidString: plain),
-                      try !isProtected(id.uuidString, now: now.uptimeMilliseconds, options: options),
-                      seen.insert(plainID).inserted else { continue }
-                targets.append(plainID)
+                let variants = try foldedTextVariants(id.uuidString)
+                guard !variants.isEmpty, try !isProtected(id.uuidString, now: now.uptimeMilliseconds, options: options) else { continue }
+                for variant in variants {
+                    if let other = UUID(uuidString: variant.id), seen.insert(other).inserted { targets.append(other) }
+                }
             }
         }
         try db.transaction {
@@ -1437,18 +1636,24 @@ public actor ClipboardHistoryStore {
         let duration = Int64(retentionDays) * 86_400_000
         let subtraction = now.wallMilliseconds.subtractingReportingOverflow(duration)
         let cutoff = subtraction.overflow ? Int64.min : subtraction.partialValue
-        var removed = 0
-        try db.transaction {
+        let removed = try db.transaction {
             try retireExpiredOffers(now: now.uptimeMilliseconds)
-            for row in try db.rows("SELECT id FROM history WHERE last_used<? ORDER BY last_used,id", [.integer(cutoff)]) {
+            // Any offer still active after retirement protects its history row.
+            let rows = try db.rows("""
+                SELECT h.id FROM history h
+                WHERE h.last_used<? AND h.favorite=0 AND h.title=''
+                  AND NOT EXISTS (SELECT 1 FROM history_list_members m WHERE m.history_id=h.id)
+                  AND NOT EXISTS (SELECT 1 FROM protections p WHERE p.history_id=h.id)
+                  AND NOT EXISTS (SELECT 1 FROM offers o WHERE o.history_id=h.id AND o.withdrawn=0)
+                ORDER BY h.last_used,h.id LIMIT ?
+                """, [.integer(cutoff), .integer(Int64(limit))])
+            for row in rows {
                 try Task.checkCancellation()
                 guard let id = row["id"]?.text else { throw HistoryError.invalidData }
-                if try !isProtected(id, now: now.uptimeMilliseconds) {
-                    try delete(id); removed += 1
-                    if removed == limit { break }
-                }
+                try delete(id)
             }
             try dropOrphanBlobs()
+            return rows.count
         }
         try sweepFiles()
         try reconcileDeadlines()
@@ -1978,8 +2183,8 @@ public actor ClipboardHistoryStore {
         requireUnderLimit: Bool = true
     ) throws -> Bool {
         var changed = try retireExpiredOffers(now: now)
-        var entries = try db.scalar("SELECT COUNT(*) FROM history")
-        var payload = try db.scalar("SELECT COALESCE(SUM(size),0) FROM blobs")
+        var entries = limits.unlimitedEntries ? 0 : try db.scalar("SELECT COUNT(*) FROM history")
+        var payload = limits.unlimitedBytes ? 0 : try db.scalar("SELECT COALESCE(SUM(size),0) FROM blobs")
         func overLimit() -> Bool {
             (!limits.unlimitedEntries && entries > limits.entries)
                 || (!limits.unlimitedBytes && payload > limits.bytes)
@@ -2058,7 +2263,7 @@ public actor ClipboardHistoryStore {
 
     private func trimCandidates(excluding incoming: String?, now: UInt64) throws -> [String] {
         var protected = Set<String>()
-        for row in try db.rows("SELECT id FROM history WHERE favorite=1") {
+        for row in try db.rows("SELECT id FROM history WHERE favorite=1 OR title<>''") {
             if let id = row["id"]?.text { protected.insert(id) }
         }
         for row in try db.rows("SELECT DISTINCT history_id FROM protections") {

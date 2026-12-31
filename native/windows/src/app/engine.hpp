@@ -144,6 +144,7 @@ struct EngineSnapshot {
     bool fileDragAvailable = false;
     bool controlling = false;
     bool controlledByMac = false;
+    bool gameActive = false;
     InputRoleState inputRoleState = InputRoleState::waitingForController;
     std::string inputControllerName;
     bool groupPauseEnabled = false;
@@ -211,6 +212,7 @@ struct EngineCommand {
         removeTransferRecord,
         declineFile,
         copyHistoryItem,
+        markHistoryItemUsed,
         toggleFavorite,
         deleteHistoryItem,
         deleteHistoryItems,
@@ -549,6 +551,7 @@ class Engine {
     void stopControlMac(bool notifyPeer, const char* reason);
     void beginControllerGrant(const InputLeaseMessage& grant);
     void handleCapture(const CaptureEvent& event);
+    void refreshGameActivity();
     bool permitCrossing(const CrossingDecision& edge);
     void pointerAction(int action);
     bool acceptsFreeHandoff() const;
@@ -883,6 +886,7 @@ class Engine {
     bool controllerRequesting_ = false;
     bool controllerRequestDelayLogged_ = false;
     bool controllerCapturing_ = false;
+    bool gameActive_ = false;
     bool controllerMotionDirty_ = false;
     std::uint64_t controllerLastMotionAt_ = 0;
     std::optional<std::pair<double, double>> pendingCrossEntry_;

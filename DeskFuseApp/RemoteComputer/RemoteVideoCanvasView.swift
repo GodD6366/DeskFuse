@@ -50,8 +50,12 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
     }
     var cornerRadius: CGFloat = 0 {
         didSet {
-            layer?.cornerRadius = cornerRadius
-            layer?.masksToBounds = cornerRadius > 0
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            videoLayer.cornerCurve = .continuous
+            videoLayer.cornerRadius = cornerRadius
+            videoLayer.masksToBounds = cornerRadius > 0
+            CATransaction.commit()
         }
     }
 
@@ -313,6 +317,7 @@ final class RemoteVideoCanvasView: NSView, @preconcurrency NSTextInputClient {
 
     override func mouseEntered(with event: NSEvent) {
         pointerInsideCanvas = true
+        if mode == .application { onPointerHover?(convert(event.locationInWindow, from: nil), bounds.size) }
         if isInputEnabled, window?.isKeyWindow == true {
             remoteCursor.set()
         }
