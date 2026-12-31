@@ -83,6 +83,11 @@ jobs:
         # Loopback TCP/QUIC suites own real sockets and deadlines; parallel test
         # runners oversubscribe the Mac and turn timing assertions into flakes.
         run: swift test --no-parallel
+      - name: Build iOS companion without signing
+        run: |
+          xcodebuild -quiet -project native/ios/DeskFuse.xcodeproj -target DeskFuse \
+            -configuration Debug -sdk iphoneos CODE_SIGNING_ALLOWED=NO \
+            SYMROOT="$RUNNER_TEMP/ios/Products" OBJROOT="$RUNNER_TEMP/ios/Intermediates" build
       - name: Prepare Windows protocol test dependencies
         if: needs.static.outputs.mode != 'build'
         env:

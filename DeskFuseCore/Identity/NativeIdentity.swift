@@ -152,7 +152,7 @@ public final class NativeIdentity {
         return key
     }
 
-    private init(key: SecKey, now: Date, lifetime: TimeInterval) throws {
+    init(key: SecKey, now: Date, lifetime: TimeInterval) throws {
         guard now.timeIntervalSince1970.isFinite, lifetime.isFinite, lifetime > 0,
               lifetime <= 31 * 86_400 else { throw IdentityError.invalidValidity }
         privateKey = key
@@ -216,6 +216,7 @@ public enum CertificatePin {
         return DER.sequence(algorithm + DER.value(3, Data([0]) + bytes))
     }
 
+    #if os(macOS)
     /// Returns the X.509 validity window using `SecCertificateCopyValues`, which is
     /// available on macOS 10.7+ (used as the macOS 14 fallback for
     /// `SecCertificateCopyNotValidBeforeDate` / `SecCertificateCopyNotValidAfterDate`).
@@ -234,15 +235,21 @@ public enum CertificatePin {
         )
     }
 
+    #endif
+
     private static func validityDates(_ cert: SecCertificate) -> (before: Date, after: Date)? {
-        if #available(macOS 15.0, *) {
+        if #available(macOS 15.0, iOS 18.0, *) {
             guard let before = SecCertificateCopyNotValidBeforeDate(cert) as Date?,
                   let after = SecCertificateCopyNotValidAfterDate(cert) as Date? else {
                 return nil
             }
             return (before, after)
         }
+        #if os(macOS)
         return validityDatesViaCopyValues(cert)
+        #else
+        return nil
+        #endif
     }
 
     /// Pin verification complements TLS CertificateVerify; this function alone

@@ -41,6 +41,14 @@ private final class MainAdmission: @unchecked Sendable {
 /// owns this object independently of its window and must stop it before unpair.
 @MainActor
 public final class NativeMainNode {
+    private static var serviceName: String {
+        #if os(iOS)
+        "DeskFuse iOS"
+        #else
+        Host.current().localizedName ?? "Mac"
+        #endif
+    }
+
     public var onSnapshot: @MainActor (MainConnectionSnapshot) -> Void = { _ in }
     public var onDeliveryProbe: @MainActor (Data) throws -> Void = { _ in }
     public var onClipboard: @MainActor (ClipboardWireMessage) throws -> Void = { _ in throw ControlProtocolError.unsupportedCapability }
@@ -318,7 +326,7 @@ public final class NativeMainNode {
                 // A fixed port must be specified only once. Repeating the port in both
                 // requiredLocalEndpoint and NWListener(on:) fails with EINVAL on resume.
                 let listener = try NWListener(using: parameters, on: bindHost == nil ? localPort : .any)
-                if bindHost == nil { listener.service = NativeDiscovery.service(identity: identity.deviceID, name: Host.current().localizedName ?? "Mac", purpose: .main, intendedPeer: trust.deviceID) }
+                if bindHost == nil { listener.service = NativeDiscovery.service(identity: identity.deviceID, name: Self.serviceName, purpose: .main, intendedPeer: trust.deviceID) }
                 self.listener = listener
                 let admission = admission
                 let tcpFallback = tcpFallback
@@ -878,7 +886,7 @@ public final class NativeMainNode {
                 if bindHost == nil && !optional,
                    let descriptor = NativeDiscovery.rawAdvertiseDescriptor(
                        identity: identity.deviceID,
-                       name: Host.current().localizedName ?? "Mac",
+                       name: Self.serviceName,
                        purpose: .main,
                        intendedPeer: trust.deviceID
                    ) {

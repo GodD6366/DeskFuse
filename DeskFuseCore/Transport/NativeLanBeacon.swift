@@ -226,6 +226,9 @@ public enum LanDiscoveryNetworking {
     /// Reads IPv4 neighbor addresses from the local kernel ARP cache via `sysctl`.
     /// Zero subprocess spawning; returns an empty list on any error.
     public static func arpNeighborIPv4s() -> [String] {
+        #if os(iOS)
+        return []
+        #else
         var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_LLINFO]
         var needed = 0
         guard sysctl(&mib, UInt32(mib.count), nil, &needed, nil, 0) == 0, needed > 0 else { return [] }
@@ -262,6 +265,7 @@ public enum LanDiscoveryNetworking {
             }
         }
         return Array(addresses).sorted()
+        #endif
     }
 
     @discardableResult

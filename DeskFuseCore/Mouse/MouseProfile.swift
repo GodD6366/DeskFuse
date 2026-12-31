@@ -19,9 +19,14 @@ public enum MouseActionIntent: Codable, Equatable, Sendable {
 
     public func validate() throws {
         switch self {
+        #if os(iOS)
+        // Mobile controllers do not negotiate desktop mouse profiles.
+        case .keyChord: throw MouseProfileError.invalidProfile
+        #else
         case let .keyChord(keys):
             guard !keys.isEmpty, keys.count <= 8, Set(keys).count == keys.count,
                   keys.allSatisfy({ MacHIDKeyMap.usageToVirtualKey[$0] != nil }) else { throw MouseProfileError.invalidProfile }
+        #endif
         case let .mouseButton(index): guard index < 32 else { throw MouseProfileError.invalidProfile }
         case let .workflow(id):
             guard !id.isEmpty, id.utf8.count <= 128, !id.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { throw MouseProfileError.invalidProfile }

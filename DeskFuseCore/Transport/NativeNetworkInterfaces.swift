@@ -206,6 +206,7 @@ public final class NativeNetworkInterfaces {
     }
 
     public nonisolated static func isMediaActive(for interfaceName: String) -> Bool {
+        #if os(macOS)
         let fd = socket(AF_INET, SOCK_DGRAM, 0)
         guard fd >= 0 else { return true }
         defer { close(fd) }
@@ -222,6 +223,7 @@ public final class NativeNetworkInterfaces {
         if (req.ifm_status & IFM_AVALID) != 0 {
             return (req.ifm_status & IFM_ACTIVE) != 0
         }
+        #endif
         return true
     }
 

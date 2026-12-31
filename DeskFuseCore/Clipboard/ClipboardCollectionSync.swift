@@ -472,7 +472,12 @@ public enum ClipboardCollectionSyncMessage: Equatable, Sendable {
 }
 
 public enum ClipboardCollectionSyncCodec {
+    #if os(iOS)
+    // The input-only mobile session never grants access to clipboard collections.
+    public static let syncableTypes: Set<String> = []
+    #else
     public static let syncableTypes: Set<String> = Set(ClipboardCaptureWire.supportedTypes)
+    #endif
 
     public static func actorID(for deviceID: DeviceID) -> String {
         hex(Data(deviceID.spkiSHA256))
