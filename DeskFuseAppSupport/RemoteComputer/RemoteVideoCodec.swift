@@ -2,7 +2,9 @@
 import CoreGraphics
 import CoreMedia
 import CoreVideo
+#if os(macOS)
 import DeskFuseCore
+#endif
 import Dispatch
 import Foundation
 import VideoToolbox
@@ -25,6 +27,7 @@ public enum RemoteVideoCodecError: LocalizedError, Sendable {
     }
 }
 
+#if os(macOS)
 /// Real-time low-latency hardware VideoToolbox encoder (H.264 / HEVC AVCC output).
 public final class RemoteVideoEncoder: @unchecked Sendable {
     private let sessionID: UUID
@@ -333,6 +336,8 @@ public final class RemoteVideoEncoder: @unchecked Sendable {
     }
 }
 
+#endif
+
 /// Converts incoming `RemoteStreamFrame`s (AVCC + parameter sets) into display-ready
 /// `CMSampleBuffer`s for zero-copy hardware decoding on `AVSampleBufferDisplayLayer`.
 public final class RemoteSampleBufferBuilder {
@@ -523,6 +528,7 @@ public final class RemoteSampleBufferBuilder {
     }
 }
 
+#if os(macOS)
 /// Samples the dominant background color of a captured macOS application's titlebar
 /// so optional standard-titlebar mode blends natively with the remote app's theme.
 public enum RemoteTitlebarSampler {
@@ -620,3 +626,4 @@ public enum RemoteTitlebarSampler {
         )
     }
 }
+#endif

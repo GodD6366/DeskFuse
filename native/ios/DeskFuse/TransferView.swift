@@ -47,6 +47,7 @@ struct TransferView: View {
                             .font(.headline).frame(maxWidth: .infinity, minHeight: 30)
                     }
                     .buttonStyle(.borderedProminent).buttonBorderShape(.capsule).controlSize(.large)
+                    ShareDestinationButton(session: session)
                 }
                 .frame(maxWidth: 420).padding()
                 .frame(maxWidth: .infinity).background(.bar)
@@ -58,6 +59,51 @@ struct TransferView: View {
                     if session.desktop == .mac { refreshID = UUID() }
                 }
             }
+        }
+    }
+}
+
+private struct ShareDestinationButton: View {
+    let session: QuickShare
+    @State private var expires: Date?
+    @State private var confirming = false
+    @State private var failed = false
+
+    var body: some View {
+        Button {
+            if expires != nil {
+                SharedDestination.clear()
+                expires = nil
+            } else {
+                confirming = true
+            }
+        } label: {
+            HStack {
+                Label(expires == nil ? "用于系统分享" : "关闭系统分享", systemImage: "square.and.arrow.up")
+                if let expires { Text(expires, style: .timer).monospacedDigit().fixedSize() }
+            }
+            .font(.subheadline).frame(minHeight: 44)
+        }
+        .alert("在其他 App 中发送到这台电脑？", isPresented: $confirming) {
+            Button("允许两分钟") {
+                expires = SharedDestination.enable(session)
+                failed = expires == nil
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("快传凭据将通过本机钥匙串临时提供给 DeskFuse 分享扩展。在相册、Safari 或「文件」中点分享，选择 DeskFuse 并确认发送。")
+        }
+        .alert("未能共享快传凭据", isPresented: $failed) {
+            Button("知道了", role: .cancel) {}
+        } message: {
+            Text("可在系统分享菜单中选择 DeskFuse，直接粘贴电脑端的快传链接。")
+        }
+        .task(id: expires) {
+            guard let deadline = expires else { return }
+            do { try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow))) } catch { return }
+            guard deadline == expires, !Task.isCancelled else { return }
+            SharedDestination.clear()
+            expires = nil
         }
     }
 }

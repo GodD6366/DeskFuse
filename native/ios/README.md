@@ -9,7 +9,15 @@
 3. 「遥控」左右滑动发送方向键，轻点发送空格，另有 Esc 键。先在电脑上选中演示文稿或播放器，播放暂停取决于前台应用的空格快捷键。「触控板」单指移动或轻点左键，双指滚动或轻点右键。
 4. 点「停止」、离开遥控页或切出应用时停止控制。进入后台会断开遥控连接。手机上的「解除配对」只删除本机记录，若要彻底解除或重新配对，也请在电脑端移除手机。
 
-手机通过 Bonjour 查找设备，复用 DeskFuse 的设备身份、证书校验、加密主连接和键鼠租约。私钥留在本机钥匙串。手机只发起连接，不接收反向控制，不参与桌面主控选举，不开启远程画面或自动剪贴板同步。
+手机通过 Bonjour 查找设备，复用 DeskFuse 的设备身份、证书校验、加密主连接和键鼠租约。私钥留在本机钥匙串。手机只发起连接，不接收反向控制，不参与桌面主控选举，不自动同步剪贴板。
+
+## 远程桌面
+
+电脑端开启远程控制并允许共享。Mac 需要屏幕录制权限，执行输入还需要辅助功能权限。手机连接电脑后打开「桌面」，选择 Mac 或 Windows 的物理显示器。返回列表可以更换屏幕。
+
+- 默认只读，双指捏合缩放，放大后单指平移。右上角菜单可调画质，电脑明确支持 4K 时才提供该选项。
+- 电脑允许输入后，点「开启操作」。轻点左键，双击打开，长按后拖动，双指轻点右键，双指滑动滚动。底栏可以向当前焦点发送文字、Esc、Tab、退格和回车。
+- 点「停止操作」回到只读。离开画面或切出应用会释放输入并停止共享。手机只查看电脑普通桌面，不提供远程应用、虚拟屏或手机屏幕共享。
 
 ## 快传
 
@@ -22,8 +30,23 @@
 
 单个文件或照片上限为 64 MiB。Windows 文字上限为 64 KiB，Mac 文字请求体上限为 1 MiB。快传凭据只在会话中使用。离开应用两分钟后返回需要重新扫码。
 
-## 工程与验收
+## 系统分享
 
-使用 Xcode 27 和 iOS SDK 打开 `native/ios/DeskFuse.xcodeproj`，目标为 `DeskFuse`，最低支持 iOS / iPadOS 18。真机开发时选择自己的签名团队和可用的应用标识。工程直接引用 `DeskFuseCore` 的共享 Swift 源码，不依赖 macOS 桌面应用。
+1. 在快传页连接电脑后，点「用于系统分享」并允许两分钟。只有当前快传地址和会话凭据会临时提供给 DeskFuse 分享扩展。可随时点「关闭系统分享」或断开快传。
+2. 在相册、Safari、「文件」等 App 中选中一项内容，点「分享」→「DeskFuse」。第一次使用时可在系统分享菜单的「更多」中找到它。
+3. 检查预览和电脑地址，再点发送。扩展沿用上表的接收范围及明文 HTTP 服务，网页链接按文字发送。权限过期、目标变更或共享钥匙串不可用时，可直接在扩展中粘贴电脑端快传链接。扩展不会读取设备配对私钥。
 
-仓库 `ci.yml` 的 Apple Silicon 任务包含 iOS 无签名编译。真机验收需另外覆盖 [本地网络授权](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)、相机拒绝后粘贴、首次配对和重连、电脑拒绝控制、控制中切后台或断网、两种桌面的发送回执和链接过期。
+## 个人自签与验收
+
+开发工程为 `native/ios/DeskFuse.xcodeproj`，使用 Xcode 27 和 iOS SDK，部署目标为 iOS / iPadOS 18。主应用 `DeskFuse` 内嵌 `DeskFuseShare`，两者使用同一团队自动签名，无需发布到商店。工程直接引用共享的 Swift 源码。
+
+在 Xcode 登录自己的 Apple 账户，在 `native/ios/LocalSigning.xcconfig` 中填写团队 ID 和个人唯一的应用标识。该文件已被 Git 忽略，勿提交个人签名资料。扩展标识会自动追加 `.share`。
+
+```xcconfig
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+DESKFUSE_APP_ID = com.example.yourname.deskfuse
+```
+
+选择 `DeskFuse` 和自己的设备安装。若签名环境无法使用[共享钥匙串](https://developer.apple.com/documentation/xcode/configuring-keychain-sharing)，可在本地配置中另加一行 `CODE_SIGN_ENTITLEMENTS =`，改用分享扩展里的粘贴入口。按[苹果个人团队说明](https://developer.apple.com/help/account/basics/about-your-developer-account/)，免费 Personal Team 的描述文件有效期为 7 天，过期后需重新签名安装。
+
+仓库 `ci.yml` 的 Apple Silicon 任务包含主应用及扩展的无签名编译。真机验收另需覆盖[本地网络授权](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)、相机拒绝后粘贴、两端配对重连、单项分享与回执、过期和撤销、只读与输入授权、横竖屏定位、拖动中切后台或断网。

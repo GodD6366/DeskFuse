@@ -87,12 +87,12 @@ struct AttachmentPreview: View {
         }
     }
 
-    private nonisolated static func thumbnail(_ data: Data) async -> CGImage? {
+    @concurrent static func thumbnail(_ data: Data, maxPixelSize: Int = 1600) async -> CGImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 1600,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
             kCGImageSourceShouldCacheImmediately: true,
         ]
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)

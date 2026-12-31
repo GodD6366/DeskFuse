@@ -1,0 +1,15 @@
+DESKFUSE_APP_ID = cc.godd.deskfuse.ios
+PRODUCT_NAME = $(TARGET_NAME)
+MARKETING_VERSION = 0.1.0
+CURRENT_PROJECT_VERSION = 1
+SWIFT_VERSION = 6.0
+IPHONEOS_DEPLOYMENT_TARGET = 18.0
+SUPPORTED_PLATFORMS = iphoneos iphonesimulator
+TARGETED_DEVICE_FAMILY = 1,2
+SUPPORTS_MACCATALYST = NO
+CODE_SIGN_STYLE = Automatic
+CODE_SIGN_ENTITLEMENTS = DeskFuse.entitlements
+GENERATE_INFOPLIST_FILE = YES
+
+// Local overrides apply to the app and its embedded extension together.
+#include? "LocalSigning.xcconfig"

@@ -1,12 +1,13 @@
 import SwiftUI
 import UIKit
 
-enum DeskTab: Hashable { case devices, remote, transfer }
+enum DeskTab: Hashable { case devices, remote, desktop, transfer }
 
 struct DeskFuseHome: View {
     @Environment(\.scenePhase) private var phase
     @StateObject private var controller = MobileController()
     @State private var tab = DeskTab.devices
+    @State private var destination = DeskTab.remote
     @State private var backgroundSince: ContinuousClock.Instant?
     @State private var transferID = UUID()
 
@@ -18,6 +19,9 @@ struct DeskFuseHome: View {
             Tab("遥控", systemImage: "appletvremote.gen4.fill", value: .remote) {
                 RemoteView(remote: controller, tab: $tab)
             }
+            Tab("桌面", systemImage: "display", value: .desktop) {
+                DesktopPage(controller: controller, tab: $tab)
+            }
             Tab("快传", systemImage: "folder.fill", value: .transfer) {
                 ConnectionView().id(transferID)
             }
@@ -26,19 +30,27 @@ struct DeskFuseHome: View {
         .task { await controller.loadSaved() }
         .onChange(of: phase) { _, newPhase in
             if newPhase != .inactive { controller.setForeground(newPhase == .active) }
-            if newPhase == .inactive { controller.endControl() }
+            if newPhase == .inactive {
+                controller.endControl()
+                controller.desktop?.leave()
+            }
             // A hidden tab may not observe scene transitions. Discard its whole session, including sheets.
             if newPhase == .background { backgroundSince = .now }
             if newPhase == .active, let since = backgroundSince {
                 backgroundSince = nil
-                if since.duration(to: .now) >= .seconds(120) { transferID = UUID() }
+                if since.duration(to: .now) >= .seconds(120) {
+                    SharedDestination.clear()
+                    transferID = UUID()
+                }
             }
         }
         .onChange(of: controller.phase) { oldValue, value in
-            if oldValue == .connecting && value == .ready && tab == .devices { tab = .remote }
+            if oldValue == .connecting && value == .ready && tab == .devices { tab = destination }
         }
         .onChange(of: tab) { oldValue, newValue in
             if oldValue == .remote { controller.endControl() }
+            if oldValue == .desktop { controller.desktop?.leave() }
+            if newValue == .devices { destination = oldValue == .desktop ? .desktop : .remote }
             if newValue != .devices && (controller.phase == .browsing || controller.busy) {
                 controller.disconnect()
             }
@@ -60,6 +72,7 @@ private struct DeviceList: View {
                         Label(remote.name, systemImage: "desktopcomputer")
                         if remote.connected {
                             Button("打开遥控") { tab = .remote }
+                            if remote.desktop != nil { Button("打开远程桌面") { tab = .desktop } }
                         } else {
                             ProgressView(remote.phase == .pairing ? "等待电脑允许配对…" : "正在建立加密连接…")
                         }
@@ -147,7 +160,7 @@ private struct DeviceList: View {
                 }
             }
         } header: {
-            Text("遥控与触控板")
+            Text("遥控、触控板与远程桌面")
         } footer: {
             Text("连接同一个局域网。首次使用时，在电脑的「设备」页开启添加设备。已配对的电脑在下方显示，打开 DeskFuse 后即可查找。")
         }

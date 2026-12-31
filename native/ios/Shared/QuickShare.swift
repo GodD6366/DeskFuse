@@ -1,4 +1,6 @@
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 
 struct MacList: Decodable, Identifiable, Sendable {
     let id: String
@@ -36,20 +38,29 @@ struct Attachment: Sendable {
 
     init(name: String, data: Data) throws {
         guard !data.isEmpty, data.count <= Self.limit else { throw QuickShareError.fileSize }
+        self.name = Self.safeName(name)
+        self.data = data
+    }
+
+    static func safeName(_ name: String) -> String {
         let invalid = CharacterSet.controlCharacters.union(.illegalCharacters)
             .union(CharacterSet(charactersIn: "/\\:\""))
         let safeName = name.components(separatedBy: invalid).joined(separator: "_")
             .trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
-        self.name = safeName.isEmpty || safeName.utf8.count > 240 ? "DeskFuse-file" : safeName
-        self.data = data
+        return safeName.isEmpty || safeName.utf8.count > 240 ? "DeskFuse-file" : safeName
+    }
+
+    static func fileLength(_ url: URL) throws -> Int {
+        guard url.isFileURL, let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true, let length = values.fileSize else { throw QuickShareError.invalidFile }
+        guard (1...limit).contains(length) else { throw QuickShareError.fileSize }
+        return length
     }
 
     static func read(_ url: URL) async throws -> Attachment {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard url.isFileURL, let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-              values.isRegularFile == true, let length = values.fileSize else { throw QuickShareError.invalidFile }
-        guard (1...limit).contains(length) else { throw QuickShareError.fileSize }
+        let length = try fileLength(url)
         try Task.checkCancellation()
         guard let handle = try? FileHandle(forReadingFrom: url) else { throw QuickShareError.invalidFile }
         defer { try? handle.close() }
@@ -92,9 +103,16 @@ struct QuickShare: Sendable {
     let address: String
     let name: String
     let lists: [MacList]
-    private let credential: String
+    let credential: String
 
     static func connect(_ link: MobileLink) async throws -> (QuickShare, SharedContent?) {
+        let session = try await outgoing(link)
+        if link.desktop == .windows { return (session, try await session.receiveWindows()) }
+        return (session, nil)
+    }
+
+    /// Opening the Share Extension must never fetch a computer's outgoing files.
+    static func outgoing(_ link: MobileLink) async throws -> QuickShare {
         switch link.desktop {
         case .mac:
             guard let entry = URL(string: "\(link.origin)/?t=\(link.token)") else { throw QuickShareError.invalidCode }
@@ -107,13 +125,11 @@ struct QuickShare: Sendable {
             }
             let temporary = QuickShare(desktop: .mac, address: link.address, name: "", lists: [], credential: String(pair))
             let state = try await temporary.get("/api/state").decode(MacState.self)
-            let session = QuickShare(desktop: .mac, address: link.address, name: state.name,
-                                     lists: state.lists, credential: String(pair))
-            return (session, nil)
+            return QuickShare(desktop: .mac, address: link.address, name: state.name,
+                              lists: state.lists, credential: String(pair))
         case .windows:
-            let session = QuickShare(desktop: .windows, address: link.address, name: "Windows",
-                                     lists: [], credential: link.token)
-            return (session, try await session.receiveWindows())
+            return QuickShare(desktop: .windows, address: link.address, name: "Windows",
+                              lists: [], credential: link.token)
         }
     }
 
@@ -157,41 +173,111 @@ struct QuickShare: Sendable {
     }
 
     func send(_ item: OutboxItem) async throws -> String {
-        let id = item.id.uuidString
         var request: URLRequest
         switch (desktop, item.content) {
         case (.mac, .text(let text)):
             guard text.utf8.count <= 1 << 20 else { throw QuickShareError.textSize }
-            let json = try JSONEncoder().encode(["request_id": id, "text": text])
+            let json = try JSONEncoder().encode(["request_id": item.id.uuidString, "text": text])
             guard json.count <= 1 << 20 else { throw QuickShareError.textSize }
             request = try makeRequest("/api/text")
             request.httpBody = json
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         case (.mac, .file(let photo)):
-            let boundary = "DeskFuse-\(UUID().uuidString)"
-            var body = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"request_id\"\r\n\r\n\(id)\r\n".utf8)
-            body.append(contentsOf: "--\(boundary)\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"\(photo.name)\"\r\n".utf8)
-            body.append(contentsOf: "Content-Type: application/octet-stream\r\n\r\n".utf8)
+            let form = try photoForm(name: photo.name, id: item.id)
+            var body = form.prefix
             body.append(photo.data)
-            body.append(contentsOf: "\r\n--\(boundary)--\r\n".utf8)
-            request = try makeRequest("/api/photos")
+            body.append(form.suffix)
+            request = form.request
             request.httpBody = body
-            request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         case (.windows, .text(let text)):
             guard text.utf8.count <= 64 << 10 else { throw QuickShareError.textSize }
             request = try makeRequest("/text")
             request.httpBody = Data(text.utf8)
             request.setValue("text/plain; charset=utf-8", forHTTPHeaderField: "Content-Type")
         case (.windows, .file(let file)):
-            request = try makeRequest("/file")
+            request = try windowsFileRequest(name: file.name)
             request.httpBody = file.data
-            request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
-            let name = file.name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "file"
-            request.setValue(name, forHTTPHeaderField: "X-Name")
         }
+        return try await submit(request, id: item.id)
+    }
+
+    /// Upload the extension's private copy without materializing the attachment in memory.
+    @concurrent func sendFile(at url: URL, name: String, id: UUID) async throws -> String {
+        try Task.checkCancellation()
+        let length = try Attachment.fileLength(url)
+        let name = Attachment.safeName(name)
+        switch desktop {
+        case .windows:
+            return try await submit(windowsFileRequest(name: name), id: id, upload: url)
+        case .mac:
+            try Self.validatePhoto(url)
+            let form = try photoForm(name: name, id: id)
+            let body = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: body) }
+            do {
+                try form.prefix.write(to: body, options: [.withoutOverwriting, .completeFileProtection])
+                let input = try FileHandle(forReadingFrom: url)
+                defer { try? input.close() }
+                let output = try FileHandle(forWritingTo: body)
+                defer { try? output.close() }
+                try output.seekToEnd()
+                var remaining = length
+                while remaining > 0 {
+                    try Task.checkCancellation()
+                    try autoreleasepool {
+                        guard let chunk = try input.read(upToCount: min(remaining, 128 << 10)), !chunk.isEmpty else {
+                            throw QuickShareError.invalidFile
+                        }
+                        try output.write(contentsOf: chunk)
+                        remaining -= chunk.count
+                    }
+                }
+                if let extra = try input.read(upToCount: 1), !extra.isEmpty { throw QuickShareError.invalidFile }
+                try output.write(contentsOf: form.suffix)
+            } catch {
+                try Task.checkCancellation()
+                throw QuickShareError.invalidFile
+            }
+            return try await submit(form.request, id: id, upload: body)
+        }
+    }
+
+    private static func validatePhoto(_ url: URL) throws {
+        // Check the actual file, not a provider's extension. Match the Mac history importer limits.
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, options),
+              let identifier = CGImageSourceGetType(source) as String?, UTType(identifier)?.conforms(to: .image) == true,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, options) as? [CFString: Any],
+              let width = (properties[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let height = (properties[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              width > 0, height > 0 else { throw QuickShareError.photoFormat }
+        guard width <= 32_768, height <= 32_768, width <= 40_000_000 / height else {
+            throw QuickShareError.photoDimensions
+        }
+    }
+
+    private func photoForm(name: String, id: UUID) throws -> (request: URLRequest, prefix: Data, suffix: Data) {
+        let boundary = "DeskFuse-\(UUID().uuidString)"
+        var prefix = Data("--\(boundary)\r\nContent-Disposition: form-data; name=\"request_id\"\r\n\r\n\(id.uuidString)\r\n".utf8)
+        prefix.append(contentsOf: "--\(boundary)\r\nContent-Disposition: form-data; name=\"photo\"; filename=\"\(name)\"\r\n".utf8)
+        prefix.append(contentsOf: "Content-Type: application/octet-stream\r\n\r\n".utf8)
+        var request = try makeRequest("/api/photos")
+        request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        return (request, prefix, Data("\r\n--\(boundary)--\r\n".utf8))
+    }
+
+    private func windowsFileRequest(name: String) throws -> URLRequest {
+        var request = try makeRequest("/file")
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        request.setValue(name.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "file", forHTTPHeaderField: "X-Name")
+        return request
+    }
+
+    private func submit(_ request: URLRequest, id: UUID, upload: URL? = nil) async throws -> String {
+        var request = request
         request.httpMethod = "POST"
         request.setValue("http://\(address)", forHTTPHeaderField: "Origin")
-        let result = try await LocalReply.load(request)
+        let result = try await LocalReply.load(request, limit: 64 << 10, upload: upload)
         switch desktop {
         case .windows:
             if result.response.statusCode == 409 { throw QuickShareError.windowsBusy }
@@ -199,7 +285,7 @@ struct QuickShare: Sendable {
             return "已传到 Windows，等待在电脑上确认。"
         case .mac:
             let receipt = try result.decode(MacReceipt.self)
-            guard receipt.taskID == item.id else { throw QuickShareError.failedUpload }
+            guard receipt.taskID == id else { throw QuickShareError.failedUpload }
             return receipt.clipboardWritten ? "已存入历史，并写入 Mac 剪贴板。" : "已存入历史，未覆盖 Mac 当前剪贴板。"
         }
     }

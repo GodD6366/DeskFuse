@@ -2,10 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+    <key>DeskFuseShareGroup</key>
+    <string>$(AppIdentifierPrefix)$(DESKFUSE_APP_ID).quickshare</string>
     <key>NSCameraUsageDescription</key>
     <string>扫描电脑上 DeskFuse 的局域网快传二维码。</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>发现附近的 DeskFuse 电脑，连接你选择的设备进行遥控或快传。</string>
+    <string>发现附近的 DeskFuse 电脑，连接你选择的设备使用遥控、远程桌面或快传。</string>
     <key>NSBonjourServices</key>
     <array><string>_deskfuse2._tcp</string></array>
     <key>NSAppTransportSecurity</key>

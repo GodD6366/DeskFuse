@@ -123,6 +123,7 @@ struct ConnectionView: View {
             do {
                 let (peer, content) = try await QuickShare.connect(pending)
                 try Task.checkCancellation()
+                SharedDestination.clear()
                 self.pending = nil
                 incoming = content
                 session = peer
@@ -188,6 +189,7 @@ struct ConnectionView: View {
     }
 
     private func disconnect() {
+        SharedDestination.clear()
         incoming = nil
         session = nil
         errorMessage = nil

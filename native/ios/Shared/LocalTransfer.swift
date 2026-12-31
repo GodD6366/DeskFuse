@@ -35,7 +35,7 @@ struct MobileLink: Sendable {
         guard token.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { throw QuickShareError.invalidCode }
     }
 
-    private static func isPrivate(_ host: String) -> Bool {
+    static func isPrivate(_ host: String) -> Bool {
         let octets = host.split(separator: ".", omittingEmptySubsequences: false).compactMap { UInt8($0) }
         guard octets.count == 4, octets.map({ String($0) }).joined(separator: ".") == host else { return false }
         return octets[0] == 10 || (octets[0] == 172 && (16...31).contains(octets[1]))
@@ -45,7 +45,7 @@ struct MobileLink: Sendable {
 
 enum QuickShareError: LocalizedError, Equatable {
     case invalidCode, expired, unexpected, noConnection, fileSize, invalidFile, windowsBusy, rejected, textSize
-    case photoFormat, largeReply, failedUpload
+    case photoFormat, photoDimensions, largeReply, failedUpload
 
     var errorDescription: String? {
         switch self {
@@ -59,6 +59,7 @@ enum QuickShareError: LocalizedError, Equatable {
         case .rejected: "电脑未接受这项内容，请检查大小和格式后重试。"
         case .textSize: "文字超出电脑接收上限，请分段发送。"
         case .photoFormat: "无法读取照片，请重新选择或换成 JPEG、PNG 格式。"
+        case .photoDimensions: "Mac 最多接收 4000 万像素的照片，单边不能超过 32768 像素。"
         case .largeReply: "这项内容太大，请在电脑上选择较小的内容。"
         case .failedUpload: "未收到发送结果。重试前请先检查电脑是否已收到。"
         }
@@ -110,7 +111,7 @@ struct LocalReply: Sendable {
     let response: HTTPURLResponse
     let data: Data
 
-    static func load(_ request: URLRequest, limit: Int = 4 << 20) async throws -> LocalReply {
+    static func load(_ request: URLRequest, limit: Int = 4 << 20, upload: URL? = nil) async throws -> LocalReply {
         try Task.checkCancellation()
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
@@ -124,7 +125,13 @@ struct LocalReply: Sendable {
         let collector = ReplyCollector(limit: limit, output: output)
         let session = URLSession(configuration: config, delegate: collector, delegateQueue: nil)
         defer { session.invalidateAndCancel() }
-        let task = session.dataTask(with: request)
+        let task: URLSessionTask
+        if let upload {
+            task = session.uploadTask(with: request, fromFile: upload)
+        } else {
+            task = session.dataTask(with: request)
+        }
+        try Task.checkCancellation()
         task.resume()
         do {
             for try await data in stream {

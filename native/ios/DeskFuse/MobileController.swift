@@ -57,6 +57,7 @@ final class MobileController: ObservableObject {
     @Published private(set) var nearby: [DiscoveredDevice] = []
     @Published private(set) var saved: [TrustedPeer] = []
     @Published private(set) var displays: [InputDisplayDescriptor] = []
+    @Published private(set) var desktop: MobileDesktop?
     @Published private(set) var name = ""
     @Published private(set) var notice: String?
     @Published var displayID = ""
@@ -193,8 +194,8 @@ final class MobileController: ObservableObject {
         waitForConnection(in: .connecting, failure: "连接超时，请检查电脑的键鼠共享和网络状态。")
         Task {
             do {
-                let options = ControlSessionOptions(capabilities: [.heartbeat, .input, .inputReceipts],
-                                                    required: [.heartbeat, .input])
+                let options = ControlSessionOptions(capabilities: [.heartbeat, .input, .inputReceipts, .remoteView],
+                                                    required: [.heartbeat])
                 let node = try await NativeMainNode.open(identity: identity, peer: peer.deviceID,
                     directory: directory, options: options, transport: .quic, tcpFallback: true)
                 guard operation == token else { node.close(); return }
@@ -207,6 +208,7 @@ final class MobileController: ObservableObject {
                         self.deadline?.cancel()
                         self.pairing?.stop()
                         self.pairing = nil
+                        if node.supportsRemoteView { self.desktop = MobileDesktop(main: node) }
                         self.phase = .ready
                     case .closed:
                         self.disconnect("电脑已断开。请检查键鼠共享和配对状态后重新连接。")
@@ -326,6 +328,8 @@ final class MobileController: ObservableObject {
         deadline?.cancel()
         deadline = nil
         stopDiscovery()
+        desktop?.disconnect()
+        desktop = nil
         let oldInput = input
         let oldMain = main
         let oldPairing = pairing

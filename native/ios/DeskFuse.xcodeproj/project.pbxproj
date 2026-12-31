@@ -4,6 +4,95 @@
     classes = {};
     objectVersion = 77;
     objects = {
+        DFB000000000000000000001 /* DeskFuseShare.appex in Embed App Extensions */ = {
+            isa = PBXBuildFile;
+            fileRef = DFB000000000000000000002 /* DeskFuseShare.appex */;
+            settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); };
+        };
+        DFB000000000000000000002 /* DeskFuseShare.appex */ = {
+            isa = PBXFileReference;
+            explicitFileType = "wrapper.app-extension";
+            includeInIndex = 0;
+            path = DeskFuseShare.appex;
+            sourceTree = BUILT_PRODUCTS_DIR;
+        };
+        DFB000000000000000000003 /* ShareExtension */ = {
+            isa = PBXFileSystemSynchronizedRootGroup;
+            path = ShareExtension;
+            sourceTree = "<group>";
+        };
+        DFB000000000000000000004 /* Shared */ = {
+            isa = PBXFileSystemSynchronizedRootGroup;
+            path = Shared;
+            sourceTree = "<group>";
+        };
+        DFB000000000000000000005 /* DeskFuseShare */ = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = DFB000000000000000000006;
+            buildPhases = (
+                DFB000000000000000000007 /* Sources */,
+                DFB000000000000000000008 /* Frameworks */,
+                DFB000000000000000000009 /* Resources */,
+            );
+            buildRules = ();
+            dependencies = ();
+            fileSystemSynchronizedGroups = (
+                DFB000000000000000000003 /* ShareExtension */,
+                DFB000000000000000000004 /* Shared */,
+            );
+            name = DeskFuseShare;
+            productName = DeskFuseShare;
+            productReference = DFB000000000000000000002 /* DeskFuseShare.appex */;
+            productType = "com.apple.product-type.app-extension";
+        };
+        DFB000000000000000000006 = {
+            isa = XCConfigurationList;
+            buildConfigurations = (DFB00000000000000000000A, DFB00000000000000000000B);
+            defaultConfigurationIsVisible = 0;
+            defaultConfigurationName = Release;
+        };
+        DFB000000000000000000007 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        DFB000000000000000000008 /* Frameworks */ = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        DFB000000000000000000009 /* Resources */ = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        DFB00000000000000000000A /* Debug */ = {
+            isa = XCBuildConfiguration;
+            baseConfigurationReference = DFB00000000000000000000C /* ShareExtension.xcconfig */;
+            buildSettings = {};
+            name = Debug;
+        };
+        DFB00000000000000000000B /* Release */ = {
+            isa = XCBuildConfiguration;
+            baseConfigurationReference = DFB00000000000000000000C /* ShareExtension.xcconfig */;
+            buildSettings = {};
+            name = Release;
+        };
+        DFB00000000000000000000C /* ShareExtension.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = ShareExtension.xcconfig; sourceTree = "<group>"; };
+        DFB00000000000000000000D /* Shared.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Shared.xcconfig; sourceTree = "<group>"; };
+        DFB00000000000000000000E /* ShareExtension-Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "ShareExtension-Info.plist"; sourceTree = "<group>"; };
+        DFB00000000000000000000F /* DeskFuse.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = DeskFuse.entitlements; sourceTree = "<group>"; };
+        DFB000000000000000000010 /* RemoteVideoCodec.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../../DeskFuseAppSupport/RemoteComputer/RemoteVideoCodec.swift"; sourceTree = "<group>"; };
+        DFB000000000000000000011 /* RemoteVideoCodec.swift in Sources */ = {isa = PBXBuildFile; fileRef = DFB000000000000000000010 /* RemoteVideoCodec.swift */; };
+        DFB000000000000000000012 /* Embed App Extensions */ = {
+            isa = PBXCopyFilesBuildPhase;
+            buildActionMask = 2147483647;
+            dstPath = "";
+            dstSubfolderSpec = 13;
+            files = (DFB000000000000000000001 /* DeskFuseShare.appex in Embed App Extensions */);
+            name = "Embed App Extensions";
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        DFB000000000000000000013 = {
+            isa = PBXTargetDependency;
+            target = DFB000000000000000000005 /* DeskFuseShare */;
+            targetProxy = DFB000000000000000000014;
+        };
+        DFB000000000000000000014 = {
+            isa = PBXContainerItemProxy;
+            containerPortal = E8D026FB0000000000000001 /* Project object */;
+            proxyType = 1;
+            remoteGlobalIDString = DFB000000000000000000005;
+            remoteInfo = DeskFuseShare;
+        };
         E8D026FB0000000000020001 /* AudioAuthorization.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010001 /* AudioAuthorization.swift */; };
         E8D026FB0000000000020002 /* AudioControlMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010002 /* AudioControlMessage.swift */; };
         E8D026FB0000000000020003 /* AudioJitterBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8D026FB0000000000010003 /* AudioJitterBuffer.swift */; };
@@ -211,7 +300,10 @@
             productRefGroup = E8D026FB0000000000000005;
             projectDirPath = "";
             projectRoot = "";
-            targets = (E8D026FB0000000000000002 /* DeskFuse */);
+            targets = (
+                E8D026FB0000000000000002 /* DeskFuse */,
+                DFB000000000000000000005 /* DeskFuseShare */,
+            );
         };
         E8D026FB0000000000000002 /* DeskFuse */ = {
             isa = PBXNativeTarget;
@@ -220,10 +312,14 @@
                 E8D026FB0000000000000007 /* Sources */,
                 E8D026FB0000000000000008 /* Frameworks */,
                 E8D026FB0000000000000009 /* Resources */,
+                DFB000000000000000000012 /* Embed App Extensions */,
             );
             buildRules = ();
-            dependencies = ();
-            fileSystemSynchronizedGroups = (E8D026FB0000000000000004 /* DeskFuse */);
+            dependencies = (DFB000000000000000000013);
+            fileSystemSynchronizedGroups = (
+                E8D026FB0000000000000004 /* DeskFuse */,
+                DFB000000000000000000004 /* Shared */,
+            );
             name = DeskFuse;
             productName = DeskFuse;
             productReference = E8D026FB0000000000000006 /* DeskFuse.app */;
@@ -233,6 +329,13 @@
             isa = PBXGroup;
             children = (
                 E8D026FB0000000000000004 /* DeskFuse */,
+                DFB000000000000000000003 /* ShareExtension */,
+                DFB000000000000000000004 /* Shared */,
+                DFB000000000000000000010 /* RemoteVideoCodec.swift */,
+                DFB00000000000000000000C /* ShareExtension.xcconfig */,
+                DFB00000000000000000000D /* Shared.xcconfig */,
+                DFB00000000000000000000E /* ShareExtension-Info.plist */,
+                DFB00000000000000000000F /* DeskFuse.entitlements */,
                 E8D026FB0000000000000012 /* DeskFuseCore */,
                 E8D026FB0000000000000010 /* Info.plist */,
                 E8D026FB0000000000000011 /* DeskFuse.xcconfig */,
@@ -247,7 +350,10 @@
         };
         E8D026FB0000000000000005 /* Products */ = {
             isa = PBXGroup;
-            children = (E8D026FB0000000000000006 /* DeskFuse.app */);
+            children = (
+                E8D026FB0000000000000006 /* DeskFuse.app */,
+                DFB000000000000000000002 /* DeskFuseShare.appex */,
+            );
             name = Products;
             sourceTree = "<group>";
         };
@@ -274,6 +380,7 @@
             isa = PBXSourcesBuildPhase;
             buildActionMask = 2147483647;
             files = (
+                DFB000000000000000000011 /* RemoteVideoCodec.swift in Sources */,
                 E8D026FB0000000000020001 /* AudioAuthorization.swift in Sources */,
                 E8D026FB0000000000020002 /* AudioControlMessage.swift in Sources */,
                 E8D026FB0000000000020003 /* AudioJitterBuffer.swift in Sources */,
