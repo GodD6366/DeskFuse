@@ -86,7 +86,7 @@ struct FileShelfGestureTests {
         for file in files { try Data([1]).write(to: file) }
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
-        let runtime = AppRuntime(directory: directory, board: board, ephemeral: true)
+        let runtime = AppRuntime(directory: directory.appendingPathComponent("runtime", isDirectory: true), board: board, ephemeral: true)
         try await enableShelf(runtime)
         let controller = runtime.fileShelf
         controller.add([files[0]])
@@ -121,7 +121,7 @@ struct FileShelfGestureTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
-        let runtime = AppRuntime(directory: directory, board: board, ephemeral: true)
+        let runtime = AppRuntime(directory: directory.appendingPathComponent("runtime", isDirectory: true), board: board, ephemeral: true)
         try await enableShelf(runtime)
         let controller = runtime.fileShelf
         defer { controller.stop() }
@@ -288,7 +288,7 @@ struct FileShelfGestureTests {
 
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
-        let runtime = AppRuntime(directory: directory, board: board, ephemeral: true)
+        let runtime = AppRuntime(directory: directory.appendingPathComponent("runtime", isDirectory: true), board: board, ephemeral: true)
         try await enableShelf(runtime)
         _ = runtime.devicesModel()
         let controller = runtime.fileShelf

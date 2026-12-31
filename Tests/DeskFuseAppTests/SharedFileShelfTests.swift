@@ -116,6 +116,7 @@ struct SharedFileShelfTests {
         do {
             for runtime in runtimes { runtime.start() }
             try await until("三台运行时启动") { runtimes.allSatisfy(\.isReady) }
+            for runtime in runtimes { runtime.updatePreferences { $0.fileShelfEnabled = true; $0.inputFreeHandoff = false } }
             for model in models { await model.start() }
             let (left, fromController) = try await pair(models[0], with: models[1])
             let (right, toController) = try await pair(models[0], with: models[2])
