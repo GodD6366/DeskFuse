@@ -38,7 +38,7 @@ internal sealed class HistoryCardOrder(Func<ClipboardHistoryData> current, Actio
             .ThenBy(item => item.Id, StringComparer.Ordinal);
     }
 
-    internal string? DragSource(DragEventArgs e, string? listId) =>
+    private string? DragSource(DragEventArgs e, string? listId) =>
         _drag is { } source && source.ListId == listId && e.DataView.Contains(DragFormat) ? source.Id : null;
 
     internal void Move(List<ClipboardItem> visible, int from, int to, string? listId)
@@ -46,15 +46,18 @@ internal sealed class HistoryCardOrder(Func<ClipboardHistoryData> current, Actio
         _drag = null;
         if (from < 0 || to < 0 || from == to) return;
         // Rotate only the crossed visible slots, keeping filtered-out cards in place.
-        var crossed = visible.GetRange(Math.Min(from, to), Math.Abs(to - from) + 1);
-        var members = crossed.Select(item => item.Id).ToHashSet();
+        var visibleIds = visible.GetRange(Math.Min(from, to), Math.Abs(to - from) + 1).Select(item => item.Id);
+        var members = visibleIds.ToHashSet();
         var history = current();
         var items = history.Items.Where(item => listId == null || item.ListIds.Contains(listId));
         var ordered = Apply(items, listId).ToList();
-        if (!ordered.Where(item => members.Contains(item.Id)).Select(item => item.Id)
-                .SequenceEqual(crossed.Select(item => item.Id))) return;
-        crossed.Remove(visible[from]);
-        crossed.Insert(from < to ? crossed.Count : 0, visible[from]);
+        // A capture during the drag can refresh a card's timestamp without changing its ID.
+        var crossed = ordered.Where(item => members.Contains(item.Id)).ToList();
+        if (!crossed.Select(item => item.Id).SequenceEqual(visibleIds)) return;
+        int source = from < to ? 0 : crossed.Count - 1;
+        var moved = crossed[source];
+        crossed.RemoveAt(source);
+        crossed.Insert(from < to ? crossed.Count : 0, moved);
         foreach (var key in Orders.Keys.Where(key => key != "" && !history.Lists.Any(list => list.Id == key)).ToArray())
             Orders.Remove(key);
         int next = 0;
@@ -63,7 +66,7 @@ internal sealed class HistoryCardOrder(Func<ClipboardHistoryData> current, Actio
         changed();
     }
 
-    internal void Attach(Border card, string id, List<ClipboardItem> visible, string? listId, bool horizontal = false)
+    internal void Attach(Border card, string id, List<ClipboardItem> visible, string? listId)
     {
         card.CanDrag = true;
         card.DragStarting += (_, e) =>
@@ -74,8 +77,6 @@ internal sealed class HistoryCardOrder(Func<ClipboardHistoryData> current, Actio
         };
         card.DropCompleted += (_, _) => _drag = null;
 
-        // The horizontal rail owns its drop surface, including the gaps between cards.
-        if (horizontal) return;
         card.AllowDrop = true;
         bool After(DragEventArgs e) => e.GetPosition(card).Y >= card.ActualHeight / 2;
 

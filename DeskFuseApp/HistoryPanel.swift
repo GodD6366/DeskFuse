@@ -79,6 +79,7 @@ final class HistoryPanelModel: ObservableObject {
     var onQuickPreviewPaste: ((UUID) -> Void)?
     var hostWindowProvider: (() -> NSWindow?)?
     let previewAnchor = HistoryPanelQuickLookAnchor()
+    let dockReorder = HistoryDockReorder()
 
     private var dockCardAnchors: [UUID: WeakNSViewBox] = [:]
     private var dockHoverMachine = DockHoverPreviewStateMachine<UUID>()
@@ -116,10 +117,25 @@ final class HistoryPanelModel: ObservableObject {
     }
 
     func reorder(_ source: UUID, _ target: UUID, _ after: Bool) -> Bool {
-        guard loadedSearch == currentSearch, loadedRevision == runtime.historyRevision else { return false }
+        guard loadedSearch == currentSearch, isDockMode || loadedRevision == runtime.historyRevision else { return false }
         return runtime.moveHistoryEntry(source, relativeTo: target, after: after, rows: rows, listID: listID) { [weak self] in
+            self?.reload(immediate: true)
             self?.error = "未能保存剪贴板顺序，请刷新后重试。"
         }
+    }
+
+    func finishDockReorder(_ event: NSEvent? = nil) {
+        guard dockReorder.isTracking else { return }
+        guard let move = dockReorder.finish(event, rows: rows), move.source != move.destination,
+              reorder(rows[move.source].id, rows[move.destination].id, move.source < move.destination) else {
+            if loadedRevision != runtime.historyRevision { reload(immediate: true) }
+            return
+        }
+        var reordered = rows
+        let source = reordered.remove(at: move.source)
+        reordered.insert(source, at: move.destination)
+        rows = reordered
+        selection = source.id
     }
 
     var nextPage: HistoryPagination.Request? {
@@ -138,7 +154,8 @@ final class HistoryPanelModel: ObservableObject {
             .receive(on: RunLoop.main)
             .dropFirst()
             .sink { [weak self] _ in
-                guard let self, self.lastPanelEndedAt == nil else { return }
+                // Keep the grabbed card in place until release. A saved move publishes its own revision.
+                guard let self, self.lastPanelEndedAt == nil, !self.dockReorder.isTracking else { return }
                 self.reload(immediate: true)
             }
             .store(in: &cancellables)
@@ -329,7 +346,10 @@ final class HistoryPanelModel: ObservableObject {
         let filters = currentSearch
         let revision = runtime.historyRevision
         let sameSearch = filters == loadedSearch
-        if !sameSearch { batch = OrderedHistorySelection() }
+        if !sameSearch {
+            dockReorder.cancel()
+            batch = OrderedHistorySelection()
+        }
         let requestGeneration = sameSearch && search.actionable != nil ? search.beginRefreshing() : search.begin()
         pagination.reset()
         let pages = sameSearch ? max(1, loadedPages) : 1
@@ -387,6 +407,7 @@ final class HistoryPanelModel: ObservableObject {
                 try Task.checkCancellation()
                 guard self.search.current == requestGeneration, filters == self.currentSearch,
                       revision == self.runtime.historyRevision else { return }
+                if sameSearch, self.dockReorder.isTracking, self.loadedRevision != revision { return }
                 self.localDeviceFingerprint = resolvedLocal
                 self.lists = loadedLists
                 if let activeListID, !loadedLists.contains(where: { $0.id == activeListID }) {
@@ -1082,6 +1103,7 @@ final class HistoryPanelModel: ObservableObject {
     func finishCopy() { copying = false }
 
     func resetTransientState() {
+        dockReorder.cancel()
         batch.endRange()
         pendingMoves.removeAll()
         search.begin()
@@ -1518,22 +1540,6 @@ struct HistoryPanelView: View {
         .padding(.bottom, 8)
     }
 
-    private enum DockRail {
-        static let cardWidth: CGFloat = 252
-        static let spacing: CGFloat = 10
-        static let inset: CGFloat = 14
-    }
-
-    private func dropDockItem(_ items: [HistoryDragItem], at point: CGPoint) -> Bool {
-        guard items.count == 1, let item = items.first,
-              let source = model.rows.firstIndex(where: { $0.id == item.id }) else { return false }
-        // The padded stack receives the drop in content coordinates, even after scrolling.
-        let x = point.x - DockRail.inset + DockRail.spacing / 2
-        let slot = Int(x / (DockRail.cardWidth + DockRail.spacing))
-        let target = min(max(0, slot), model.rows.count - 1)
-        return model.reorder(item.id, model.rows[target].id, source < target)
-    }
-
     private var dockRail: some View {
         ScrollViewReader { proxy in
             GeometryReader { viewport in
@@ -1555,11 +1561,16 @@ struct HistoryPanelView: View {
                                     session: model.runtime.session,
                                     menuContext: menuContext(for: entry, gridMode: true),
                                     onSelect: {
+                                        guard model.dockReorder.drag == nil else { return }
                                         searchFocused = false
                                         model.click(entry.id, modifiers: NSEvent.modifierFlags)
                                     },
-                                    onPaste: { pasteOnDoubleClick(entry.id) },
+                                    onPaste: {
+                                        guard model.dockReorder.drag == nil else { return }
+                                        pasteOnDoubleClick(entry.id)
+                                    },
                                     onEditTitle: {
+                                        guard model.dockReorder.drag == nil else { return }
                                         model.requestTitleEdit(entry)
                                     },
                                     onHoverChanged: { inside, allowsPreview in
@@ -1570,7 +1581,7 @@ struct HistoryPanelView: View {
                                     }
                                 )
                                 .frame(width: DockRail.cardWidth, height: 234)
-                                .draggable(HistoryDragItem(id: entry.id))
+                                .modifier(DockCardMotion(reorder: model.dockReorder, index: index))
                                 .background {
                                     HistoryDockCardAnchorView(
                                         entryID: entry.id,
@@ -1592,15 +1603,10 @@ struct HistoryPanelView: View {
                         .padding(.top, 4)
                         .padding(.bottom, 14)
                         .frame(minWidth: viewport.size.width, alignment: .leading)
-                        .contentShape(Rectangle())
-                        .dropDestination(for: HistoryDragItem.self) { items, point in
-                            dropDockItem(items, at: point)
-                        } isTargeted: { targeted in
-                            if targeted { model.dismissDockHoverPreview(suppressPointer: true) }
-                        }
                         .id("history-start")
                         .background {
                             DockHorizontalScrollObserver(
+                                reorder: model.dockReorder,
                                 hasItems: !model.rows.isEmpty,
                                 isScrolledFromStart: model.dockScrolledFromStart,
                                 scrollToStartToken: dockStartRequest,
@@ -3051,14 +3057,20 @@ private struct DockJumpToStartFloatingButton: View {
 }
 
 private struct DockHorizontalScrollObserver: NSViewRepresentable {
+    let reorder: HistoryDockReorder
     let hasItems: Bool
     let isScrolledFromStart: Bool
     let scrollToStartToken: Int
     let onScrolledFromStartChanged: @MainActor (Bool) -> Void
     let onFallbackScrollToStart: @MainActor () -> Void
 
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: ObserverNSView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
     func makeNSView(context: Context) -> ObserverNSView {
         let view = ObserverNSView()
+        reorder.rail = view
         view.hasItems = hasItems
         view.syncExternalScrolledState(isScrolledFromStart)
         view.lastHandledStartToken = scrollToStartToken
@@ -3068,6 +3080,7 @@ private struct DockHorizontalScrollObserver: NSViewRepresentable {
     }
 
     func updateNSView(_ view: ObserverNSView, context: Context) {
+        reorder.rail = view
         view.hasItems = hasItems
         view.syncExternalScrolledState(isScrolledFromStart)
         view.onScrolledFromStartChanged = onScrolledFromStartChanged

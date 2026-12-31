@@ -484,6 +484,13 @@ internal sealed partial class ClipboardHistoryWindow
 
     private void RebuildCards(bool preserveSelection)
     {
+        // History and OCR refreshes must not detach the card holding the pointer.
+        if (_dockDrag is { } drag)
+        {
+            drag.NeedsRefresh = preserveSelection && _isDockMode;
+            if (drag.NeedsRefresh) return;
+            EndDockDrag();
+        }
         _renderedHistoryHeadMs = _history.Items.FirstOrDefault()?.CreatedAtMs;
         if (!preserveSelection)
         {
@@ -925,6 +932,8 @@ internal sealed partial class ClipboardHistoryWindow
         var (card, wash, bodyHost) = CreateCeramicCardShell(selected, cornerRadius: 16);
         card.Width = DockCardWidth;
         card.Height = DockCardHeight;
+        // The entire card, including its text, preview and badges, is one pointer target.
+        bodyHost.IsHitTestVisible = false;
 
         var layout = new Grid
         {
@@ -1258,13 +1267,6 @@ internal sealed partial class ClipboardHistoryWindow
                 OnDockCardPointerEntered(itemCopy.Id);
             }
         };
-        card.PointerMoved += (_, _) =>
-        {
-            if (isDockCard && _hoverMachine.IsSuppressed)
-            {
-                OnDockCardPointerEntered(itemCopy.Id);
-            }
-        };
         card.PointerExited += (_, _) =>
         {
             handle.IsHovering = false;
@@ -1277,19 +1279,23 @@ internal sealed partial class ClipboardHistoryWindow
                 OnDockCardPointerExited(itemCopy.Id);
             }
         };
-        _host.CardOrder.Attach(card, item.Id, _filteredItems, _activeFilter.ListId, horizontal: isDockCard);
+        DockDrag? press = null;
         if (isDockCard)
         {
-            card.DragStarting += (_, _) => DismissHoverPreview(suppressPointer: true);
-            card.DropCompleted += (_, _) =>
+            card.PointerPressed += (_, e) => press = BeginDockDrag(card, index, e);
+            card.PointerMoved += (_, e) =>
             {
-                DockDropMarker.Visibility = Visibility.Collapsed;
-                DismissHoverPreview(suppressPointer: true);
-                ScheduleAutoDismissCheck();
+                if (_dockDrag != null) TrackDockDrag(e, release: false);
+                else if (_hoverMachine.IsSuppressed) OnDockCardPointerEntered(itemCopy.Id);
             };
+            card.PointerReleased += (_, e) => TrackDockDrag(e, release: true);
+            card.PointerCanceled += (_, e) => CancelDockPointer(e);
+            card.PointerCaptureLost += (_, e) => CancelDockPointer(e);
         }
+        else _host.CardOrder.Attach(card, item.Id, _filteredItems, _activeFilter.ListId);
         card.Tapped += (_, _) =>
         {
+            if (press?.Moved == true) return;
             FocusPanelSink();
             bool extending = IsKeyDown(VirtualKey.Shift);
             SelectItem(itemCopy.Id, extending: extending);
@@ -1306,7 +1312,7 @@ internal sealed partial class ClipboardHistoryWindow
         };
         card.DoubleTapped += (_, e) =>
         {
-            if (IsBatchMode || IsKeyDown(VirtualKey.Control) || IsKeyDown(VirtualKey.Shift))
+            if (press?.Moved == true || IsBatchMode || IsKeyDown(VirtualKey.Control) || IsKeyDown(VirtualKey.Shift))
             {
                 e.Handled = true;
                 return;
