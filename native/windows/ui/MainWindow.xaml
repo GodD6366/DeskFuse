@@ -38,23 +38,24 @@
             <ColumnDefinition Width="Auto" />
           </Grid.ColumnDefinitions>
 
-          <StackPanel Grid.Column="0"
-                      Orientation="Horizontal"
-                      Spacing="9"
-                      VerticalAlignment="Center">
-            <Image x:Name="BrandMarkImage"
-                   Width="20"
-                   Height="20"
-                   Source="ms-appx:///Assets/DeskFuse-icon-light.png"
-                   Stretch="Uniform"
-                   VerticalAlignment="Center" />
-            <TextBlock Text="DeskFuse"
-                       FontSize="14"
-                       FontWeight="SemiBold"
-                       Foreground="{ThemeResource DFPrimaryTextBrush}"
-                       TextWrapping="NoWrap"
-                       VerticalAlignment="Center" />
-          </StackPanel>
+          <Button Grid.Column="0" Style="{StaticResource DFGhostIconButton}"
+                  Width="Auto" HorizontalAlignment="Left" Click="NavButton_Click" Tag="About"
+                  AutomationProperties.Name="关于 DeskFuse" ToolTipService.ToolTip="关于 DeskFuse">
+            <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
+              <Image x:Name="BrandMarkImage"
+                     Width="20"
+                     Height="20"
+                     Source="ms-appx:///Assets/DeskFuse-icon-light.png"
+                     Stretch="Uniform"
+                     VerticalAlignment="Center" />
+              <TextBlock Text="DeskFuse"
+                         FontSize="14"
+                         FontWeight="SemiBold"
+                         Foreground="{ThemeResource DFPrimaryTextBrush}"
+                         TextWrapping="NoWrap"
+                         VerticalAlignment="Center" />
+            </StackPanel>
+          </Button>
 
           <Button x:Name="SidebarToggleButton"
                   Grid.Column="1"
@@ -65,7 +66,7 @@
         </Grid>
       </TitleBar.LeftHeader>
 
-      <!-- Content: Back/Forward + Divider + Page Icon + Truncatable Title/Subtitle -->
+      <!-- Content: Back/Forward + Divider + Page Icon + Truncatable Title -->
       <TitleBar.Content>
         <Grid x:Name="TitleBarContentGrid"
               HorizontalAlignment="Left"
@@ -75,8 +76,7 @@
             <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="Auto" />
-            <ColumnDefinition x:Name="TopBarTitleColumn" Width="*" />
-            <ColumnDefinition x:Name="TopBarSubColumn" Width="0" />
+            <ColumnDefinition Width="*" />
           </Grid.ColumnDefinitions>
 
           <Border Grid.Column="0"
@@ -122,29 +122,6 @@
                      TextWrapping="NoWrap"
                      MaxLines="1"
                      VerticalAlignment="Center" />
-
-          <Grid x:Name="TopBarSubPanel"
-                Grid.Column="4"
-                ColumnSpacing="5"
-                Margin="5,0,0,0"
-                Visibility="Collapsed"
-                VerticalAlignment="Center">
-            <Grid.ColumnDefinitions>
-              <ColumnDefinition Width="Auto" />
-              <ColumnDefinition Width="*" />
-            </Grid.ColumnDefinitions>
-            <ContentPresenter x:Name="TopBarChevronHost"
-                              Grid.Column="0"
-                              VerticalAlignment="Center" />
-            <TextBlock x:Name="TopBarSubtitle"
-                       Grid.Column="1"
-                       FontSize="13"
-                       Foreground="{ThemeResource DFSecondaryTextBrush}"
-                       TextTrimming="CharacterEllipsis"
-                       TextWrapping="NoWrap"
-                       MaxLines="1"
-                       VerticalAlignment="Center" />
-          </Grid>
         </Grid>
       </TitleBar.Content>
 
@@ -249,7 +226,6 @@
                      Margin="12,18,8,6" />
           <Button x:Name="NavDevices" Style="{StaticResource DFNavItemButton}" Click="NavButton_Click" Tag="Devices" />
           <Button x:Name="NavSettings" Style="{StaticResource DFNavItemButton}" Click="NavButton_Click" Tag="Settings" />
-          <StackPanel x:Name="SettingsNavigation" Visibility="Collapsed" Margin="12,0,0,0" Spacing="2" />
         </StackPanel>
       </ScrollViewer>
 
@@ -266,22 +242,28 @@
               Padding="10,10,10,12">
         <Grid ColumnSpacing="2">
           <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="*" />
             <ColumnDefinition Width="Auto" />
             <ColumnDefinition Width="Auto" />
           </Grid.ColumnDefinitions>
-          <Button x:Name="HealthButton" Click="ShowHealth_Click" Padding="6,4" Background="Transparent"
+          <Button x:Name="NavAbout" Grid.Column="0" Style="{StaticResource DFGhostIconButton}"
+                  Click="NavButton_Click" Tag="About"
+                  AutomationProperties.Name="关于 DeskFuse" ToolTipService.ToolTip="关于 DeskFuse">
+            <Image x:Name="SidebarBrandMarkImage" Width="20" Height="20" Stretch="Uniform" />
+          </Button>
+          <Button x:Name="HealthButton" Grid.Column="1" Click="ShowHealth_Click" Padding="6,4" Background="Transparent"
                   BorderThickness="0" CornerRadius="10" ToolTipService.ToolTip="查看运行状态与处理建议">
             <StackPanel Orientation="Horizontal" Spacing="7">
               <Ellipse x:Name="HealthDot" Width="7" Height="7" VerticalAlignment="Center" />
               <TextBlock x:Name="HealthText" FontSize="12" Foreground="{ThemeResource DFSecondaryTextBrush}" />
             </StackPanel>
           </Button>
-          <Button x:Name="ThemeToggleButton" Grid.Column="1"
+          <Button x:Name="ThemeToggleButton" Grid.Column="2"
                   Style="{StaticResource DFGhostIconButton}"
                   Click="ThemeToggle_Click"
                   ToolTipService.ToolTip="外观模式" />
-          <Button x:Name="HelpButton" Grid.Column="2"
+          <Button x:Name="HelpButton" Grid.Column="3"
                   Style="{StaticResource DFGhostIconButton}"
                   Click="HelpMenu_Click"
                   ToolTipService.ToolTip="帮助与反馈" />

@@ -10,6 +10,7 @@
 #include <mferror.h>
 #include <mfidl.h>
 #include <mftransform.h>
+#include <optional>
 #include <windowsx.h>
 
 #include "common/json.hpp"
@@ -402,7 +403,19 @@ struct RemoteViewWindow::Impl {
         Resolution{"balanced", L"1920 × 1080"}, Resolution{"smooth", L"1440 × 810"}
     };
     bool supports4K = false;
-    unsigned quality = resolutions.size() - 1;
+    std::optional<unsigned> fixedQuality;
+    unsigned effectiveQuality() const {
+        // Negotiate 4K only after the host advertises it. Older hosts accept ultra.
+        if (fixedQuality && (*fixedQuality != 0 || supports4K)) return *fixedQuality;
+        return supports4K ? 0u : 1u;
+    }
+
+    void updateQualityIfChanged(unsigned previous) {
+        const auto quality = effectiveQuality();
+        if (previous != quality)
+            send("updateQuality", {{"sessionID", uuidString(session)}, {"quality", resolutions[quality].wire}});
+    }
+
     static constexpr UINT menuCommand = 0x1f10;
     bool handlingFullScreenKey = false;
     WINDOWPLACEMENT windowedPlacement{sizeof(WINDOWPLACEMENT)};
@@ -654,7 +667,8 @@ struct RemoteViewWindow::Impl {
 
     enum Command : UINT {
         enterFull = 1, disconnect, refresh, onlyView, lockScreen, nextDisplay, pinControls, reconnect,
-        toggleMenuBar, activateApplication, adaptive, actual, fit, firstResolution, firstDisplay = firstResolution + resolutions.size()
+        toggleMenuBar, activateApplication, adaptive, actual, fit, automaticResolution,
+        firstResolution, firstDisplay = firstResolution + resolutions.size()
     };
 
     void showMenu() {
@@ -694,8 +708,9 @@ struct RemoteViewWindow::Impl {
                 AppendMenuW(picture, MF_GRAYED, 0, current.c_str());
                 AppendMenuW(picture, MF_SEPARATOR, 0, nullptr);
             }
+            AppendMenuW(picture, checked(!fixedQuality), automaticResolution, L"自动（优先高分辨率）");
             for (UINT i = 0; i < resolutions.size(); ++i) {
-                const auto flags = checked(quality == i) | (i == 0 && !supports4K ? MF_GRAYED : MF_ENABLED);
+                const auto flags = checked(fixedQuality == i) | (i == 0 && !supports4K ? MF_GRAYED : MF_ENABLED);
                 AppendMenuW(picture, flags, firstResolution + i, resolutions[i].title);
             }
         }
@@ -752,10 +767,12 @@ struct RemoteViewWindow::Impl {
             send("systemShortcut", {{"sessionID", uuidString(session)}, {"shortcut", "lockScreen"}});
         } else if (id == refresh) {
             sessionCommand("requestKeyFrame");
-        } else if (id >= firstResolution && id < firstDisplay) {
+        } else if (id == automaticResolution || (id >= firstResolution && id < firstDisplay)) {
             if (id == firstResolution && !supports4K) return;
-            quality = id - firstResolution;
-            send("updateQuality", {{"sessionID", uuidString(session)}, {"quality", resolutions[quality].wire}});
+            const auto previous = effectiveQuality();
+            if (id == automaticResolution) fixedQuality.reset();
+            else fixedQuality = id - firstResolution;
+            updateQualityIfChanged(previous);
         } else if (application() && canControl()) {
             if (id == toggleMenuBar) send("setMenuBarVisible", {{"sessionID", uuidString(session)}, {"visible", !menuVisible}});
             if (id == activateApplication) sessionCommand("activateOrNewWindow");
@@ -810,7 +827,7 @@ struct RemoteViewWindow::Impl {
         }
         session = randomUuid();
         auto values = virtualGeometry(application());
-        values["quality"] = resolutions[quality].wire;
+        values["quality"] = resolutions[effectiveQuality()].wire;
         if (application()) {
             values["appID"] = target.appID;
             if (!target.bundleIdentifier.empty()) values["bundleIdentifier"] = target.bundleIdentifier;
@@ -826,7 +843,6 @@ struct RemoteViewWindow::Impl {
             sessionCommand("releaseInput"); sessionCommand("stop");
         }
         tracking = allowed = receivedSurface = supports4K = emptyWindows = false; heldButtons = 0;
-        if (quality == 0) quality = 1;
         if (GetCapture() == window) ReleaseCapture();
         decoder.reset(); session = {};
         status = std::move(message);
@@ -865,7 +881,7 @@ struct RemoteViewWindow::Impl {
             session = randomUuid();
             activeDisplay = selected->find("displayID")->asU32();
             send("startDesktop", {{"sessionID", uuidString(session)}, {"displayID", activeDisplay},
-                                  {"quality", resolutions[quality].wire}});
+                                  {"quality", resolutions[effectiveQuality()].wire}});
         } else if (const auto* surface = json->find("surface")) {
             const auto* metadata = surface->find("_0");
             if (metadata && parseUuid(field(*metadata, "sessionID")) == session && field(*metadata, "kind") == (application() ? "application" : "desktop")) {
@@ -906,7 +922,10 @@ struct RemoteViewWindow::Impl {
                     if (width && height && width->isNumber() && height->isNumber())
                         fitWindow(width->asDouble(), height->asDouble());
                 }
+                const auto previousQuality = effectiveQuality();
                 supports4K = flag(*metadata, "supports4K");
+                if (!supports4K && fixedQuality == 0u) fixedQuality.reset();
+                updateQualityIfChanged(previousQuality);
                 const bool wasAllowed = allowed;
                 allowed = flag(*metadata, "inputPermitted"); receivedSurface = true;
                 if (wasAllowed && !allowed) releaseControl();

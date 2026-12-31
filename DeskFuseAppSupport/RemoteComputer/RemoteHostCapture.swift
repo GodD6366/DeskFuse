@@ -796,6 +796,7 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
 
         let target: RemoteCaptureTargetInfo? = stateLock.withLock {
             showsMenuBar = visible
+            lastTitlebarSampleAt = 0
             hasMenuBar = region.hasMenuBar
             currentSourceRect = region.sourceRect
             currentQuartzBounds = region.quartzBounds
@@ -1048,13 +1049,15 @@ public final class RemoteCaptureStreamSession: @unchecked Sendable {
         if kind == .application {
             let now = CFAbsoluteTimeGetCurrent()
             let shouldSample = stateLock.withLock { () -> Bool in
-                guard now - lastTitlebarSampleAt >= 1.25 else { return false }
+                // 首帧可能早于 startCapture 返回。此时不提前发送分辨率协商需要的画面信息。
+                guard stream != nil, !showsMenuBar, now - lastTitlebarSampleAt >= 1.25 else { return false }
                 lastTitlebarSampleAt = now
                 return true
             }
             if shouldSample, let pixels = RemoteTitlebarSampler.cornerRadiusPixels(buffer: pixelBuffer) {
+                // 编码档位可能已把采集画面缩小，用实际采集宽度换算回远端逻辑点。
+                let points = (pixels * Double(logicalSize.width) / Double(CVPixelBufferGetWidth(pixelBuffer))).rounded()
                 let changed = stateLock.withLock { () -> Bool in
-                    let points = (pixels / max(1, currentScaleFactor)).rounded()
                     guard lastCornerRadius != points else { return false }
                     lastCornerRadius = points
                     return true

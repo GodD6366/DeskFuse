@@ -34,19 +34,19 @@ enum SettingsGroup: String, CaseIterable {
 
     var topic: SettingsTopic? {
         switch self {
-        case .appearance, .operation: .basics
+        case .appearance, .operation, .permissions: .basics
         case .layout, .trail, .crossing, .input, .shortcuts: .input
         case .panel, .history: .clipboard
         case .drag, .shelf: .files
         case .features: .features
-        case .permissions, .updates, .diagnostics, .audio: nil
+        case .updates, .diagnostics, .audio: nil
         }
     }
 }
 
 struct SettingsPageView: View {
     @ObservedObject var runtime: AppRuntime
-    @Binding var category: NativeSettingsCategory
+    let category: NativeSettingsCategory
     @Binding var topic: SettingsTopic
     @Binding var generalQuery: String
     let featureTarget: NativeFeature?
@@ -82,7 +82,7 @@ struct SettingsPageView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if category == .general {
+            if category != .about {
                 generalToolbar
                     .frame(maxWidth: DFMetrics.formMaxWidth)
                     .padding(.horizontal, DFMetrics.pageInset)
@@ -92,11 +92,8 @@ struct SettingsPageView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: DFSpace.l) {
                         preferenceNotices
-                        switch category {
-                        case .general: general(proxy)
-                        case .permissions: PermissionsPage()
-                        case .about: about
-                        }
+                        if category == .about { about }
+                        else { general(proxy) }
                     }
                     .frame(maxWidth: DFMetrics.formMaxWidth, alignment: .leading)
                     .frame(maxWidth: .infinity)
@@ -148,7 +145,7 @@ struct SettingsPageView: View {
         HStack(spacing: DFSpace.m) {
             if searchWords.isEmpty {
                 DFSegmented(options: SettingsTopic.allCases.map { ($0, $0.rawValue) }, selection: $topic)
-                    .accessibilityLabel("通用设置分组")
+                    .accessibilityLabel("设置分组")
             } else {
                 Button("返回\(topic.rawValue)") { generalQuery = "" }
                     .buttonStyle(.df(.secondary, compact: true))
@@ -170,6 +167,15 @@ struct SettingsPageView: View {
         }
         if groups.contains(.appearance) { appearanceSettings }
         if groups.contains(.operation) { operationSettings }
+        if groups.contains(.permissions) {
+            PermissionsPage()
+                .id(SettingsGroup.permissions)
+                .task(id: category) {
+                    guard category == .permissions, searchWords.isEmpty else { return }
+                    await Task.yield()
+                    if !Task.isCancelled { proxy.scrollTo(SettingsGroup.permissions, anchor: .top) }
+                }
+        }
         inputSettings(groups)
         if groups.contains(.panel) { clipboardShortcut }
         if groups.contains(.history) {
@@ -202,20 +208,11 @@ struct SettingsPageView: View {
     }
 
     @ViewBuilder private func relatedSettings(_ groups: Set<SettingsGroup>) -> some View {
-        if groups.contains(.permissions) || groups.contains(.updates) {
+        if groups.contains(.updates) {
             DFSection("其他设置", icon: .settings, padding: DFSpace.m) {
-                if groups.contains(.permissions) {
-                    DFSettingRow(title: "权限", detail: "输入监控、辅助功能、录屏、定位、麦克风与访达右键扩展") {
-                        Button("查看权限") { category = .permissions }
-                            .buttonStyle(.df(.secondary, compact: true))
-                    }
-                }
-                if groups.contains(.permissions) && groups.contains(.updates) { DFDivider() }
-                if groups.contains(.updates) {
-                    DFSettingRow(title: "关于 DeskFuse", detail: "版本、软件更新、支持链接与许可") {
-                        Button("前往关于") { category = .about }
-                            .buttonStyle(.df(.secondary, compact: true))
-                    }
+                DFSettingRow(title: "关于 DeskFuse", detail: "版本、软件更新、支持链接与许可") {
+                    Button("前往关于") { openPage(.about) }
+                        .buttonStyle(.df(.secondary, compact: true))
                 }
             }
         }

@@ -77,7 +77,7 @@ public sealed partial class MainWindow
             {
                 RebuildUpdateOverlay();
             }
-            if (_pages.TryGetValue(NavPage.Settings, out var page) && page is SettingsPage settingsPage)
+            if (_pages.TryGetValue(NavPage.About, out var page) && page is SettingsPage settingsPage)
             {
                 settingsPage.RefreshUpdates();
             }

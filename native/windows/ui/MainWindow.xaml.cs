@@ -53,8 +53,8 @@ public sealed partial class MainWindow : Window, IAppShell
     private readonly string? _capturePanelDir;
     private readonly Dictionary<NavPage, FrameworkElement> _pages = new();
     private readonly Dictionary<NavPage, (bool Active, bool Dark, string? Detail)> _navAppearance = new();
-    private readonly List<(NavPage Page, SettingsTab Tab)> _backStack = new();
-    private readonly List<(NavPage Page, SettingsTab Tab)> _forwardStack = new();
+    private readonly List<NavPage> _backStack = new();
+    private readonly List<NavPage> _forwardStack = new();
 
     private WndProcDelegate? _wndProcDelegate;
     private IntPtr _prevWndProc = IntPtr.Zero;
@@ -71,7 +71,6 @@ public sealed partial class MainWindow : Window, IAppShell
 
     private NavPage _currentPage = NavPage.Clipboard;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _retentionTimer;
-    private SettingsTab _settingsTab = SettingsTab.General;
     private bool _sidebarVisible = true;
     private bool _isNavigatingHistory;
     private string _themePreference = "system";
@@ -545,6 +544,7 @@ public sealed partial class MainWindow : Window, IAppShell
         _pages[NavPage.Files] = new FilesPage(this);
         _pages[NavPage.Devices] = new DevicesPage(this);
         _pages[NavPage.Settings] = new SettingsPage(this);
+        _pages[NavPage.About] = new SettingsPage(this, isAbout: true);
 
         foreach (var page in _pages.Values)
         {
@@ -558,33 +558,34 @@ public sealed partial class MainWindow : Window, IAppShell
         if (!_remoteTimer.IsRunning) _remoteTimer.Start();
     }
 
-    public void Navigate(NavPage page) => NavigateInternal(page, recordHistory: true);
-
-    public void NavigateSettings(SettingsTab tab) => NavigateInternal(NavPage.Settings, true, tab);
+    public void Navigate(NavPage page)
+    {
+        NavigateInternal(page, recordHistory: true);
+        if (_pages[page] is SettingsPage settings) settings.ShowOverview();
+    }
 
     private void NavigateClipboardSettings()
     {
-        NavigateSettings(SettingsTab.General);
+        NavigateInternal(NavPage.Settings, recordHistory: true);
         ((SettingsPage)_pages[NavPage.Settings]).ShowClipboardSettings();
     }
 
-    private void NavigateInternal(NavPage page, bool recordHistory, SettingsTab? tab = null)
+    private void NavigatePermissions()
     {
-        var destination = tab ?? _settingsTab;
-        if (recordHistory && !_isNavigatingHistory &&
-            (page != _currentPage || (page == NavPage.Settings && destination != _settingsTab)))
+        NavigateInternal(NavPage.Settings, recordHistory: true);
+        ((SettingsPage)_pages[NavPage.Settings]).ShowPermissions();
+    }
+
+    private void NavigateInternal(NavPage page, bool recordHistory)
+    {
+        if (recordHistory && !_isNavigatingHistory && page != _currentPage)
         {
-            _backStack.Add((_currentPage, _settingsTab));
+            _backStack.Add(_currentPage);
             if (_backStack.Count > 50) _backStack.RemoveAt(0);
             _forwardStack.Clear();
         }
         if (_currentPage == NavPage.Input && page != NavPage.Input) CancelLayoutEdit();
         _currentPage = page;
-        if (page == NavPage.Settings)
-        {
-            _settingsTab = destination;
-            ((SettingsPage)_pages[page]).SelectTab(destination, !_sidebarVisible);
-        }
         foreach (var kv in _pages)
         {
             kv.Value.Visibility = kv.Key == page ? Visibility.Visible : Visibility.Collapsed;
@@ -807,7 +808,6 @@ public sealed partial class MainWindow : Window, IAppShell
         }, 15, secondary);
         HelpButton.Content = DFIcons.Make(DFIconKind.HelpCircle, 15, secondary);
         QuickPreviewCloseBtn.Content = DFIcons.Make(DFIconKind.X, 15, secondary);
-        TopBarChevronHost.Content = DFIcons.Make(DFIconKind.ChevronRight, 11.5, DFTheme.Brush("DFTertiaryTextBrush"));
     }
 
     private void UpdateNavigationVisuals()
@@ -845,18 +845,6 @@ public sealed partial class MainWindow : Window, IAppShell
         ConfigureNavButton(NavDevices, NavPage.Devices, DFIconKind.Laptop, "设备", devicesTrail);
         ConfigureNavButton(NavSettings, NavPage.Settings, DFIconKind.Settings, "设置", null);
 
-        SettingsNavigation.Visibility = _currentPage == NavPage.Settings ? Visibility.Visible : Visibility.Collapsed;
-        if (_currentPage == NavPage.Settings)
-        {
-            foreach (Button item in SettingsNavigation.Children)
-            {
-                var active = (SettingsTab)item.Tag == _settingsTab;
-                item.Background = active ? DFTheme.Brush("DFSidebarActiveBgBrush") : new SolidColorBrush(Colors.Transparent);
-                item.BorderBrush = active ? DFTheme.Brush("DFGlassBlockBorderBrush") : new SolidColorBrush(Colors.Transparent);
-                item.Foreground = DFTheme.Brush(active ? "DFPrimaryTextBrush" : "DFSecondaryTextBrush");
-                item.FontWeight = active ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
-            }
-        }
         BackButton.IsEnabled = _backStack.Count > 0;
         ForwardButton.IsEnabled = _forwardStack.Count > 0;
     }
@@ -920,25 +908,15 @@ public sealed partial class MainWindow : Window, IAppShell
             NavPage.Files => (DFIconKind.ArrowUpDown, "局域网传输"),
             NavPage.Devices => (DFIconKind.Laptop, "设备"),
             NavPage.Settings => (DFIconKind.Settings, "设置"),
+            NavPage.About => (DFIconKind.Info, "关于"),
             _ => (DFIconKind.Clipboard, "剪贴板"),
         };
 
         TopBarIconHost.Content = DFIcons.Make(icon, 15, DFTheme.Brush("DFAccentBrush"), 1.9);
         TopBarTitle.Text = title;
 
-        if (_currentPage == NavPage.Settings)
-        {
-            TopBarTitleColumn.Width = GridLength.Auto;
-            TopBarSubColumn.Width = new GridLength(1, GridUnitType.Star);
-            TopBarSubPanel.Visibility = Visibility.Visible;
-            TopBarSubtitle.Text = SettingsPage.TabTitle(_settingsTab);
-        }
-        else
-        {
-            TopBarTitleColumn.Width = new GridLength(1, GridUnitType.Star);
-            TopBarSubColumn.Width = new GridLength(0);
-            TopBarSubPanel.Visibility = Visibility.Collapsed;
-        }
+        NavAbout.Background = _currentPage == NavPage.About
+            ? DFTheme.Brush("DFSidebarActiveBgBrush") : new SolidColorBrush(Colors.Transparent);
 
         ScheduleRefreshTitleBarRegions();
     }
@@ -1002,6 +980,7 @@ public sealed partial class MainWindow : Window, IAppShell
         _historyWindow?.ApplyTheme(_themePreference);
         BrandMarkImage.Source = new BitmapImage(
             new Uri(useDark ? "ms-appx:///Assets/DeskFuse-icon-dark.png" : "ms-appx:///Assets/DeskFuse-icon-light.png"));
+        SidebarBrandMarkImage.Source = BrandMarkImage.Source;
 
         if (AppWindowTitleBar.IsCustomizationSupported())
         {
@@ -1134,7 +1113,7 @@ public sealed partial class MainWindow : Window, IAppShell
     {
         if (CurrentState.NewPairingPaused)
         {
-            ShowToast("请先在「设置 → 通用」关闭「暂停新配对」");
+            ShowToast("请先在「设置 → 常规」关闭「暂停新配对」");
             return;
         }
         if (_activePairDialog is not null || _incomingPairDialogOpen || _historyCleanupOpen) return;
@@ -1833,9 +1812,9 @@ public sealed partial class MainWindow : Window, IAppShell
         if (_backStack.Count == 0) return;
         var target = _backStack[^1];
         _backStack.RemoveAt(_backStack.Count - 1);
-        _forwardStack.Add((_currentPage, _settingsTab));
+        _forwardStack.Add(_currentPage);
         _isNavigatingHistory = true;
-        try { NavigateInternal(target.Page, false, target.Tab); }
+        try { NavigateInternal(target, recordHistory: false); }
         finally { _isNavigatingHistory = false; }
     }
 
@@ -1844,9 +1823,9 @@ public sealed partial class MainWindow : Window, IAppShell
         if (_forwardStack.Count == 0) return;
         var target = _forwardStack[^1];
         _forwardStack.RemoveAt(_forwardStack.Count - 1);
-        _backStack.Add((_currentPage, _settingsTab));
+        _backStack.Add(_currentPage);
         _isNavigatingHistory = true;
-        try { NavigateInternal(target.Page, false, target.Tab); }
+        try { NavigateInternal(target, recordHistory: false); }
         finally { _isNavigatingHistory = false; }
     }
 
@@ -1857,7 +1836,6 @@ public sealed partial class MainWindow : Window, IAppShell
         SidebarContainer.Visibility = _sidebarVisible ? Visibility.Visible : Visibility.Collapsed;
         TitleBarLeftBrandHost.Width = _sidebarVisible ? 198 : double.NaN;
         MainStageCard.Margin = new Thickness(_sidebarVisible ? 0 : 8, 0, 8, 8);
-        if (_currentPage == NavPage.Settings) ((SettingsPage)_pages[NavPage.Settings]).SelectTab(_settingsTab, !_sidebarVisible);
         ToolTipService.SetToolTip(SidebarToggleButton, _sidebarVisible ? "收起侧栏" : "显示侧栏");
         MenuToggleSidebar.Text = _sidebarVisible ? "隐藏侧栏" : "显示侧栏";
         RefreshUpdateChrome();
@@ -1880,11 +1858,11 @@ public sealed partial class MainWindow : Window, IAppShell
         var rows = new (string Keys, string Desc)[]
         {
             ("Ctrl + 1 ~ 6", "快速切换 剪贴板 / 键鼠共享 / 远程控制 / 局域网传输 / 设备 / 设置"),
-            (HistoryHotkeyEnabled && _historyHotkeyRegistered ? HistoryHotkeyLabel : "可设置", "全局打开剪贴板历史弹窗（设置 → 通用 → 剪贴板）"),
-            ("Alt + ← / →", "后退或前进，也可在设置分类间切换"),
+            (HistoryHotkeyEnabled && _historyHotkeyRegistered ? HistoryHotkeyLabel : "可设置", "全局打开剪贴板历史弹窗（设置 → 剪贴板）"),
+            ("Alt + ← / →", "后退或前进"),
             ("Alt + M", "在远程窗口打开控制菜单"),
             ("Alt + Enter", "在远程窗口切换全屏"),
-            ("Ctrl + F", "聚焦剪贴板或通用设置的搜索框"),
+            ("Ctrl + F", "聚焦剪贴板或设置的搜索框"),
             ("Space", "快速预览选中的剪贴板文字或原比例图片"),
             ("Ctrl + Alt + F11", "全局切换将本机键鼠共享到 Mac"),
             ("Ctrl + Alt + Esc", "紧急退出键鼠共享，立即交还本机控制权"),
@@ -1976,7 +1954,7 @@ public sealed partial class MainWindow : Window, IAppShell
                         cp.FocusSearch();
                         e.Handled = true;
                     }
-                    else if (_currentPage == NavPage.Settings && _settingsTab == SettingsTab.General)
+                    else if (_currentPage == NavPage.Settings)
                     {
                         e.Handled = ((SettingsPage)_pages[NavPage.Settings]).FocusSearch();
                     }

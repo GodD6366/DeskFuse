@@ -11,8 +11,15 @@ final class RemoteProxyWindow: NSWindow {
     override var canBecomeMain: Bool { true }
 }
 
+/// 控制条只接收自己的鼠标操作，键盘和输入法焦点始终留在远程画布。
 @MainActor
-final class RemoteAppWindowModel: ObservableObject {
+private final class RemoteAppControlsPanel: NSPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+final class RemoteAppWindowModel: ObservableObject, RemoteResolutionModel {
     let isWindowsHost: Bool
     @Published var appName: String
     @Published var windowTitle: String
@@ -26,7 +33,7 @@ final class RemoteAppWindowModel: ObservableObject {
     @Published var controlPaused = false
     var canControl: Bool { isStreaming && inputPermitted && !controlPaused && applicationState == .active }
     var controlsVisible: Bool { controlPaused || controlsRevealed || capsuleHovered || menuOpen || !isStreaming }
-    @Published var quality: RemoteQualityPreset = .ultra
+    @Published var manualQuality: RemoteQualityPreset?
     @Published var supports4K = false
     @Published var stats = RemoteStreamStats()
     @Published var availableWindows: [RemoteAppWindowInfo] = []
@@ -36,15 +43,17 @@ final class RemoteAppWindowModel: ObservableObject {
     @Published var applicationState: RemoteApplicationWindowState = .active
     @Published var crossAppHint: RemoteCrossAppHint?
     @Published var controlsRevealed = false
+    @Published var controlsOutside = false
     @Published var capsuleHovered = false {
         didSet { onCapsuleHoverChanged?(capsuleHovered) }
     }
     @Published var menuOpen = false
     @Published var titlebarTint: RemoteTitlebarTint?
     /// 跟随远端窗口真实圆角裁切，避免两层圆角之间露出黑边。
-    @Published var windowCornerRadius: CGFloat = DFRadius.card
+    @Published var windowCornerRadius: CGFloat = DFRadius.window
     @Published var seamlessNativeChrome: Bool {
         didSet {
+            guard oldValue != seamlessNativeChrome else { return }
             UserDefaults.standard.set(seamlessNativeChrome, forKey: Self.chromeModeDefaultsKey)
             onChromeStyleChanged?(seamlessNativeChrome)
         }
@@ -95,6 +104,9 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
     private let model: RemoteAppWindowModel
     private let canvasView = RemoteVideoCanvasView(mode: .application)
     private var hostingController: NSHostingController<RemoteAppWindowOverlayView>?
+    private let controlsPanel = RemoteAppControlsPanel(
+        contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false
+    )
 
     private var resizeDebounceTask: Task<Void, Never>?
     private var hideControlsTask: Task<Void, Never>?
@@ -108,6 +120,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
     /// 对端最近一次上报的画面逻辑尺寸与缩放，用来判断本机窗口是否已经贴合画面。
     private var surfaceSize = CGSize.zero
     private var surfaceScale: Double = 0
+    private var remoteCornerRadius: CGFloat = DFRadius.window
     /// 本机窗口相对远端画面的显示缩放（<= 1）。远端窗口比本机屏幕大时只在本机等比缩小显示，
     /// 远端应用保持原尺寸；本机窗口尺寸换算回远端逻辑尺寸时要除以它，避免把远端窗口改小。
     private var viewScale: CGFloat = 1
@@ -208,6 +221,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
         window?.makeKeyAndOrderFront(nil)
         window?.makeFirstResponder(canvasView)
         NSApp.activate(ignoringOtherApps: true)
+        layoutControls()
         updateStreamPauseState()
     }
 
@@ -218,7 +232,6 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
 
     func reconnect() {
         model.supports4K = false
-        if model.quality == .uhd { model.quality = .ultra }
         model.failureMessage = nil
         model.failureCode = .generic
         model.isConnecting = true
@@ -242,16 +255,6 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
                 RemoteWindowManager.shared.openFallbackPhysicalDesktop(session: session)
                 self.window?.close()
             },
-            onToggleMenuBar: { [weak self] in
-                guard let self else { return }
-                let next = !self.model.showsMenuBar
-                self.model.showsMenuBar = next
-                self.computerSession?.setMenuBarVisible(sessionID: self.sessionID, visible: next)
-            },
-            onSelectWindow: { [weak self] windowID in
-                guard let self else { return }
-                self.computerSession?.focusAppWindow(sessionID: self.sessionID, windowID: windowID)
-            },
             onActivateOrNewWindow: { [weak self] in
                 guard let self else { return }
                 self.computerSession?.activateOrNewWindow(sessionID: self.sessionID)
@@ -265,18 +268,8 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
             onDismissCrossApp: { [weak self] in
                 self?.dismissCrossAppHint()
             },
-            onSelectQuality: { [weak self] quality in
-                guard let self else { return }
-                self.model.quality = quality
-                self.computerSession?.updateQuality(sessionID: self.sessionID, quality: quality)
-            },
-            onRefreshKeyFrame: { [weak self] in
-                guard let self else { return }
-                self.computerSession?.requestKeyFrame(sessionID: self.sessionID)
-            },
-            onToggleControl: { [weak self] in self?.toggleControl() },
-            onMinimize: { [weak self] in self?.window?.miniaturize(nil) },
-            onCloseWindow: { [weak self] in self?.window?.close() }
+            onCloseWindow: { [weak self] in self?.window?.close() },
+            onVisibilityChange: { [weak self] in self?.layoutControls() }
         )
         let hosting = NSHostingController(rootView: rootView)
         hosting.sizingOptions = []
@@ -286,6 +279,115 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
         self.hostingController = hosting
         window.contentViewController = hosting
         window.initialFirstResponder = canvasView
+
+        let bar = RemoteAppControlBar(
+            model: model,
+            onToggleMenuBar: { [weak self] in self?.toggleMenuBar() },
+            onToggleControl: { [weak self] in self?.toggleControl() },
+            onShowOptions: { [weak self] in self?.showOptionsMenu() },
+            onCloseWindow: { [weak self] in self?.window?.close() }
+        )
+        let barHost = NSHostingController(rootView: bar)
+        barHost.sizingOptions = []
+        controlsPanel.isOpaque = false
+        controlsPanel.backgroundColor = .clear
+        controlsPanel.hasShadow = true
+        controlsPanel.hidesOnDeactivate = false
+        controlsPanel.isReleasedWhenClosed = false
+        controlsPanel.acceptsMouseMovedEvents = true
+        controlsPanel.collectionBehavior = [.fullScreenAuxiliary, .ignoresCycle]
+        controlsPanel.contentViewController = barHost
+    }
+
+    /// 子窗口不参与画布尺寸计算，内外切换时不会重设远程分辨率或改变输入坐标。
+    private func layoutControls() {
+        guard !closed, let window, window.isVisible, !window.isMiniaturized,
+              model.controlsVisible, let screen = window.screen ?? NSScreen.main else {
+            detachControls()
+            return
+        }
+        let visible = screen.visibleFrame
+        let content = window.convertToScreen(window.contentLayoutRect)
+        let height = DFMetrics.controlHeight
+        let width = min(600, content.width, visible.width)
+        let outside = !window.styleMask.contains(.fullScreen) && window.frame.maxY + height <= visible.maxY
+        let above = min(window.frame.maxY + DFSpace.xs, visible.maxY - height)
+        let x = min(max((content.midX - width / 2).rounded(), visible.minX), visible.maxX - width)
+        let y = outside ? above : min(content.maxY, visible.maxY) - DFSpace.s - height
+        let frame = NSRect(x: x, y: max(y, visible.minY), width: width, height: height)
+        if model.controlsOutside != outside { model.controlsOutside = outside }
+        if controlsPanel.frame != frame { controlsPanel.setFrame(frame, display: true) }
+        if controlsPanel.parent !== window {
+            window.addChildWindow(controlsPanel, ordered: .above)
+        }
+        if !controlsPanel.isVisible { controlsPanel.orderFront(nil) }
+    }
+
+    private func detachControls() {
+        guard let parent = controlsPanel.parent else { return }
+        parent.removeChildWindow(controlsPanel)
+        controlsPanel.orderOut(nil)
+        if model.capsuleHovered { model.capsuleHovered = false }
+    }
+
+    private func toggleMenuBar() {
+        model.showsMenuBar.toggle()
+        computerSession?.setMenuBarVisible(sessionID: sessionID, visible: model.showsMenuBar)
+    }
+
+    private func showOptionsMenu() {
+        guard !model.menuOpen, controlsPanel.isVisible else { return }
+        model.menuOpen = true
+        defer {
+            model.menuOpen = false
+            // 系统菜单跟踪期间可能收不到退出悬停事件。
+            model.capsuleHovered = controlsPanel.isVisible && controlsPanel.frame.contains(NSEvent.mouseLocation)
+        }
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        if model.canControl && (model.hasMenuBar || model.showsMenuBar) {
+            menu.desktopAction("显示远程系统菜单栏", checked: model.showsMenuBar, action: toggleMenuBar)
+            menu.addItem(.separator())
+        }
+        if model.canControl && model.availableWindows.count > 1 {
+            menu.addItem(.sectionHeader(title: "置前应用窗口"))
+            for appWindow in model.availableWindows {
+                menu.desktopAction(appWindow.title, checked: appWindow.windowID == model.activeWindowID) {
+                    self.computerSession?.focusAppWindow(sessionID: self.sessionID, windowID: appWindow.windowID)
+                }
+            }
+            menu.addItem(.separator())
+        }
+        menu.addItem(.sectionHeader(title: "分辨率"))
+        menu.addResolutionOptions(model: model, pixels: canvasView.videoSize) { [weak self] selection in
+            guard let self, let quality = self.model.selectQuality(selection) else { return }
+            self.computerSession?.updateQuality(sessionID: self.sessionID, quality: quality)
+        }
+        menu.addItem(.separator())
+        menu.desktopAction("刷新画面（重新同步关键帧）") {
+            self.computerSession?.requestKeyFrame(sessionID: self.sessionID)
+        }
+        if !model.isWindowsHost {
+            menu.addItem(.separator())
+            menu.addItem(.sectionHeader(title: "清晰度"))
+            for option in RemoteAppClarity.allCases {
+                menu.desktopAction(option.title, checked: model.clarity == option) { self.model.clarity = option }
+            }
+        }
+        menu.addItem(.separator())
+        menu.addItem(.sectionHeader(title: "窗口外观"))
+        menu.desktopAction("无缝本机应用样式", checked: model.seamlessNativeChrome) {
+            self.model.seamlessNativeChrome = true
+        }
+        menu.desktopAction("融合标准标题栏", checked: !model.seamlessNativeChrome) {
+            self.model.seamlessNativeChrome = false
+        }
+        menu.addItem(.separator())
+        menu.desktopAction("重新连接", action: reconnect)
+        menu.desktopAction("最小化本机窗口（⌃⌥⌘M）") { self.window?.miniaturize(nil) }
+        menu.desktopAction("关闭远程窗口（⌃⌥⌘W）") { self.window?.close() }
+        let anchor = NSPoint(x: controlsPanel.frame.maxX - menu.size.width, y: controlsPanel.frame.minY - DFSpace.xs)
+        menu.popUp(positioning: nil, at: anchor, in: nil)
     }
 
     private func applyChromeStyle() {
@@ -296,7 +398,6 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
             window.isOpaque = false
             window.backgroundColor = .clear
             window.appearance = nil
-            canvasView.cornerRadius = model.windowCornerRadius
         } else {
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             window.titleVisibility = .visible
@@ -307,7 +408,26 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
             window.standardWindowButton(.closeButton)?.isHidden = false
             window.standardWindowButton(.miniaturizeButton)?.isHidden = false
             window.standardWindowButton(.zoomButton)?.isHidden = false
-            canvasView.cornerRadius = 0
+        }
+        updateWindowCorners()
+        layoutControls()
+    }
+
+    private func updateWindowCorners() {
+        guard let window else { return }
+        let content = window.contentLayoutRect.size
+        let scale = surfaceSize.width > 0 && surfaceSize.height > 0
+            ? min(content.width / surfaceSize.width, content.height / surfaceSize.height) : viewScale
+        let backing = max(1, window.backingScaleFactor)
+        let radius = model.seamlessNativeChrome && !window.styleMask.contains(.fullScreen)
+            ? min(40, (remoteCornerRadius * scale * backing).rounded(.up) / backing) : 0
+        if model.windowCornerRadius != radius { model.windowCornerRadius = radius }
+        if canvasView.cornerRadius != radius { canvasView.cornerRadius = radius }
+        if let layer = hostingController?.view.layer, layer.cornerRadius != radius {
+            layer.cornerCurve = .continuous
+            layer.cornerRadius = radius
+            layer.masksToBounds = radius > 0
+            window.invalidateShadow()
         }
     }
 
@@ -372,6 +492,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
     }
 
     private func updateHoverReveal(nearTop: Bool, hideDelay: Duration = .milliseconds(360)) {
+        guard !closed else { return }
         if nearTop || model.capsuleHovered {
             hideControlsTask?.cancel()
             hideControlsTask = nil
@@ -455,13 +576,15 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
             clientMaxHeight: Int(visible.height.rounded()),
             scaleFactor: scale,
             showsMenuBar: model.showsMenuBar,
-            quality: model.quality,
+            quality: model.effectiveQuality,
             callbacks: callbacks
         )
     }
 
     private func handleSurfaceUpdate(_ meta: RemoteSurfaceMetadata) {
-        model.supports4K = meta.supports4K == true
+        if let quality = model.updateResolutionSupport(meta.supports4K == true) {
+            computerSession?.updateQuality(sessionID: sessionID, quality: quality)
+        }
         model.windowTitle = meta.title
         model.inputPermitted = meta.inputPermitted
         model.showsMenuBar = meta.showsMenuBar
@@ -470,13 +593,16 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
         updateInputState()
         if let wid = meta.windowID { model.activeWindowID = wid }
         if let windows = meta.availableWindows { model.availableWindows = windows }
-        if let radius = meta.windowCornerRadius {
-            let clamped = CGFloat(min(40, max(0, radius)))
-            if model.windowCornerRadius != clamped {
-                model.windowCornerRadius = clamped
-                if model.seamlessNativeChrome { canvasView.cornerRadius = clamped }
-            }
+        if meta.showsMenuBar {
+            remoteCornerRadius = 0
+        } else if let radius = meta.windowCornerRadius, radius.isFinite,
+                  radius > 0 || !meta.isVirtualDisplay {
+            remoteCornerRadius = min(40, max(0, CGFloat(radius)))
+        } else {
+            // 旧版虚拟屏把不透明的桌面背景误报成直角。
+            remoteCornerRadius = model.isWindowsHost ? DFRadius.control : DFRadius.window
         }
+        defer { updateWindowCorners() }
         if let tint = meta.titlebarTint {
             model.titlebarTint = tint
             if let window { applyTitlebarTint(to: window) }
@@ -624,6 +750,8 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
     // 否则窗口和画面比例不一致，窗口里会留黑边。
     // 本机程序化贴合远端画面（isSyncingLocalWindowSize）不回推对端，防止首帧触发反馈缩裁。
     func windowDidResize(_ notification: Notification) {
+        updateWindowCorners()
+        layoutControls()
         guard !isSyncingLocalWindowSize else { return }
         if !hasSyncedInitialSize {
             userHasResized = true
@@ -633,15 +761,23 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
         scheduleDebouncedVirtualResize()
     }
 
+    func windowDidMove(_ notification: Notification) { layoutControls() }
+
+    func windowDidChangeScreen(_ notification: Notification) { layoutControls() }
+
     func windowDidChangeBackingProperties(_ notification: Notification) {
+        updateWindowCorners()
+        layoutControls()
         scheduleDebouncedVirtualResize()
     }
 
     func windowDidMiniaturize(_ notification: Notification) {
+        detachControls()
         updateStreamPauseState()
     }
 
     func windowDidDeminiaturize(_ notification: Notification) {
+        layoutControls()
         updateStreamPauseState()
     }
 
@@ -662,6 +798,8 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
     func windowWillClose(_ notification: Notification) {
         guard !closed else { return }
         closed = true
+        detachControls()
+        controlsPanel.close()
         resizeDebounceTask?.cancel()
         hideControlsTask?.cancel()
         crossAppDismissTask?.cancel()
@@ -681,16 +819,11 @@ private struct RemoteAppWindowOverlayView: View {
     let canvas: RemoteVideoCanvasView
     let onReconnect: () -> Void
     let onFallbackDesktop: () -> Void
-    let onToggleMenuBar: () -> Void
-    let onSelectWindow: (UInt32) -> Void
     let onActivateOrNewWindow: () -> Void
     let onOpenCrossApp: (RemoteCrossAppHint) -> Void
     let onDismissCrossApp: () -> Void
-    let onSelectQuality: (RemoteQualityPreset) -> Void
-    let onRefreshKeyFrame: () -> Void
-    let onToggleControl: () -> Void
-    let onMinimize: () -> Void
     let onCloseWindow: () -> Void
+    let onVisibilityChange: () -> Void
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
@@ -705,10 +838,10 @@ private struct RemoteAppWindowOverlayView: View {
             }
         }
         .background {
-            RoundedRectangle(cornerRadius: model.seamlessNativeChrome ? model.windowCornerRadius : 0, style: .continuous)
+            RoundedRectangle(cornerRadius: model.windowCornerRadius, style: .continuous)
                 .fill(model.isStreaming ? Color.black.opacity(0.92) : Color(nsColor: .windowBackgroundColor))
         }
-        .clipShape(RoundedRectangle(cornerRadius: model.seamlessNativeChrome ? model.windowCornerRadius : 0, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: model.windowCornerRadius, style: .continuous))
         .overlay {
             if model.seamlessNativeChrome {
                 RoundedRectangle(cornerRadius: model.windowCornerRadius, style: .continuous)
@@ -716,21 +849,16 @@ private struct RemoteAppWindowOverlayView: View {
                     .allowsHitTesting(false)
             }
         }
+        .onChange(of: model.controlsVisible) { _, _ in onVisibilityChange() }
         .overlay(alignment: .top) {
-            VStack(spacing: DFSpace.xs) {
-                floatingCapsule
-                    .padding(.top, DFSpace.s)
-                    .opacity(model.controlsVisible ? 1 : 0)
-                    .animation(DFMotion.snappy, value: model.controlsVisible)
-                    .allowsHitTesting(model.controlsVisible)
-
-                if let hint = model.crossAppHint, model.isStreaming {
-                    crossAppBanner(hint)
-                        .transition(.move(edge: .top).combined(with: .opacity))
-                }
+            if let hint = model.crossAppHint, model.isStreaming {
+                crossAppBanner(hint)
+                    .padding(.top, model.controlsVisible && !model.controlsOutside
+                             ? DFMetrics.controlHeight + DFSpace.m : DFSpace.s)
+                    .transition(.move(edge: .top).combined(with: .opacity))
             }
-            .animation(DFMotion.snappy, value: model.crossAppHint)
         }
+        .animation(DFMotion.snappy, value: model.crossAppHint)
         .overlay(alignment: .bottom) {
             if model.isStreaming && !model.inputPermitted {
                 HStack(spacing: DFSpace.xs) {
@@ -870,6 +998,15 @@ private struct RemoteAppWindowOverlayView: View {
         .shadow(color: Color.black.opacity(0.35), radius: 10, y: 3)
         .environment(\.colorScheme, .dark)
     }
+}
+
+private struct RemoteAppControlBar: View {
+    @ObservedObject var model: RemoteAppWindowModel
+    let onToggleMenuBar: () -> Void
+    let onToggleControl: () -> Void
+    let onShowOptions: () -> Void
+    let onCloseWindow: () -> Void
+    @Environment(\.colorScheme) private var scheme
 
     private func capsuleAction(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
@@ -884,14 +1021,15 @@ private struct RemoteAppWindowOverlayView: View {
         .fixedSize()
     }
 
-    private var floatingCapsule: some View {
+    var body: some View {
         HStack(spacing: DFSpace.xs) {
             RemoteWindowDragHandle(
                 icon: model.appIcon,
                 title: model.appName,
                 subtitle: model.peerName
             )
-            .frame(height: 26)
+            .frame(maxWidth: .infinity)
+            .frame(height: DFMetrics.compactControlHeight)
             .layoutPriority(-1)
 
             if model.isStreaming && model.stats.fps > 0 && !model.controlPaused {
@@ -929,103 +1067,14 @@ private struct RemoteAppWindowOverlayView: View {
                 capsuleAction(model.controlPaused ? "恢复控制" : "暂停控制 ⌃⌥Esc", action: onToggleControl)
             }
 
-            Menu {
-                if model.canControl && (model.hasMenuBar || model.showsMenuBar) {
-                    Button {
-                        onToggleMenuBar()
-                    } label: {
-                        if model.showsMenuBar {
-                            Label("显示远程系统菜单栏", systemImage: "checkmark")
-                        } else {
-                            Text("显示远程系统菜单栏")
-                        }
-                    }
-                    Divider()
-                }
-
-                if model.canControl && model.availableWindows.count > 1 {
-                    Section("置前应用窗口") {
-                        ForEach(model.availableWindows) { win in
-                            Button {
-                                onSelectWindow(win.windowID)
-                            } label: {
-                                if win.windowID == model.activeWindowID {
-                                    Label(win.title, systemImage: "checkmark")
-                                } else {
-                                    Text(win.title)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Section("分辨率") {
-                    ForEach(RemoteQualityPreset.allCases) { preset in
-                        Button {
-                            onSelectQuality(preset)
-                        } label: {
-                            if preset == model.quality {
-                                Label(preset.title, systemImage: "checkmark")
-                            } else {
-                                Text(preset.title)
-                            }
-                        }
-                        .disabled(preset == .uhd && !model.supports4K)
-                    }
-                    Button("刷新画面（重新同步关键帧）", action: onRefreshKeyFrame)
-                }
-
-                if !model.isWindowsHost {
-                    Section("清晰度") {
-                        ForEach(RemoteAppClarity.allCases) { option in
-                            Button {
-                                model.clarity = option
-                            } label: {
-                                if option == model.clarity {
-                                    Label(option.title, systemImage: "checkmark")
-                                } else {
-                                    Text(option.title)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Section("窗口外观") {
-                    Button {
-                        model.seamlessNativeChrome = true
-                    } label: {
-                        if model.seamlessNativeChrome {
-                            Label("无缝本机应用样式", systemImage: "checkmark")
-                        } else {
-                            Text("无缝本机应用样式")
-                        }
-                    }
-                    Button {
-                        model.seamlessNativeChrome = false
-                    } label: {
-                        if !model.seamlessNativeChrome {
-                            Label("融合标准标题栏", systemImage: "checkmark")
-                        } else {
-                            Text("融合标准标题栏")
-                        }
-                    }
-                }
-
-                Divider()
-                Button("重新连接", action: onReconnect)
-                Button("最小化本机窗口（⌃⌥⌘M）", action: onMinimize)
-                Button("关闭远程窗口（⌃⌥⌘W）", action: onCloseWindow)
-            } label: {
+            Button(action: onShowOptions) {
                 Image(systemName: "ellipsis")
                     .font(DFType.caption.weight(.semibold))
                     .foregroundStyle(.primary)
                     .frame(width: 26, height: 26)
                     .contentShape(Circle())
             }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .frame(width: 26, height: 26)
+            .buttonStyle(.plain)
             .fixedSize()
             .accessibilityLabel("远程应用选项")
 
@@ -1047,10 +1096,8 @@ private struct RemoteAppWindowOverlayView: View {
         .padding(.leading, DFSpace.s)
         .padding(.trailing, DFSpace.xs + 2)
         .padding(.vertical, 3)
-        // 胶囊压在远端应用标题栏上，底色可能是深也可能是浅：固定用深色玻璃配白字，任何底上都能看清。
         .background(DFPalette.glassFloatingSurface(.dark), in: Capsule())
         .overlay(Capsule().strokeBorder(DFPalette.glassBlockBorder(.dark), lineWidth: DFMetrics.hairline))
-        .shadow(color: Color.black.opacity(0.35), radius: 10, y: 3)
         .environment(\.colorScheme, .dark)
         .onHover { hovering in
             model.capsuleHovered = hovering
@@ -1146,8 +1193,14 @@ private struct RemoteWindowDragHandle: NSViewRepresentable {
             invalidateIntrinsicContentSize()
         }
 
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            super.hitTest(point) == nil ? nil : self
+        }
+
         override func mouseDown(with event: NSEvent) {
-            window?.performDrag(with: event)
+            guard let parent = window?.parent else { return }
+            parent.makeKeyAndOrderFront(nil)
+            parent.performDrag(with: event)
         }
     }
 }

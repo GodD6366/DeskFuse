@@ -314,10 +314,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             next.didClose = { [weak self] in self?.controller = nil }
             controller = next
         }
-        if let settingsTopic {
-            controller?.state.settingsCategory = .general
-            controller?.state.settingsTopic = settingsTopic
-        }
+        if page == .settings { controller?.state.settingsTopic = settingsTopic ?? .basics }
         controller?.present(page)
     }
     @objc private func showHistoryPanel() { presentHistoryPanel(atPointer: true, statusButton: nil) }
@@ -1310,7 +1307,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
                              category: NativeSettingsCategory? = nil,
                              name: String, evidence: URL) async throws -> [String] {
         if let category { controller.state.settingsCategory = category }
-        controller.state.page = page
+        else { controller.state.page = page }
         if page.needsDevices { _ = controller.state.startDevices() }
         try await Task.sleep(for: .milliseconds(page == .remoteControl ? 4000 : 700))
         try snapshot(controller, at: evidence.appendingPathComponent("\(name).png"))

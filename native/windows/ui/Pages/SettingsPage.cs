@@ -18,7 +18,8 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
     private readonly IAppShell _shell;
     private EngineState _state = new();
     private ClipboardHistoryData _history = new();
-    private SettingsTab _tab = SettingsTab.General;
+    private readonly bool _isAbout;
+    private bool _revealPermissions;
     private enum GeneralGroup { Regular, Input, Clipboard, Files, Features }
     private static readonly string[] GroupTitles = ["常规", "键鼠与跨屏", "剪贴板", "文件与暂存", "功能管理"];
     private GeneralGroup _group;
@@ -26,14 +27,9 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
     private bool Searching => _terms.Length != 0;
     private sealed record SearchRow(string Text, string? Destination);
     private readonly HashSet<string> _searchDestinations = new();
+    private const string PermissionsDestination = "permissions";
 
     private readonly StackPanel _contentStack = new() { Spacing = 16, MaxWidth = 720 };
-    private readonly StackPanel _compactTabs = new()
-    {
-        Orientation = Orientation.Horizontal, Spacing = 2, Padding = new Thickness(3),
-        CornerRadius = new CornerRadius(18), HorizontalAlignment = HorizontalAlignment.Center,
-        Visibility = Visibility.Collapsed,
-    };
     private readonly ScrollViewer _scroll = new()
     {
         VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -59,14 +55,19 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
     private TextBlock? _logText;
     private Border? _updateSection;
 
-    public SettingsPage(IAppShell shell)
+    public SettingsPage(IAppShell shell, bool isAbout = false)
     {
         _shell = shell;
+        _isAbout = isAbout;
+        _scroll.Content = _contentStack;
+        if (_isAbout)
+        {
+            Content = _scroll;
+            return;
+        }
         var layout = new Grid();
         layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        layout.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         layout.RowDefinitions.Add(new RowDefinition());
-        layout.Children.Add(_compactTabs);
         var searchBar = new Grid();
         _generalSearch.Style = DFTheme.Style("DFSearchTextBox");
         AutomationProperties.SetName(_generalSearch, _generalSearch.PlaceholderText);
@@ -75,7 +76,6 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         searchBar.Children.Add(_searchIcon);
         _generalHeader.Children.Add(searchBar);
         _generalHeader.Children.Add(_groups);
-        Grid.SetRow(_generalHeader, 1);
         layout.Children.Add(_generalHeader);
         BuildGroupNavigation();
         PreviewKeyDown += (_, args) =>
@@ -91,12 +91,11 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         };
         _generalSearch.TextChanged += (_, _) =>
         {
-            if (_tab != SettingsTab.General) return;
+            if (_generalSearch.Text.Length != 0) _revealPermissions = false;
             Rebuild();
-            if (_scroll.IsLoaded) _scroll.ChangeView(null, 0, null, true);
+            if (!_revealPermissions && _scroll.IsLoaded) _scroll.ChangeView(null, 0, null, true);
         };
-        _scroll.Content = _contentStack;
-        Grid.SetRow(_scroll, 2);
+        Grid.SetRow(_scroll, 1);
         layout.Children.Add(_scroll);
         Content = layout;
     }
@@ -107,20 +106,30 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
 
     public bool FocusSearch()
     {
-        if (_tab != SettingsTab.General || IsKeyDown(VirtualKey.Menu) || IsKeyDown(VirtualKey.Shift)) return false;
+        if (_isAbout || IsKeyDown(VirtualKey.Menu) || IsKeyDown(VirtualKey.Shift)) return false;
         if (!_generalSearch.Focus(FocusState.Keyboard)) return false;
         _generalSearch.SelectAll();
         return true;
     }
 
+    public void ShowOverview()
+    {
+        if (!_isAbout) SelectGroup(GeneralGroup.Regular);
+        else if (_scroll.IsLoaded) _scroll.ChangeView(null, 0, null, true);
+    }
+
+    public void ShowPermissions() => SelectGroup(GeneralGroup.Regular, revealPermissions: true);
+
     public void ShowClipboardSettings() => SelectGroup(GeneralGroup.Clipboard);
 
-    private void SelectGroup(GeneralGroup group)
+    private void SelectGroup(GeneralGroup group, bool revealPermissions = false)
     {
+        var changed = _group != group;
         _group = group;
+        _revealPermissions = revealPermissions;
         if (_generalSearch.Text.Length != 0) _generalSearch.Text = "";
-        else Rebuild();
-        if (_scroll.IsLoaded) _scroll.ChangeView(null, 0, null, true);
+        else if (changed || revealPermissions) Rebuild();
+        if (!revealPermissions && _scroll.IsLoaded) _scroll.ChangeView(null, 0, null, true);
     }
 
     private void BuildGroupNavigation()
@@ -182,28 +191,16 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         }
     }
 
-    public void SelectTab(SettingsTab tab, bool showTabs)
-    {
-        _compactTabs.Visibility = showTabs ? Visibility.Visible : Visibility.Collapsed;
-        if (_tab == tab && _contentStack.Children.Count != 0) return;
-        _tab = tab;
-        if (tab != SettingsTab.General)
-        {
-            _terms = [];
-            _generalSearch.Text = "";
-        }
-        _contentStack.Children.Clear();
-        if (_scroll.IsLoaded) _scroll.ChangeView(null, 0, null, true);
-    }
-
     public void UpdateState(EngineState state, ClipboardHistoryData history)
     {
         var peerChanged = _state.ActivePeerKey != state.ActivePeerKey || _state.DisplayPeerName != state.DisplayPeerName ||
             _state.Trusted != state.Trusted || _state.PeerFingerprint != state.PeerFingerprint ||
             _state.ClipboardEnabled != state.ClipboardEnabled || _state.ClipboardFilesEnabled != state.ClipboardFilesEnabled;
-        var refresh = _tab switch
-        {
-            SettingsTab.General => peerChanged || _state.Controlling != state.Controlling ||
+        var refresh = _isAbout
+            ? _state.LocalDeviceName != state.LocalDeviceName || _state.DataDirectory != state.DataDirectory
+            : peerChanged || _state.Controlling != state.Controlling ||
+                ((Searching || _group == GeneralGroup.Regular) && (_state.InputAllowed != state.InputAllowed ||
+                    _state.DiscoveryReady != state.DiscoveryReady || _state.TotalPeerCount != state.TotalPeerCount)) ||
                 _state.FreeHandoff != state.FreeHandoff || _state.ControlledByMac != state.ControlledByMac ||
                 _state.InputEmergencyPaused != state.InputEmergencyPaused || _state.InputControllerName != state.InputControllerName ||
                 _state.PeerIncludedInLayout != state.PeerIncludedInLayout || _state.PeerReceiverPaused != state.PeerReceiverPaused ||
@@ -214,20 +211,17 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
                 _state.PointerShortcuts != state.PointerShortcuts || _state.PointerLocked != state.PointerLocked ||
                 _state.PointerSwapModifiers != state.PointerSwapModifiers || _state.FileShelfEnabled != state.FileShelfEnabled ||
                 _state.InputRoleState != state.InputRoleState || _state.ScreenCrossingEnabled != state.ScreenCrossingEnabled ||
-                ((Searching || _group == GeneralGroup.Clipboard) && !ReferenceEquals(_history, history)),
-            SettingsTab.Permissions => peerChanged || _state.InputAllowed != state.InputAllowed ||
-                _state.Connected != state.Connected ||
-                _state.DiscoveryReady != state.DiscoveryReady || _state.TotalPeerCount != state.TotalPeerCount,
-            SettingsTab.About => _state.LocalDeviceName != state.LocalDeviceName || _state.DataDirectory != state.DataDirectory,
-            _ => false,
-        };
+                ((Searching || _group == GeneralGroup.Clipboard) && !ReferenceEquals(_history, history));
         if (_logText != null && !_state.Log.SequenceEqual(state.Log)) _logText.Text = LogContent(state);
         _state = state;
         _history = history;
         if (refresh || _contentStack.Children.Count == 0) Rebuild();
     }
 
-    public void OnThemeChanged() => Rebuild();
+    public void OnThemeChanged()
+    {
+        if (_contentStack.Children.Count != 0) Rebuild();
+    }
 
     public void RefreshUpdates()
     {
@@ -236,40 +230,17 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
 
     private void Rebuild()
     {
-        _compactTabs.Background = DFTheme.Brush("DFGlassPanelTrackBrush");
-        _compactTabs.Children.Clear();
-        foreach (var tab in Enum.GetValues<SettingsTab>())
-        {
-            var selected = _tab == tab;
-            var button = new Button
-            {
-                Content = TabTitle(tab), FontSize = 13, Padding = new Thickness(18, 5, 18, 5),
-                CornerRadius = new CornerRadius(15), BorderThickness = new Thickness(0),
-                Background = selected ? DFTheme.Brush("DFGlassActivePillBrush") : new SolidColorBrush(Colors.Transparent),
-                Foreground = DFTheme.Brush(selected ? "DFPrimaryTextBrush" : "DFSecondaryTextBrush"),
-            };
-            button.Click += (_, _) => _shell.NavigateSettings(tab);
-            _compactTabs.Children.Add(button);
-        }
         _contentStack.Children.Clear();
         _logText = null;
         _updateSection = null;
-        _generalHeader.Visibility = _tab == SettingsTab.General ? Visibility.Visible : Visibility.Collapsed;
-        _searchIcon.Child = DFIcons.Make(DFIconKind.Search, 14, DFTheme.Brush("DFSecondaryTextBrush"));
-        switch (_tab)
+        if (_isAbout)
         {
-            case SettingsTab.General: BuildGeneral(); break;
-            case SettingsTab.Permissions: BuildPermissions(); break;
-            case SettingsTab.About: BuildAbout(); break;
+            BuildAbout();
+            return;
         }
+        _searchIcon.Child = DFIcons.Make(DFIconKind.Search, 14, DFTheme.Brush("DFSecondaryTextBrush"));
+        BuildGeneral();
     }
-
-    public static string TabTitle(SettingsTab tab) => tab switch
-    {
-        SettingsTab.Permissions => "权限",
-        SettingsTab.About => "关于",
-        _ => "通用",
-    };
 
     private void BuildGeneral()
     {
@@ -289,11 +260,13 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         _searchDestinations.Clear();
         if (Searching)
             GeneralSection(null, "其他设置",
-                MakeSettingRow("权限", "管理当前设备的剪贴板、文件和键鼠控制权限。", OpenSettings("查看权限", SettingsTab.Permissions),
-                    keywords: "授权 隐私"),
-                MakeSettingRow("关于", "检查软件更新、查看或导出诊断日志、反馈问题。", OpenSettings("前往关于", SettingsTab.About),
+                MakeSettingRow("关于 DeskFuse", "检查软件更新、查看或导出诊断日志、反馈问题。", OpenPage("前往关于", NavPage.About),
                     keywords: "版本 协议 许可 隐私 支持 帮助"));
-        if (Searching || _group == GeneralGroup.Regular) BuildRegular();
+        if (Searching || _group == GeneralGroup.Regular)
+        {
+            BuildRegular();
+            BuildPermissions();
+        }
         if (Searching || _group == GeneralGroup.Input) BuildPointerControls();
         if (Searching || _group == GeneralGroup.Clipboard)
         {
@@ -321,7 +294,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
     }
 
     // Search the actual editable rows, with group and section context attached.
-    private void GeneralSection(GeneralGroup? group, string title, params FrameworkElement[] rows)
+    private FrameworkElement? GeneralSection(GeneralGroup? group, string title, params FrameworkElement[] rows)
     {
         var groupTitle = group.HasValue ? GroupTitles[(int)group.Value] : null;
         if (Searching)
@@ -335,7 +308,10 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
                     (index?.Destination is not string target || _searchDestinations.Add(target));
             }).ToArray();
         }
-        if (rows.Length > 0) _contentStack.Children.Add(MakeSection(title, rows, Searching ? groupTitle : null));
+        if (rows.Length == 0) return null;
+        var section = MakeSection(title, rows, Searching ? groupTitle : null);
+        _contentStack.Children.Add(section);
+        return section;
     }
 
     private void BuildRegular()
@@ -415,7 +391,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
     {
         GeneralSection(GeneralGroup.Features, "共享与控制",
             MakeSettingRow("键鼠共享", InputSummary(), OpenPage("管理键鼠共享", NavPage.Input), keywords: "跨屏 自由接管 屏幕排布"),
-            MakeSettingRow("剪贴板同步", ClipboardScope, OpenSettings("管理权限", SettingsTab.Permissions), keywords: "管理权限"),
+            MakeSettingRow("剪贴板同步", ClipboardScope, OpenPermissions("管理权限"), keywords: "管理权限"),
             MakeSettingRow("局域网传输", "管理文件传输与手机扫码快传。", OpenPage("打开传输", NavPage.Files)),
             MakeSettingRow("远程控制", "查看可用屏幕和应用。", OpenPage("查看屏幕与应用", NavPage.RemoteControl), keywords: "远程桌面"));
     }
@@ -487,10 +463,10 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
             MakeSettingRow("交换 Windows 和 Ctrl", "控制其他设备时交换左右两侧修饰键，返回本机后可更改。", swap));
     }
 
-    private Button OpenSettings(string title, SettingsTab tab)
+    private Button OpenPermissions(string title)
     {
-        var button = new Button { Content = title, Tag = $"settings-{tab}", Style = DFTheme.Style("DFGlassPillButton") };
-        button.Click += (_, _) => _shell.NavigateSettings(tab);
+        var button = new Button { Content = title, Tag = PermissionsDestination, Style = DFTheme.Style("DFGlassPillButton") };
+        button.Click += (_, _) => ShowPermissions();
         return button;
     }
 
@@ -531,29 +507,35 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
             ? DFTheme.MakeStatusPill("已连接", "DFSuccessBrush", "DFSuccessSoftBrush", "DFSuccessBrush")
             : DFTheme.MakeStatusPill(_state.Trusted ? "未连接" : "未配对", "DFSecondaryTextBrush", "DFSubtleSurfaceBrush", "DFSecondaryTextBrush"));
         deviceActions.Children.Add(OpenPage("管理设备", NavPage.Devices));
-        _contentStack.Children.Add(MakeSection("当前设备", new UIElement[]
-        {
+        var section = GeneralSection(GeneralGroup.Regular, "共享权限",
             MakeSettingRow(_state.Trusted ? _state.DisplayPeerName : "配对电脑",
                 _state.Trusted ? $"已信任 {Math.Max(1, _state.TotalPeerCount)} 台电脑，可在设备页切换或解除配对。" :
-                "配对后可设置与这台电脑共享的内容。", deviceActions),
-        }));
-        _contentStack.Children.Add(MakeSection("剪贴板与文件", new UIElement[]
-        {
-            MakeSettingRow("剪贴板同步", _state.Trusted ? "与当前电脑同步复制的文本和图片。" : "请先配对设备。", ClipboardSwitch()),
+                "配对后可设置与这台电脑共享的内容。", deviceActions, keywords: "当前设备 管理设备 授权 隐私"),
+            MakeSettingRow("剪贴板同步", _state.Trusted ? "与当前电脑同步复制的文本和图片。" : "请先配对设备。", ClipboardSwitch(),
+                keywords: "授权 隐私 管理权限"),
             MakeSettingRow("跨设备复制文件", string.IsNullOrEmpty(peer) ? "请先配对设备。" :
                 !_state.ClipboardEnabled ? "请先开启剪贴板同步。" :
-                "共享复制的本机文件和文件夹，接收完成后可粘贴。缓存上限 1 GiB。", files),
-        }));
-        _contentStack.Children.Add(MakeSection("控制与发现", new UIElement[]
-        {
+                "共享复制的本机文件和文件夹，接收完成后可粘贴。缓存上限 1 GiB。", files, keywords: "授权 隐私 复制权限"),
             MakeSettingRow("接受键鼠控制", !_state.Connected ? "尚未连接电脑。" :
-                _state.InputAllowed ? "当前允许对端控制本机键鼠。" : "当前未接受对端键鼠控制。", OpenPage("管理键鼠共享", NavPage.Input)),
+                _state.InputAllowed ? "当前允许对端控制本机键鼠。" : "当前未接受对端键鼠控制。",
+                OpenPage("管理键鼠共享", NavPage.Input), keywords: "授权 隐私"),
             MakeSettingRow("局域网发现", _state.DiscoveryReady ? "发现服务已就绪。" : "发现服务尚未就绪，可在设备页检查连接。",
                 DFTheme.MakeStatusPill(_state.DiscoveryReady ? "就绪" : "未就绪",
                     _state.DiscoveryReady ? "DFSuccessBrush" : "DFWarningBrush",
                     _state.DiscoveryReady ? "DFSuccessSoftBrush" : "DFWarningSoftBrush",
-                    _state.DiscoveryReady ? "DFSuccessBrush" : "DFWarningBrush")),
-        }));
+                    _state.DiscoveryReady ? "DFSuccessBrush" : "DFWarningBrush")));
+        if (section == null) return;
+        if (Searching) _searchDestinations.Add(PermissionsDestination);
+        else if (_revealPermissions) section.Loaded += RevealPermissions;
+    }
+
+    private void RevealPermissions(object sender, RoutedEventArgs args)
+    {
+        var section = (FrameworkElement)sender;
+        section.Loaded -= RevealPermissions;
+        if (!_revealPermissions || !_contentStack.Children.Contains(section)) return;
+        _revealPermissions = false;
+        section.StartBringIntoView(new BringIntoViewOptions { VerticalAlignmentRatio = 0, AnimationDesired = false });
     }
 
     private void BuildHistory()
@@ -644,8 +626,8 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         GeneralSection(GeneralGroup.Files, "跨设备传递",
             MakeSettingRow("文件直拖", "在键鼠共享中对齐两台电脑的屏幕边缘。双方支持直拖时，可按住文件拖过边缘。",
                 OpenPage("查看屏幕排布", NavPage.Input), keywords: "跨屏拖放 跨屏拖动 跨屏拖拽 文件拖拽 文件拖动 文件拖放"),
-            MakeSettingRow("跨设备复制文件", "在权限中为当前电脑管理文件和文件夹的复制与粘贴。",
-                OpenSettings("管理复制权限", SettingsTab.Permissions), keywords: "剪贴板同步"));
+            MakeSettingRow("跨设备复制文件", "在「常规」的共享权限中管理文件和文件夹的复制与粘贴。",
+                OpenPermissions("管理复制权限"), keywords: "剪贴板同步"));
         var shelfToggle = MakeSwitch(_state.FileShelfEnabled, _shell.SetFileShelfEnabled);
         AutomationProperties.SetName(shelfToggle, "文件暂存抽屉");
         AutomationProperties.SetAutomationId(shelfToggle, "FileShelfEnabled");
@@ -1034,7 +1016,7 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         return MakeSection("软件更新", rows.ToArray());
     }
 
-    private UIElement MakeSection(string title, UIElement[] rows, string? group = null)
+    private FrameworkElement MakeSection(string title, UIElement[] rows, string? group = null)
     {
         var stack = new StackPanel { Spacing = 8 };
         var header = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Margin = new Thickness(4, 0, 0, 0) };
@@ -1042,16 +1024,15 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
         {
             "外观与启动" => DFIconKind.Monitor,
             "运行与发现" => DFIconKind.Settings,
-            "跨屏保护" or "共享与控制" or "协议与兼容性" => DFIconKind.Shield,
+            "跨屏保护" or "共享与控制" or "共享权限" or "协议与兼容性" => DFIconKind.Shield,
             "其他设置" => DFIconKind.Settings,
             "屏幕排布" or "指针移动" => DFIconKind.Monitor,
             "键盘与设备切换" or "浮窗与快捷键" => DFIconKind.Keyboard,
-            "剪贴板历史" or "剪贴板与文件" => DFIconKind.Clipboard,
+            "剪贴板历史" => DFIconKind.Clipboard,
             "文件暂存" => DFIconKind.Inbox,
             "跨设备传递" => DFIconKind.Send,
             "软件更新" => DFIconKind.Download,
             "帮助与诊断" => DFIconKind.HelpCircle,
-            "控制与发现" => DFIconKind.Wifi,
             "许可与隐私" => DFIconKind.FileText,
             _ => DFIconKind.Laptop,
         };

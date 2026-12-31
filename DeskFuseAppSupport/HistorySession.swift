@@ -943,7 +943,7 @@ public enum HistoryPresentation {
         }
         if let error = error as? HistoryError {
             switch error {
-            case .protectedCapacity: return "剪贴板历史已达上限，且剩余内容受收藏、列表或正在同步的内容保护。可在「设置 → 通用 → 剪贴板历史」调大上限或设置保存时间。"
+            case .protectedCapacity: return "剪贴板历史已达上限，且剩余内容受收藏、列表或正在同步的内容保护。可在「设置 → 剪贴板」调大上限或设置保存时间。"
             case .protectedEntry: return "当前内容受收藏或自定义列表保护。请取消收藏、移出列表或确认后再删除。"
             case .missingBlob, .referenceOnly: return "内容尚未保存在本机。来源设备未连接或引用已过期，请在对端重新复制；引用仍保留。"
             case .integrityFailure: return "本地内容校验失败，未复制。请重新获取原内容，并通过反馈入口附上诊断。"

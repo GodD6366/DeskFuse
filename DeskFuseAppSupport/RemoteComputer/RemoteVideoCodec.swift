@@ -526,7 +526,7 @@ public final class RemoteSampleBufferBuilder {
 /// Samples the dominant background color of a captured macOS application's titlebar
 /// so optional standard-titlebar mode blends natively with the remote app's theme.
 public enum RemoteTitlebarSampler {
-    /// 沿左上角对角线找到第一个不透明像素，按圆角几何 d = r(1 - 1/√2) 反推半径（像素）；直角窗口返回 0。
+    /// 沿上角对角线量出边界距离 d，再按 d = r(1 - 1/√2) 反推半径（像素）。
     public static func cornerRadiusPixels(buffer: CVPixelBuffer) -> Double? {
         guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
               CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
@@ -542,9 +542,34 @@ public enum RemoteTitlebarSampler {
 
     public static func cornerRadiusPixels(bytes: UnsafePointer<UInt8>, width: Int, height: Int, stride: Int) -> Double? {
         let limit = min(width, height, 120)
-        guard limit >= 16 else { return nil }
+        guard limit >= 16, stride / 4 >= width else { return nil }
+        let diagonal = 1 - 1 / 2.0.squareRoot()
+        // 虚拟屏采集会把桌面合成进窗口四角，整帧的 alpha 都可能为 255。
+        // 两侧都出现相近的弧线才采信，避免把标题栏横线、图标或单侧阴影认作圆角。
+        if bytes[3] >= 128 {
+            func boundary(right: Bool) -> Int? {
+                let origin = right ? (width - 1) * 4 : 0
+                func contrast(_ x: Int, _ y: Int) -> Int {
+                    let offset = y * stride + origin + (right ? -x : x) * 4
+                    return max(abs(Int(bytes[offset]) - Int(bytes[origin])),
+                               abs(Int(bytes[offset + 1]) - Int(bytes[origin + 1])),
+                               abs(Int(bytes[offset + 2]) - Int(bytes[origin + 2])))
+                }
+                for d in 2...min(24, (limit - 1) / 2) {
+                    let delta = contrast(d, d)
+                    if delta >= 36, contrast(d + 1, d + 1) >= 36,
+                       contrast(2 * d, 0) < delta / 2, contrast(0, 2 * d) < delta / 2 {
+                        return d
+                    }
+                }
+                return nil
+            }
+            guard let left = boundary(right: false), let right = boundary(right: true),
+                  abs(left - right) <= 2 else { return 0 }
+            return Double(max(left, right)) / diagonal
+        }
         for i in 0..<limit where bytes[i * stride + i * 4 + 3] >= 128 {
-            return i == 0 ? 0 : Double(i) / (1 - 1 / 2.0.squareRoot())
+            return Double(i) / diagonal
         }
         return nil
     }

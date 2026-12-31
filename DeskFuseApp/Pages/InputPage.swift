@@ -1870,7 +1870,7 @@ private struct InputMissingPermissionBanner: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("需要开启系统权限：\(missingList)")
                             .font(DFType.bodyMedium)
-                        Text("允许后即可跨屏共享键鼠，完整状态可在「设置 → 权限」查看。")
+                        Text("允许后即可跨屏共享键鼠，可在「设置 → 常规」查看全部权限。")
                             .font(DFType.caption)
                             .dfSecondaryText()
                     }

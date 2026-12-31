@@ -1773,7 +1773,7 @@ struct AddDeviceSheet: View {
                 VStack(alignment: .leading, spacing: DFSpace.xs) {
                     Text("添加电脑").font(DFType.pageTitle)
                     Text(model.newPairingPaused
-                         ? "请前往「设置 → 通用」关闭「暂停新配对」后再添加电脑。"
+                         ? "请前往「设置 → 常规」关闭「暂停新配对」后再添加电脑。"
                          : "在另一台 Mac 上打开 DeskFuse 即可发现。加入同一网络后，已配对的电脑会自动互联，无需逐一配对。")
                         .font(DFType.detail).dfSecondaryText()
                 }
