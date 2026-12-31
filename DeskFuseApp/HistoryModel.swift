@@ -1947,12 +1947,13 @@ final class HistoryModel: ObservableObject {
                 return
             }
 
-            if !result.removedIDs.isEmpty && !result.skippedProtectedIDs.isEmpty {
-                self.showNotice("已删除 \(result.removedIDs.count) 条，跳过 \(result.skippedProtectedIDs.count) 条受保护记录")
-            } else if result.removedIDs.count == 1 {
+            let removedCards = removedSet.intersection(targetSet).count
+            if removedCards > 0 && !result.skippedProtectedIDs.isEmpty {
+                self.showNotice("已删除 \(removedCards) 条，跳过 \(result.skippedProtectedIDs.count) 条受保护记录")
+            } else if removedCards == 1 {
                 self.showNotice("已删除历史记录")
-            } else if result.removedIDs.count > 1 {
-                self.showNotice("已删除 \(result.removedIDs.count) 条历史记录")
+            } else if removedCards > 1 {
+                self.showNotice("已删除 \(removedCards) 条历史记录")
             }
         }
     }

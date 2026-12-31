@@ -405,21 +405,26 @@ public actor HistorySession {
         let snapshot = try MaterializedClipboard(source: source, bytes: bytes)
         let nextID = try await store.storeUserContent(snapshot, sourceAppID: sourceAppID)
         let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Editing only the formatting can put both IDs in one card. Move metadata by raw ID.
         if let trimmedTitle, !trimmedTitle.isEmpty {
-            try? await store.setTitle(nextID, title: trimmedTitle)
+            try await store.setTitle(nextID, title: trimmedTitle, includeFoldedText: false)
         }
         if favorite {
-            try? await store.favorite(nextID, mode: .reference)
+            try await store.favorite(nextID, mode: .reference)
         }
         for listID in listIDs {
-            try? await store.addListMember(nextID, to: listID)
+            do { try await store.addListMember(nextID, to: listID) }
+            catch HistoryError.immutableConflict { continue }
         }
         if nextID != id {
             if favorite {
-                try? await store.favorite(id, mode: .none)
+                try? await store.favorite(id, mode: .none, includeFoldedText: false)
             }
             for listID in listIDs {
-                try? await store.removeListMember(id, from: listID)
+                try? await store.removeListMember(id, from: listID, includeFoldedText: false)
+            }
+            if let trimmedTitle, !trimmedTitle.isEmpty {
+                try? await store.setTitle(id, title: nil, includeFoldedText: false)
             }
             try? await store.remove(id, options: .explicitUnprotected)
         }

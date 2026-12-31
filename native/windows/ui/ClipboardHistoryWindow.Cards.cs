@@ -581,7 +581,7 @@ internal sealed partial class ClipboardHistoryWindow
     private static bool MatchesQuery(ClipboardItem item, string query)
     {
         if (string.IsNullOrEmpty(query)) return true;
-        return item.Title.Contains(query, StringComparison.OrdinalIgnoreCase)
+        return item.MatchesTitle(query)
             || item.OcrText.Contains(query, StringComparison.OrdinalIgnoreCase)
             || item.Preview.Contains(query, StringComparison.OrdinalIgnoreCase)
             || item.FormatLabel.Contains(query, StringComparison.OrdinalIgnoreCase)
@@ -935,11 +935,31 @@ internal sealed partial class ClipboardHistoryWindow
         // The entire card, including its text, preview and badges, is one pointer target.
         bodyHost.IsHitTestVisible = false;
 
+        bool hasTitle = effectiveKind != "image" && !string.IsNullOrWhiteSpace(item.CustomTitle);
         var layout = new Grid
         {
             RowSpacing = 9,
             Padding = new Thickness(13, 12, 13, 11),
         };
+        if (hasTitle)
+        {
+            bodyHost.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            bodyHost.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+            Grid.SetRowSpan(wash, 2);
+            Grid.SetRow(layout, 1);
+            bodyHost.Children.Add(new Border
+            {
+                Background = DFTheme.Brush("DFGlassBlockSubtleBrush"),
+                CornerRadius = new CornerRadius(14, 14, 0, 0),
+                Padding = new Thickness(13, 8, 13, 8),
+                Child = new TextBlock
+                {
+                    Text = item.CustomTitle, FontWeight = FontWeights.SemiBold, FontSize = 13,
+                    Foreground = DFTheme.Brush("DFPrimaryTextBrush"), TextAlignment = TextAlignment.Center,
+                    MaxLines = 1, TextTrimming = TextTrimming.CharacterEllipsis,
+                },
+            });
+        }
         layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(22) });
 
@@ -1000,7 +1020,7 @@ internal sealed partial class ClipboardHistoryWindow
                 Text = bodyText,
                 FontSize = 13,
                 LineHeight = 20,
-                MaxLines = 6,
+                MaxLines = hasTitle ? 5 : 6,
                 TextWrapping = TextWrapping.Wrap,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
@@ -1470,8 +1490,7 @@ internal sealed partial class ClipboardHistoryWindow
         previewItem.Click += (_, _) => OpenQuickPreviewForItem(itemCopy);
         flyout.Items.Add(previewItem);
 
-        bool isProtected = itemCopy.Favorite || itemCopy.ListIds.Count > 0;
-        var deleteItem = new MenuFlyoutItem { Text = isProtected ? "删除…" : "删除" };
+        var deleteItem = new MenuFlyoutItem { Text = itemCopy.IsCollectionProtected ? "删除…" : "删除" };
         deleteItem.Click += (_, _) => _ = RequestDeleteItemAsync(itemCopy);
         flyout.Items.Add(deleteItem);
 
@@ -1586,8 +1605,7 @@ internal sealed partial class ClipboardHistoryWindow
 
     private async Task RequestDeleteItemAsync(ClipboardItem item)
     {
-        bool isProtected = item.Favorite || item.ListIds.Count > 0;
-        if (!isProtected)
+        if (!item.IsCollectionProtected)
         {
             _engine.DeleteHistoryItem(item.Id);
             _host.RefreshNow();
@@ -1608,8 +1626,9 @@ internal sealed partial class ClipboardHistoryWindow
                 (true, true) => $"这条记录已收藏且属于{listsText}。删除后将同时取消收藏并移出列表，且无法恢复。",
                 (true, false) => "这条记录已收藏。删除后将同时取消收藏，且无法恢复。",
                 (false, true) => $"这条记录属于{listsText}。删除后将同时从列表中移除，且无法恢复。",
-                _ => "删除后无法恢复。",
+                _ => "这条记录已命名。删除后将同时清除标题，且无法恢复。",
             };
+            if (item.HasFoldedText) message += "同一正文的其他格式和标题也会一起删除。";
 
             var dialog = new ContentDialog
             {

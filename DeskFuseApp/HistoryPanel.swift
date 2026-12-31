@@ -426,7 +426,7 @@ final class HistoryPanelModel: ObservableObject {
                 // search, a batch selection, or an ordinary manual reorder.
                 if sameSearch, filters == HistoryPagination.Query(text: "", favorites: false), !self.batchMode,
                    self.previewingID == nil, !HistoryPanelQuickPreviewController.shared.isVisible,
-                   let first = found.first, !first.listIDs.isEmpty, !self.rows.isEmpty,
+                   let first = found.first, first.isCollectionProtected, !self.rows.isEmpty,
                    self.rows.allSatisfy({ $0.lastUsedMilliseconds < first.lastUsedMilliseconds }) {
                     self.dismissDockHoverPreview(suppressPointer: true)
                     self.selection = first.id
@@ -1223,6 +1223,7 @@ struct HistoryPanelView: View {
 
     private var panelDeleteMessage: String {
         guard let entry = model.pendingDeleteEntry else { return "删除后无法恢复。" }
+        if entry.hasFoldedText { return "同一正文的所有格式、标题、收藏和列表归属都会一起删除，且无法恢复。" }
         let listNames = entry.listIDs.compactMap { id in model.lists.first(where: { $0.id == id })?.name }
         switch (entry.favorite, !entry.listIDs.isEmpty) {
         case (true, true):

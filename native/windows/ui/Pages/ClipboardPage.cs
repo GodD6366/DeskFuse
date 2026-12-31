@@ -871,10 +871,6 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         _selectedIds.Clear();
     }
 
-    private static bool IsProtectedItem(ClipboardItem item) =>
-        item.Favorite || !string.IsNullOrEmpty(item.CustomTitle) ||
-        (item.ListIds is not null && item.ListIds.Count > 0);
-
     private void UpdateBatchBar()
     {
         _copyBtn.Visibility = _selectionMode ? Visibility.Collapsed : Visibility.Visible;
@@ -886,7 +882,7 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         _batchBar.Visibility = Visibility.Visible;
         var selectedItems = _filteredItems.Where(i => _selectedIds.Contains(i.Id)).ToList();
         int count = selectedItems.Count;
-        int protectedCount = selectedItems.Count(IsProtectedItem);
+        int protectedCount = selectedItems.Count(i => i.IsCollectionProtected);
 
         _batchCountText.Text = $"已选 {count} 条";
         _batchCountText.Foreground = DFTheme.Brush("DFPrimaryTextBrush");
@@ -1171,7 +1167,7 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         {
             var term = _searchQuery;
             q = q.Where(i =>
-                i.Title.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                i.MatchesTitle(term) ||
                 i.OcrText.Contains(term, StringComparison.OrdinalIgnoreCase) ||
                 i.Preview.Contains(term, StringComparison.OrdinalIgnoreCase) ||
                 i.Source.Contains(term, StringComparison.OrdinalIgnoreCase) ||
@@ -1923,8 +1919,8 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
         }
         if (targets.Count == 0) return;
 
-        var protectedItems = targets.Where(IsProtectedItem).ToList();
-        var unprotectedItems = targets.Where(i => !IsProtectedItem(i)).ToList();
+        var protectedItems = targets.Where(i => i.IsCollectionProtected).ToList();
+        var unprotectedItems = targets.Where(i => !i.IsCollectionProtected).ToList();
 
         if (protectedItems.Count == 0)
         {
@@ -1955,6 +1951,7 @@ public sealed class ClipboardPage : UserControl, IRefreshablePage
             {
                 detail = $"选中的 {targets.Count} 条记录中包含 {protectedItems.Count} 条已收藏、已命名或已加入列表的记录，删除后将一并移除并同步到已配对设备。";
             }
+            if (targets.Any(i => i.HasFoldedText)) detail += "同一正文的其他格式和标题也会一起删除。";
 
             var dialog = new ContentDialog
             {

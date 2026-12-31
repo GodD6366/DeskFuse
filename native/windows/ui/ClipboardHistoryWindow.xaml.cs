@@ -280,7 +280,7 @@ internal sealed partial class ClipboardHistoryWindow : Window
         _activeFilter.Key == AllFilter.Key && string.IsNullOrWhiteSpace(_query) && !IsBatchMode &&
         _previewWindow?.IsVisible != true && _dockDrag == null && !_host.CardOrder.IsDragging &&
         _renderedHistoryHeadMs is long previous &&
-        _history.Items.FirstOrDefault() is { ListIds.Count: > 0 } first && first.CreatedAtMs > previous;
+        _history.Items.FirstOrDefault() is { IsCollectionProtected: true } first && first.CreatedAtMs > previous;
 
     public void UpdateHistory(ClipboardHistoryData history)
     {

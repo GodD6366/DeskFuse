@@ -241,6 +241,9 @@ struct ClipboardPageView: View {
 
     private var deletionDialogMessage: String {
         guard let plan = model.pendingDeletion else { return "删除后无法恢复。" }
+        if plan.entries.contains(where: \.hasFoldedText) {
+            return "删除记录时，同一正文的所有格式、标题、收藏和列表归属都会一起删除，且无法恢复。"
+        }
         if plan.totalCount == 1, let entry = plan.entries.first {
             let listNames = entry.listIDs.compactMap { id in model.lists.first(where: { $0.id == id })?.name }
             if !entry.title.isEmpty {
