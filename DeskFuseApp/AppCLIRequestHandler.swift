@@ -51,6 +51,11 @@ enum AppCLIRequestHandler {
             return await handleClipExport(runtime: runtime, idQuery: id, outputPath: outputPath)
         case .sendFiles(let paths, let device):
             return await handleSendFiles(runtime: runtime, paths: paths, deviceQuery: device)
+        case .transferStatus(let id):
+            guard let state = runtime.aiIntegration.transferStore.status(id: id) else {
+                return .failure(.notFound, message: "传输编号未知或已过期，无法确认送达。")
+            }
+            return .success(.transferStatus(state))
         case .shelfList:
             return await handleShelfList(runtime: runtime)
         case .shelfAdd(let paths):
@@ -587,13 +592,7 @@ enum AppCLIRequestHandler {
         }
 
         do {
-            try await target.sendFiles(urls)
-            return .success(.send(CLISendResult(
-                deviceID: target.peer.deviceID.fingerprint,
-                deviceName: target.peer.name,
-                paths: urls.map(\.path),
-                message: "已向 \(target.peer.name) 发送 \(urls.count) 项文件。"
-            )))
+            return .success(.send(try await runtime.aiIntegration.transferStore.sendCLI(urls: urls, target: target)))
         } catch {
             return .failure(.ioError, message: "发送文件失败：\(TransferConnection.recovery(error))")
         }
@@ -651,21 +650,14 @@ enum AppCLIRequestHandler {
         case .success(let session): target = session
         case .failure(let response): return response
         }
-        let beforeEntries = await runtime.fileShelf.shelf.refreshEntries()
-        let availablePaths = beforeEntries.filter(\.isAvailable).map(\.url.path)
-        guard !availablePaths.isEmpty else {
+        do {
+            let result = try await runtime.fileShelf.sendCLI(to: target, store: runtime.aiIntegration.transferStore)
+            return .success(.send(result))
+        } catch NativeFileShelf.SendError.noAvailableFiles {
             return .failure(.invalidRequest, message: "文件暂存抽屉为空或原文件不可用。")
+        } catch {
+            return .failure(.ioError, message: "发送文件失败：\(TransferConnection.recovery(error))")
         }
-        await runtime.fileShelf.send(to: target)
-        if let err = runtime.fileShelf.message {
-            return .failure(.ioError, message: err)
-        }
-        return .success(.send(CLISendResult(
-            deviceID: target.peer.deviceID.fingerprint,
-            deviceName: target.peer.name,
-            paths: availablePaths,
-            message: "已将暂存抽屉中的 \(availablePaths.count) 项文件发送给 \(target.peer.name)。"
-        )))
     }
 
     // MARK: - LAN Phone Quick Share
@@ -824,7 +816,8 @@ enum AppCLIRequestHandler {
             summary: summary,
             ok: response.ok,
             errorCode: response.error?.code,
-            errorMessage: response.error?.message,
+            // Errors may contain caller input, local paths or entire search strings.
+            errorMessage: response.error.map { "调用失败（\($0.code.rawValue)）" },
             caller: caller
         )
     }
@@ -873,25 +866,26 @@ enum AppCLIRequestHandler {
             }
             return ("clip.categories", .clipboard, "查看剪贴板分类统计")
 
-        case .clipGet(let id, let includeOCR):
-            let shortID = String(id.prefix(8))
-            return ("clip.get", .clipboard, "读取历史条目 \(shortID)\(includeOCR ? "（含 OCR）" : "")")
+        case .clipGet(_, let includeOCR):
+            return ("clip.get", .clipboard, "读取历史条目\(includeOCR ? "（含 OCR）" : "")")
 
-        case .clipCopy(let id):
-            return ("clip.copy", .clipboard, "将历史条目 \(String(id.prefix(8))) 写入剪贴板")
+        case .clipCopy:
+            return ("clip.copy", .clipboard, "将历史条目写入剪贴板")
 
         case .clipPush(let text, let copyToClipboard):
             return ("clip.push", .clipboard, "写入文本（\(text.utf8.count) 字节\(copyToClipboard ? "，同步复制" : "，仅入库")）")
 
-        case .clipExport(let id, let outputPath):
-            let name = URL(fileURLWithPath: outputPath).lastPathComponent
-            return ("clip.export", .clipboard, "导出条目 \(String(id.prefix(8))) → \(name)")
+        case .clipExport:
+            return ("clip.export", .clipboard, "导出历史条目到本机")
 
         case .sendFiles(let paths, let device):
             if case .send(let s) = response.result {
                 return ("send.files", .files, "向 \(s.deviceName) 发送 \(s.paths.count) 项文件")
             }
             return ("send.files", .files, "向 \(device) 发送 \(paths.count) 项文件")
+
+        case .transferStatus:
+            return ("transfer.status", .files, "查询文件接收回执")
 
         case .shelfList:
             if case .shelf(let s) = response.result {

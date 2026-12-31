@@ -338,6 +338,17 @@ final class FileShelfController: NSObject, NSWindowDelegate {
     }
     func clear() { remove(shelf.urls) }
 
+    /// Keep the CLI result bound to exactly the batch passed to the transfer connection.
+    func sendCLI(to session: DevicesPeerSession, store: AITransferStore) async throws -> CLISendResult {
+        guard !sending else { throw TransferError.inUse }
+        sending = true; message = nil
+        defer { sending = false }
+        let urls = await shelf.refreshEntries().filter(\.isAvailable).map(\.url)
+        try Task.checkCancellation()
+        guard !urls.isEmpty else { throw NativeFileShelf.SendError.noAvailableFiles }
+        return try await store.sendCLI(urls: urls, target: session)
+    }
+
     func send(to session: DevicesPeerSession) async {
         guard !sending else { return }
         sending = true; message = nil

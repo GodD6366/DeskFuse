@@ -159,7 +159,10 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     @Published private(set) var receiveClipboard = false
     @Published private(set) var transferItems: [IncomingTransfer] = []
     @Published private(set) var outgoingFiles: [TransferManifest] = []
-    @Published private(set) var outgoingFileStatus: [UUID: OutgoingTransferState] = [:]
+    weak var trackedTransfers: AITransferStore?
+    @Published private(set) var outgoingFileStatus: [UUID: OutgoingTransferState] = [:] {
+        didSet { trackedTransfers?.observe(peer: id.fingerprint, previous: oldValue, current: outgoingFileStatus) }
+    }
     @Published private(set) var receiveFiles = false
     @Published private(set) var transferBusy = false
     @Published private(set) var transferError: String? {
@@ -1913,15 +1916,22 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     func sendFiles(_ urls: [URL], revealInDownloads: Bool,
-                   rootLimit: Int = TransferSourceStore.defaultRootLimit) async throws {
+                   rootLimit: Int = TransferSourceStore.defaultRootLimit,
+                   admitted: @escaping @MainActor () -> Bool = { true },
+                   beforeOffer: (@MainActor (UUID) async throws -> Void)? = nil) async throws {
         guard filesAvailable, let files = transfer else { throw TransferError.closed }
         guard !transferBusy else { throw TransferError.inUse }
         transferBusy = true; transferError = nil
         defer { transferBusy = false }
         try await files.share(urls, revealInDownloads: revealInDownloads && main?.downloadRevealAvailable == true,
-                              rootLimit: rootLimit)
+                              rootLimit: rootLimit, admitted: admitted, beforeOffer: beforeOffer)
         guard transfer === files else { throw TransferError.closed }
         transferStatus = "已发送文件任务"
+    }
+
+    func cancelTrackedTransfer(_ transferID: UUID) async throws {
+        guard filesAvailable, let files = transfer else { throw TransferError.closed }
+        try await files.cancelOutgoing(transferID)
     }
 
     func announceFiles(_ manifest: TransferManifest) async {

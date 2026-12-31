@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>DeskFuse 跨设备传输</title>
+<style>
+:root{color-scheme:light dark;font:14px/1.55 system-ui,sans-serif;--line:color-mix(in srgb,currentColor 15%,transparent);--blue:#2862d4}
+body{margin:0;padding:14px;color:var(--color-text-primary,CanvasText)}
+header,footer,label{display:flex;align-items:center;gap:10px}
+header{justify-content:space-between}h1{font-size:16px;margin:0}small{opacity:.74;font-size:12px}
+section{margin-top:12px;max-height:316px;overflow:auto}
+label{padding:9px;border:1px solid var(--line);border-radius:12px;cursor:pointer;margin-bottom:6px}
+label:has(input:checked){border-color:var(--blue);background:color-mix(in srgb,var(--blue) 9%,transparent)}
+input{accent-color:var(--blue);width:16px;height:16px}img{object-fit:contain;width:68px;height:54px;border-radius:6px}
+article{min-width:0}article span{display:block;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+p{margin:10px 0 0;overflow-wrap:anywhere;white-space:pre-line}
+footer{margin-top:12px;flex-wrap:wrap}button,select{font:inherit;border-radius:9px;padding:7px 12px;border:1px solid var(--line);max-width:100%}
+button{cursor:pointer;background:var(--blue);color:white;font-weight:600}
+button.secondary{background:transparent;color:inherit}button:disabled{opacity:.45;cursor:default}
+select{flex:1;min-width:128px;background:Canvas;color:CanvasText}
+progress{width:100%;accent-color:var(--blue)}[hidden]{display:none}
+</style>
+</head>
+<body>
+<header><h1>跨设备传输</h1><small>DeskFuse</small></header>
+<section></section>
+<p role="status" aria-live="polite">正在接收结果…</p>
+<footer></footer>
+<script>
+"use strict";
+const list = document.querySelector("section"), message = document.querySelector("p"), controls = document.querySelector("footer");
+const pending = new Map();
+let nextID = 0, ready = false, canCall = false, closed = false, poll = 0, generation = 0;
+const post = data => window.parent.postMessage({jsonrpc:"2.0", ...data}, "*");
+function call(method, params) {
+  return new Promise((resolve, reject) => {
+    const id = ++nextID;
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      reject(new Error("没有收到响应，请在 DeskFuse 核对传输结果。"));
+    }, 100000);
+    pending.set(id, {resolve, reject, timer});
+    post({id, method, params});
+  });
+}
+function element(tag, text, parent) {
+  const node = document.createElement(tag);
+  if (text != null) node.textContent = text;
+  parent.append(node);
+  return node;
+}
+function button(label, action, secondary = false) {
+  const node = element("button", label, controls);
+  node.onclick = action;
+  if (secondary) node.className = "secondary";
+  return node;
+}
+function clear() {
+  clearTimeout(poll);
+  list.replaceChildren();
+  controls.replaceChildren();
+  message.textContent = "";
+}
+function showFailure(error) {
+  clear();
+  message.textContent = error.message || "未能获取结果，请在 DeskFuse 中核对。";
+}
+async function invoke(params, attempt = 0) {
+  const current = ++generation;
+  clear();
+  message.textContent = params.name === "deskfuse_transfer_status" ? "正在查询回执…" : "等待确认与传输结果…";
+  try {
+    const result = await call("tools/call", params);
+    if (!closed && current === generation) render(result, params, attempt);
+  } catch (error) {
+    if (!closed && current === generation) showFailure(error);
+  }
+}
+function candidates(entries, meta) {
+  const picks = new Set(), targets = meta["cc.godd.deskfuse/targets"] || [];
+  const thumbs = meta["cc.godd.deskfuse/thumbnails"] || {};
+  let send, picker;
+  function update() {
+    message.textContent = "已选 " + picks.size + " 张 · 最多 10 张";
+    send.disabled = !picker.value || !picks.size || picks.size > 10;
+  }
+  const interactive = canCall && targets.length && entries.some(e => e.kind === "image" && e.availability === "local");
+  for (const entry of entries) {
+    const row = element("label", null, list);
+    if (interactive && entry.kind === "image" && entry.availability === "local") {
+      const check = element("input", null, row);
+      check.type = "checkbox";
+      check.onchange = () => { check.checked ? picks.add(entry.id) : picks.delete(entry.id); update(); };
+    }
+    if (thumbs[entry.id]) {
+      const img = element("img", null, row);
+      img.alt = "截图缩略图";
+      img.src = "data:image/png;base64," + thumbs[entry.id];
+    }
+    const body = element("article", null, row);
+    element("span", entry.preview || entry.kind, body);
+    const stamp = new Date(entry.lastUsedMs).toLocaleString();
+    element("small", entry.source + " · 最近使用 " + stamp + " · " + entry.id.slice(0,8), body);
+  }
+  if (!entries.length) { message.textContent = "本机历史中没有符合条件的项目。"; return; }
+  if (!interactive) { message.textContent = "仅展示本机已有历史。发送图片需要本地原图、可用的接收设备和宿主工具权限。"; return; }
+  picker = element("select", null, controls);
+  picker.setAttribute("aria-label", "接收电脑");
+  picker.add(new Option("选择接收电脑", ""));
+  for (const target of targets) picker.add(new Option(target.name + " · " + target.id.slice(0,8), target.id));
+  picker.onchange = update;
+  send = button("确认去向", () => invoke({name:"deskfuse_send_images", arguments:{ids:[...picks], to:picker.value}}));
+  update();
+}
+function render(result, original, attempt = 0) {
+  clear();
+  const meta = result._meta || {};
+  if (result.isError) { message.textContent = result.content?.[0]?.text || "操作未完成。"; return; }
+  const value = result.structuredContent || {};
+  if (Array.isArray(value.entries)) { candidates(value.entries, meta); return; }
+  if (result.resultType === "input_required") {
+    const form = result.inputRequests?.send;
+    if (!original || !canCall || !result.requestState || form?.method !== "elicitation/create") {
+      message.textContent = "请在客户端完成确认。";
+      return;
+    }
+    message.textContent = form.params.message;
+    const respond = accept => invoke({...original, requestState:result.requestState,
+      inputResponses:{send:accept ? {action:"accept",content:{confirm:true}} : {action:"decline"}}});
+    button("取消", () => respond(false), true);
+    button("发送", () => respond(true));
+    return;
+  }
+  const transferId = value.transferId || meta["cc.godd.deskfuse/transferId"];
+  const state = value.status || result.status;
+  message.textContent = value.message || result.statusMessage || "请在 DeskFuse 查看结果。";
+  if (!transferId) return;
+  element("small", "传输编号 " + transferId, list);
+  if (!canCall) return;
+  if (["pending","accepted","transferring","working"].includes(state)) {
+    element("progress", null, list).setAttribute("aria-label", "等待完成回执");
+    if (attempt < 20) poll = setTimeout(() => refresh(attempt + 1), Math.min(8000, 1500 + attempt * 500));
+  }
+  function refresh(round) { invoke({name:"deskfuse_transfer_status", arguments:{transferId}}, round); }
+  button("刷新接收状态", () => refresh(0), true);
+}
+window.addEventListener("message", ({source, data}) => {
+  if (closed || source !== window.parent || data?.jsonrpc !== "2.0") return;
+  if (data.method === "ui/resource-teardown") {
+    closed = true;
+    clear();
+    for (const entry of pending.values()) clearTimeout(entry.timer);
+    pending.clear();
+    post({id:data.id, result:{}});
+  } else if (!data.method && pending.has(data.id)) {
+    const item = pending.get(data.id);
+    pending.delete(data.id);
+    clearTimeout(item.timer);
+    data.error ? item.reject(new Error(data.error.message)) : item.resolve(data.result);
+  } else if (ready && data.method === "ui/notifications/tool-result") {
+    generation++;
+    render(data.params);
+  } else if (data.method === "ui/notifications/tool-cancelled") {
+    generation++;
+    clear();
+    message.textContent = "操作已取消。";
+  }
+});
+call("ui/initialize", {appInfo:{name:"DeskFuse",version:"1.0.0"},appCapabilities:{},protocolVersion:"2026-01-26"})
+.then(response => {
+  ready = true;
+  canCall = Boolean(response.hostCapabilities?.serverTools);
+  post({method:"ui/notifications/initialized",params:{}});
+  new ResizeObserver(() => {
+    if (!closed) post({method:"ui/notifications/size-changed",params:{height:document.body.offsetHeight}});
+  }).observe(document.body);
+}).catch(showFailure);
+</script>
+</body>
+</html>

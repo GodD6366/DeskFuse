@@ -122,7 +122,8 @@ public final class TransferConnection {
         case shelfParticipation(Bool, remote: Bool, version: UInt64)
         case shelfAction(TransferControlMessage, UInt64)
         case shelfShare(UUID, URL, UInt64)
-        case share([URL], revealInDownloads: Bool, rootLimit: Int)
+        case share([URL], revealInDownloads: Bool, rootLimit: Int, admitted: @MainActor () -> Bool,
+                   beforeOffer: (@MainActor (UUID) async throws -> Void)?)
         case announce(UUID)
         case announceClipboard(TransferManifest, @MainActor () -> Bool)
         case clipboardAvailability(Bool)
@@ -133,7 +134,7 @@ public final class TransferConnection {
         case removeSource(UUID)
         case removeReceived(UUID)
         case start(UUID, retryOpening: Bool = true)
-        case cancel(UUID)
+        case cancel(UUID, outgoingOnly: Bool = false)
         case revoke
         case bulkClosed
         case tick
@@ -294,8 +295,11 @@ public final class TransferConnection {
     public func consumeSharedShelf(itemID: UUID) async throws { try await submit(.shelfAction(.shelfConsumed(itemID), shelfEpoch)) }
     public func withdrawSharedShelf(itemID: UUID) async throws { try await submit(.shelfAction(.shelfWithdraw(itemID), shelfEpoch)) }
     public func share(_ urls: [URL], revealInDownloads: Bool = false,
-                      rootLimit: Int = TransferSourceStore.defaultRootLimit) async throws {
-        try await submit(.share(urls, revealInDownloads: revealInDownloads, rootLimit: rootLimit))
+                      rootLimit: Int = TransferSourceStore.defaultRootLimit,
+                      admitted: @escaping @MainActor () -> Bool = { true },
+                      beforeOffer: (@MainActor (UUID) async throws -> Void)? = nil) async throws {
+        try await submit(.share(urls, revealInDownloads: revealInDownloads, rootLimit: rootLimit,
+                                admitted: admitted, beforeOffer: beforeOffer))
     }
     public func announce(_ id: UUID) async throws { try await submit(.announce(id)) }
     public func announceClipboard(_ manifest: TransferManifest, admitted: @escaping @MainActor () -> Bool) async throws {
@@ -331,6 +335,10 @@ public final class TransferConnection {
         if let index = items.firstIndex(where: { $0.id == id }) { items[index].revealInDownloads = false }
         if receiving?.transfer == id { epoch += 1 }
         try enqueue(.cancel(id), cost: 1)
+    }
+    /// An outbound task must never cancel a peer-originated download with the same ID.
+    public func cancelOutgoing(_ id: UUID) async throws {
+        try await submit(.cancel(id, outgoingOnly: true))
     }
     /// 文件正文走 main 数据流时，Bulk 只承载零星的 done/pull/cancel，传输中会因空闲 30s 被关闭；
     /// 这不是传输中断，不能作废接收代次或撤掉发送端读流，只让下一条 Bulk 消息重新建连。
@@ -687,7 +695,8 @@ public final class TransferConnection {
                 try await sendShelf(message, version: version)
             default: try await sendShelf(message, version: version)
             }
-        case let .share(urls, revealInDownloads, rootLimit):
+        case let .share(urls, revealInDownloads, rootLimit, admitted, beforeOffer):
+            guard admitted() else { throw TransferError.closed }
             if ordinaryOutgoingCount >= 8 { _ = try await releaseDeliveredSources() }
             guard ordinaryOutgoingCount < 8 else { throw TransferError.announcementLimit }
             let manifest: TransferManifest
@@ -696,8 +705,19 @@ public final class TransferConnection {
                 guard try await releaseDeliveredSources() else { throw TransferError.tooLarge }
                 manifest = try await library.source.prepare(urls, chunkBytes: manifestChunkBytes, rootLimit: rootLimit)
             }
-            try live(); onOutgoing(try await library.source.list())
-            try await sendOffer(manifest, revealInDownloads: revealInDownloads)
+            do {
+                try live()
+                try await beforeOffer?(manifest.transferID)
+                try live()
+                onOutgoing(try await library.source.list())
+                try await sendOffer(manifest, revealInDownloads: revealInDownloads, admitted: admitted)
+            } catch {
+                if beforeOffer != nil {
+                    try? await library.source.remove(manifest.transferID)
+                    if !isStopped, let remaining = try? await library.source.list() { onOutgoing(remaining) }
+                }
+                throw error
+            }
         case let .announce(id):
             guard let manifest = try await library.source.list().first(where: { $0.transferID == id }) else { throw TransferError.missingTransfer }
             try await sendOffer(manifest)
@@ -790,9 +810,18 @@ public final class TransferConnection {
                 try await recordDownloadFailure(id, error: error)
                 throw error
             }
-        case let .cancel(id):
-            if receiving?.transfer == id { try await cancelReceiving(reason: "已暂停，可继续下载") }
-            else if let index = items.firstIndex(where: { $0.id == id && $0.isDrag }) {
+        case let .cancel(id, outgoingOnly):
+            if outgoingOnly {
+                // Recheck after earlier queued receipts, before withdrawing the offer.
+                guard !outgoingClipboard.contains(id), outgoingDrag[id] == nil,
+                      let status = outgoingStatus[id] else { return }
+                switch status {
+                case .awaitingReceipt, .transferring, .receipt(.accepted): break
+                default: return
+                }
+            }
+            if !outgoingOnly, receiving?.transfer == id { try await cancelReceiving(reason: "已暂停，可继续下载") }
+            else if !outgoingOnly, let index = items.firstIndex(where: { $0.id == id && $0.isDrag }) {
                 items[index].awaitingAutomaticDownload = false
                 items[index].failure = "已取消"
             } else if let manifest = outgoing.removeValue(forKey: id) {
@@ -852,13 +881,14 @@ public final class TransferConnection {
         }
     }
     private var ordinaryOutgoingCount: Int { outgoing.count - outgoingClipboard.count - outgoingDrag.count }
-    private func sendOffer(_ manifest: TransferManifest, revealInDownloads: Bool = false) async throws {
+    private func sendOffer(_ manifest: TransferManifest, revealInDownloads: Bool = false,
+                           admitted: @MainActor () -> Bool = { true }) async throws {
         let id = manifest.transferID
         guard outgoing[id] != nil || ordinaryOutgoingCount < 8 else { throw TransferError.announcementLimit }
         try live()
         outgoing[id] = manifest
         updateOutgoingStatus(.awaitingReceipt, for: id)
-        do { try await control(revealInDownloads ? .revealOffer(manifest) : .offer(manifest)) }
+        do { try await control(revealInDownloads ? .revealOffer(manifest) : .offer(manifest), admitted: admitted) }
         catch {
             outgoing.removeValue(forKey: id)
             outgoingStatus.removeValue(forKey: id); onOutgoingStatus(outgoingStatus)
@@ -1549,8 +1579,8 @@ public final class TransferConnection {
         shelfOffers.removeAll(); items.removeAll { $0.shelfItem != nil }
         await shelfCache?.close(); shelfCache = nil
     }
-    private func control(_ message: TransferControlMessage) async throws {
-        try live(); try await main.sendTransfer(message) { !self.isStopped }; try live()
+    private func control(_ message: TransferControlMessage, admitted: @MainActor () -> Bool = { true }) async throws {
+        try live(); try await main.sendTransfer(message) { !self.isStopped && admitted() }; try live()
     }
     private func send(_ message: TransferBulkMessage) async throws {
         try live(); try await bulk.ensureActive(); try live()

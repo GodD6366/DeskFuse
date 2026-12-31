@@ -53,6 +53,10 @@ struct WorkflowsPageView: View {
             loadingLibrary = false
             await automation.refresh()
         }
+        .onReceive(NotificationCenter.default.publisher(for: AIWorkflowDraft.didSave)) { notification in
+            guard let source = notification.object as? AppRuntime, source === runtime, runtime.workflowReady else { return }
+            Task { await model.load(preserveDraft: true) }
+        }
         .onChange(of: model.selection) { _, _ in
             automation.notice = nil
         }

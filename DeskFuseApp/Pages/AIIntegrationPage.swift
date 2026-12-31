@@ -5,6 +5,7 @@ import SwiftUI
 struct AIIntegrationPageView: View {
     @ObservedObject var runtime: AppRuntime
     @ObservedObject var model: AIIntegrationModel
+    let openClipboard: () -> Void
     @Environment(\.colorScheme) private var scheme
 
     @State private var copiedFeedback: CopiedTarget?
@@ -13,6 +14,7 @@ struct AIIntegrationPageView: View {
     @State private var timelineExpanded = false
     @State private var confirmingKeyReset = false
     @State private var confirmingTimelineClear = false
+    @State private var showSetup = false
 
     private enum TimelineFilter: String, CaseIterable {
         case all = "全部"
@@ -23,6 +25,7 @@ struct AIIntegrationPageView: View {
         case otherAgent
         case mcpURL
         case mcpConfig
+        case example(String)
     }
 
     private struct CapabilityItem: Identifiable {
@@ -74,8 +77,16 @@ struct AIIntegrationPageView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DFSpace.xl) {
-                mcpSection
-                skillsSection
+                examples
+                DisclosureGroup(isExpanded: $showSetup) {
+                    VStack(alignment: .leading, spacing: DFSpace.xl) {
+                        mcpSection
+                        skillsSection
+                    }
+                    .padding(.top, DFSpace.m)
+                } label: {
+                    sectionTitle("接入设置")
+                }
                 DisclosureGroup {
                     capabilitiesCard.padding(.top, DFSpace.s)
                 } label: {
@@ -94,7 +105,7 @@ struct AIIntegrationPageView: View {
             Button("重置", role: .destructive) { model.regenerateAPIKey() }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("原密钥将失效。请重新复制配置并更新已接入的客户端。")
+            Text("原密钥和本次选区授权将失效，本机 AI 传输回执会清除。请重新复制配置并更新已接入的客户端。")
         }
         .alert("清空全部调用记录？", isPresented: $confirmingTimelineClear) {
             Button("清空全部", role: .destructive) {
@@ -109,11 +120,66 @@ struct AIIntegrationPageView: View {
         .onChange(of: timelineFilter) { _, _ in timelineExpanded = false }
         .onAppear {
             model.refreshStatus()
+            if !model.enabled || model.serviceError != nil { showSetup = true }
         }
+        .onChange(of: model.serviceError) { _, error in if error != nil { showSetup = true } }
         .onDisappear {
             feedbackTask?.cancel()
             feedbackTask = nil
         }
+    }
+
+    private var examples: some View {
+        VStack(alignment: .leading, spacing: DFSpace.m) {
+            HStack(spacing: DFSpace.s) {
+                sectionTitle("跨设备任务")
+                DFStatusPill(text: "MCP 2026-07-28 · \(serviceStatus)", tone: serviceTone)
+                Spacer()
+                if let last = model.callTimeline.first(where: { $0.source == .mcp && $0.ok }) {
+                    Text("最近成功调用 · \(Self.formatTimestamp(last.timestampMs))").font(DFType.caption).dfSecondaryText()
+                } else {
+                    Text("暂无成功的 MCP 调用记录").font(DFType.caption).dfSecondaryText()
+                }
+            }
+            Text("在已接入的 AI 客户端中使用任务指令。模型由客户端提供，第三方服务可能收到所选内容。")
+                .font(DFType.detail).dfSecondaryText()
+            AISelectionBanner(store: model.selectionStore)
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 260), spacing: DFSpace.m), count: 2), spacing: DFSpace.m) {
+                example(.sparkle, "整理选中的内容", "勾选截图和日志，点「用 AI 整理」预览文字。")
+                example(.search, "找回跨机截图", "按来源设备、最近使用时间和图片文字找回记录。",
+                        prompt: "请用 DeskFuse 的 deskfuse_clip_find 查找昨天来自 Windows、包含「超时」的截图。先列出最多 3 条候选，注明最近使用时间，等我选中再读文字。不要导出原图。")
+                example(.shield, "排查单向同步", "检查接收方向、暂停状态和最近一次异常。",
+                        prompt: "请用 DeskFuse 的 deskfuse_sync_diagnose 查为什么在 Windows 复制的文字没有同步到这台 Mac。只给出可核实的事实、缺失证据和下一步，不读取剪贴板正文或修改设置。")
+                example(.send, "确认文件是否送达", "通过传输编号查看对端接收状态。",
+                        prompt: "请用 DeskFuse 的 deskfuse_transfer_status 检查刚才文件的接收结果。没有 transferId 时先向我询问编号。没有完成回执时不要说已送达，也不要重发。")
+                example(.tray, "挑选截图发送", "在支持 MCP Apps 的客户端中选图、选设备。",
+                        prompt: "请用 deskfuse_clip_find 查最近 5 张截图，category 选 image，includeThumbnails 设为 true。等我选好图片和接收设备，再用 deskfuse_send_images 发送并查询接收回执。")
+                example(.workflow, "生成图片工作流", "在本机预览步骤，自行决定是否保存和启用。",
+                        prompt: "请用 deskfuse_workflow_draft 生成一个图片工作流草稿，把最长边限制到 1280 像素，转为 JPEG，再复制。只打开草稿让我审阅。")
+            }
+        }
+    }
+
+    private func example(_ icon: DFLucideIcon, _ title: String, _ detail: String, prompt: String? = nil) -> some View {
+        VStack(alignment: .leading, spacing: DFSpace.s) {
+            HStack {
+                DFIcon(icon, size: 16).foregroundStyle(DFPalette.accent)
+                Text(title).font(DFType.title)
+                Spacer()
+                if let prompt {
+                    Button(copiedFeedback == .example(title) ? "已复制" : "复制指令") {
+                        if model.copyCredential(prompt) { triggerCopiedFeedback(.example(title)) }
+                    }
+                    .buttonStyle(.df(.secondary, compact: true))
+                } else {
+                    Button("选择材料", action: openClipboard).buttonStyle(.df(.secondary, compact: true))
+                }
+            }
+            Text(detail).font(DFType.detail).dfSecondaryText().fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(DFMetrics.cardPadding)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .dfCard()
     }
 
     // MARK: - 能力概览
@@ -347,7 +413,7 @@ struct AIIntegrationPageView: View {
                     .font(DFType.title)
                     .foregroundStyle(.primary)
 
-                Text("可复制 Claude Code、Codex 或通用配置。配置内含 API Key，可调用已开放的功能，请仅粘贴到可信客户端。")
+                Text("配置含全权限密钥，可读取历史和发送文件。请仅粘贴到可信客户端的设置中。只分享选中内容时请用「用 AI 整理」。")
                     .font(DFType.detail)
                     .dfSecondaryText()
                     .fixedSize(horizontal: false, vertical: true)
@@ -611,6 +677,31 @@ struct AIIntegrationPageView: View {
             if copiedFeedback == target {
                 copiedFeedback = nil
             }
+        }
+    }
+}
+
+private struct AISelectionBanner: View {
+    @ObservedObject var store: AISelectionStore
+
+    var body: some View {
+        if store.active {
+            HStack(spacing: DFSpace.m) {
+                DFIcon(.doc, size: 16).foregroundStyle(DFPalette.accent)
+                if let deadline = store.deadline {
+                    Text("等待客户端写回 · 授权至 \(deadline.formatted(date: .omitted, time: .standard))")
+                        .font(DFType.bodyMedium)
+                    Spacer()
+                    Button("撤销授权") { store.revokeAll() }.buttonStyle(.df(.plain, compact: true))
+                    Button("查看任务") { store.present() }.buttonStyle(.df(.primary, compact: true))
+                } else {
+                    Text("本机有一份 AI 草稿，可继续编辑。").font(DFType.bodyMedium)
+                    Spacer()
+                    Button("查看草稿") { store.present() }.buttonStyle(.df(.primary, compact: true))
+                }
+            }
+            .padding(DFMetrics.cardPadding)
+            .dfCard()
         }
     }
 }

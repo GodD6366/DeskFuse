@@ -135,11 +135,13 @@ public actor HistorySession {
     }
 
     public func rows(query: String, favorites: Bool, limit: Int = 100, offset: Int = 0, listID: String? = nil,
-                     kind: HistoryKind? = nil, manualOrder: Bool = false) async throws -> [HistoryEntry] {
+                     kind: HistoryKind? = nil, manualOrder: Bool = false,
+                     sourceDevice: DeviceID? = nil, usedFrom: Int64? = nil, usedThrough: Int64? = nil) async throws -> [HistoryEntry] {
         try requireOpen()
         try Task.checkCancellation()
         return try await store.search(query, limit: limit, offset: offset, favoritesOnly: favorites,
-                                      listID: listID, kind: kind, manualOrder: manualOrder)
+                                      listID: listID, kind: kind, manualOrder: manualOrder,
+                                      sourceDevice: sourceDevice, usedFrom: usedFrom, usedThrough: usedThrough)
     }
     public func moveHistoryEntry(_ source: UUID, across visible: [UUID], listID: String?) async throws {
         try requireOpen()

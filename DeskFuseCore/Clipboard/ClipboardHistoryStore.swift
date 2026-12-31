@@ -696,14 +696,31 @@ public actor ClipboardHistoryStore {
 
     public func search(_ query: String = "", limit: Int = 100, offset: Int = 0,
                        favoritesOnly: Bool = false, listID: String? = nil,
-                       kind: HistoryKind? = nil, manualOrder: Bool = false) throws -> [HistoryEntry] {
+                       kind: HistoryKind? = nil, manualOrder: Bool = false,
+                       sourceDevice: DeviceID? = nil, usedFrom: Int64? = nil, usedThrough: Int64? = nil) throws -> [HistoryEntry] {
         guard (1...200).contains(limit), (0...200_000).contains(offset) else { throw HistoryError.invalidData }
         let clause = try searchFilter(query, favoritesOnly: favoritesOnly, listID: listID, kind: kind)
         let membershipJoin = clause.join
-        let filter = clause.whereClause
+        var filter = clause.whereClause
         var arguments = clause.arguments
         // Preserve the recency index when there is nothing to fold.
         let used = hasTextGroups ? "COALESCE(c.last_used,h.last_used)" : "h.last_used"
+        if let usedFrom {
+            filter += " AND \(used)>=?"
+            arguments.append(.integer(usedFrom))
+        }
+        if let usedThrough {
+            filter += " AND \(used)<=?"
+            arguments.append(.integer(usedThrough))
+        }
+        if let sourceDevice {
+            // Match the source displayed on the card, before LIMIT. Local Finder entries have no offer.
+            let localFiles = ClipboardCollectionSyncCodec.actorID(for: sourceDevice) == syncActorID
+                ? " OR EXISTS(SELECT 1 FROM finder_history f WHERE f.history_id=h.id AND f.source IS NULL)" : ""
+            filter += " AND (COALESCE((SELECT f.source FROM finder_history f WHERE f.history_id=h.id),"
+                + "(SELECT o.source FROM offers o WHERE o.history_id=h.id ORDER BY o.rowid DESC LIMIT 1))=?\(localFiles))"
+            arguments.append(.blob(Data(sourceDevice.spkiSHA256)))
+        }
         let flags = hasTextGroups ? ",c.card_id,c.favorite AS card_favorite,c.offline_favorite AS card_offline" : ""
         var order = "display_used DESC,h.id"
         var position = ""

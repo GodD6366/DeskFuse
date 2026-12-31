@@ -37,6 +37,7 @@ public enum CLIAction: Codable, Sendable, Equatable {
     case clipPush(text: String, copyToClipboard: Bool)
     case clipExport(id: String, outputPath: String)
     case sendFiles(paths: [String], device: String)
+    case transferStatus(id: String)
     case shelfList
     case shelfAdd(paths: [String])
     case shelfRemove(paths: [String])
@@ -377,11 +378,40 @@ public struct CLISendResult: Codable, Sendable, Equatable {
     public let deviceName: String
     public let paths: [String]
     public let message: String
+    /// The manifest identifier, absent in replies from older versions.
+    public let transferId: String?
+    /// Delivery state at the time of this reply, independent of CLI request success.
+    public let status: String?
 
-    public init(deviceID: String, deviceName: String, paths: [String], message: String) {
+    public init(deviceID: String, deviceName: String, paths: [String], message: String,
+                transferId: String? = nil, status: String? = nil) {
         self.deviceID = deviceID
         self.deviceName = deviceName
         self.paths = paths
+        self.message = message
+        self.transferId = transferId
+        self.status = status
+    }
+}
+
+/// Receipt for one offer. This intentionally omits file paths and file contents.
+public struct CLITransferStatusResult: Codable, Sendable, Equatable {
+    /// Identifier returned when the offer was created.
+    public let transferId: String
+    /// Peer associated with this manifest.
+    public let deviceID: String
+    /// Number of top-level items in the offer.
+    public let count: Int
+    /// Only "complete" represents a positive delivery receipt.
+    public let status: String
+    /// Human-readable description of the latest known state.
+    public let message: String
+
+    public init(transferId: String, deviceID: String, count: Int, status: String, message: String) {
+        self.transferId = transferId
+        self.deviceID = deviceID
+        self.count = count
+        self.status = status
         self.message = message
     }
 }
@@ -507,6 +537,7 @@ public enum CLIResult: Codable, Sendable, Equatable {
     case clipDetail(CLIClipDetailResult)
     case clipAction(CLIClipActionResult)
     case send(CLISendResult)
+    case transferStatus(CLITransferStatusResult)
     case shelf(CLIShelfResult)
     case share(CLIShareStatusResult)
     case updateStatus(CLIUpdateStatusResult)

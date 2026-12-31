@@ -1456,6 +1456,11 @@ struct HistoryPanelView: View {
 
     private var pasteActions: some View {
         HStack(spacing: DFSpace.s) {
+            if model.batchMode {
+                Button("用 AI 整理") { prepareAI(model.batch.ids) }
+                    .buttonStyle(.df(.secondary, compact: true))
+                    .disabled(model.copying || model.batch.ids.isEmpty)
+            }
             Button(model.batchMode ? "取消" : "多选") {
                 searchFocused = false
                 model.toggleBatchMode()
@@ -1713,6 +1718,13 @@ struct HistoryPanelView: View {
 
     // MARK: - 卡片右键菜单上下文与共享控件
 
+    private func prepareAI(_ ids: [UUID]) {
+        let rows = model.rows
+        let store = model.runtime.readyAIIntegration?.selectionStore
+        onClose()
+        store?.present(ids: ids, rows: rows)
+    }
+
     private func menuContext(for entry: HistoryEntry, gridMode: Bool) -> HistoryPanelMenuContext {
         HistoryPanelMenuContext(
             entry: entry,
@@ -1743,6 +1755,7 @@ struct HistoryPanelView: View {
             onRecognizeImageText: {
                 model.recognizeImageText(entry)
             },
+            onPrepareAI: { prepareAI(model.batch.members.contains(entry.id) ? model.batch.ids : [entry.id]) },
             onEditTitle: { model.requestTitleEdit(entry) },
             onSave: { onSave(entry) },
             onEditContent: { point in onEditContent(entry, point) },

@@ -41,6 +41,7 @@ struct HistoryPanelMenuContext {
     let onPastePlainText: () -> Void
     let onCopyImageText: (() -> Void)?
     let onRecognizeImageText: (() -> Void)?
+    let onPrepareAI: () -> Void
     let onEditTitle: () -> Void
     let onSave: () -> Void
     let onEditContent: (NSPoint) -> Void
@@ -190,6 +191,7 @@ private struct HistoryPanelContextMenu: NSViewRepresentable {
                 }
             }
             if !hasFiles {
+                add("用 AI 整理…", to: menu, action: value.onPrepareAI)
                 add(hasImage ? "保存图片" : "保存文本", to: menu, key: "s", action: value.onSave)
                 add(hasImage ? "编辑图片" : "编辑文本", to: menu, key: "e") {
                     value.onEditContent(clickPoint)

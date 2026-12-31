@@ -453,6 +453,7 @@ final class AppRuntime: ObservableObject {
         }
         if previous.isFeatureEnabled(.clipboard), !current.isFeatureEnabled(.clipboard) {
             pendingHistoryInput = nil
+            readyAIIntegration?.selectionStore.revokeAll()
         }
         let wasAutoOCR = previous.automaticImageOCR && previous.isFeatureEnabled(.clipboard)
         let nowAutoOCR = current.automaticImageOCR && current.isFeatureEnabled(.clipboard)
@@ -1203,6 +1204,7 @@ final class AppRuntime: ObservableObject {
             if preferencesStore != nil { aiIntegration.shutdown() }
             await lanWeb.shutdown()
             await devices?.close()
+            if preferencesStore != nil { await aiIntegration.transferStore.drain() }
         do {
             try publication?.materializeBeforeExit()
             generationMonitor?.cancel()

@@ -15,6 +15,8 @@ final class AIIntegrationModel: ObservableObject {
     @Published private(set) var actionError: String?
     @Published private(set) var callTimeline: [CLICallRecord] = []
 
+    let selectionStore: AISelectionStore
+    let transferStore: AITransferStore
     private weak var runtime: AppRuntime?
     private let manager: NativeAIIntegrationManager
     private let timelineStore: NativeCLITimelineStore
@@ -22,6 +24,7 @@ final class AIIntegrationModel: ObservableObject {
     private let endpointDirectory: URL
     private var apiKey: String
     private var server: NativeAIMCPHTTPServer?
+    private var service: DeskFuseMCPService?
     private var serverTask: Task<Void, Never>?
     private var timelineLoaded = false
     private var timelineSaveTask: Task<Void, Never>?
@@ -31,6 +34,8 @@ final class AIIntegrationModel: ObservableObject {
         manager: NativeAIIntegrationManager = NativeAIIntegrationManager()
     ) {
         self.runtime = runtime
+        self.selectionStore = AISelectionStore(runtime: runtime)
+        self.transferStore = AITransferStore(runtime: runtime)
         self.manager = manager
         self.dataDirectory = runtime.directory
         self.endpointDirectory = runtime.ephemeral ? runtime.directory : NativeAppIdentity.baseDataDirectory()
@@ -126,6 +131,8 @@ final class AIIntegrationModel: ObservableObject {
     }
 
     func regenerateAPIKey() {
+        selectionStore.revokeAll()
+        transferStore.revokeAll()
         apiKey = NativeAIEndpointStore.regenerateAPIKey(in: dataDirectory)
         if enabled {
             stopServer()
@@ -222,12 +229,17 @@ final class AIIntegrationModel: ObservableObject {
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
         let currentKey = apiKey
 
+        service?.stop()
+        let endpoint = DeskFuseMCPService(runtime: runtime)
+        service = endpoint
         let httpServer = NativeAIMCPHTTPServer(
             preferredPort: preferredPort,
             apiKey: currentKey,
-            appVersion: appVersion
+            appVersion: appVersion,
+            mcpAccess: { token in await endpoint.scope(for: token) },
+            mcpHandler: { request in await endpoint.handle(request) }
         ) { [weak runtime, weak self] request, context in
-            guard let runtime else {
+            guard let runtime, await endpoint.active else {
                 return .failure(.unavailable, message: "DeskFuse 运行时不可用。")
             }
             let startedAt = ContinuousClock.now
@@ -251,7 +263,8 @@ final class AIIntegrationModel: ObservableObject {
 
         do {
             let info = try await httpServer.start()
-            guard enabled, !runtime.isStopping else {
+            guard service === endpoint, enabled, !runtime.isStopping else {
+                endpoint.stop()
                 httpServer.stop()
                 return
             }
@@ -271,6 +284,9 @@ final class AIIntegrationModel: ObservableObject {
             DFLog.info("cli", "本地 MCP/CLI HTTP 服务已启动")
         } catch {
             httpServer.stop()
+            endpoint.stop()
+            guard service === endpoint else { return }
+            service = nil
             server = nil
             serviceRunning = false
             serviceError = error.localizedDescription
@@ -282,6 +298,10 @@ final class AIIntegrationModel: ObservableObject {
         if serviceRunning { DFLog.info("cli", "本地 MCP/CLI HTTP 服务停止") }
         serverTask?.cancel()
         serverTask = nil
+        service?.stop()
+        service = nil
+        if let runtime { AIWorkflowDraft.dismiss(runtime: runtime) }
+        selectionStore.revokeAll()
         server?.stop()
         server = nil
         serviceRunning = false
@@ -291,8 +311,9 @@ final class AIIntegrationModel: ObservableObject {
         }
     }
 
-    private func copyCredential(_ text: String) {
-        guard let board = runtime?.board else { return }
+    @discardableResult
+    func copyCredential(_ text: String) -> Bool {
+        guard let board = runtime?.board else { return false }
         // Sensitive items can still sync between compatible peers. Mark these
         // as our own publication so the capture worker rejects them entirely.
         let item = NSPasteboardItem()
@@ -301,10 +322,12 @@ final class AIIntegrationModel: ObservableObject {
               item.setData(Data(), forType: NativeClipboardPublication.concealedType),
               item.setData(Data(), forType: NativeClipboardPublication.transientType) else {
             actionError = "无法安全复制凭据。"
-            return
+            return false
         }
         board.prepareLocalContents()
-        actionError = board.writeObjects([item]) ? nil : "无法安全复制凭据。"
+        let copied = board.writeObjects([item])
+        actionError = copied ? nil : "无法安全复制凭据。"
+        return copied
     }
 
     private func writeToSystemPasteboard(_ text: String) {
