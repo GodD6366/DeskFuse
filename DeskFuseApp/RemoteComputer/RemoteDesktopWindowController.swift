@@ -141,10 +141,10 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
     private var rttTask: Task<Void, Never>?
     private let initialWindowFrame: NSRect
     private var hasPresentedInitialFrame = false
-    private var hasSyncedInitialSurface = false
+    private var surfaceSize: CGSize?
     private var isSyncingWindowFrame = false
     private var userHasResized = false
-    private var pendingAspectSnap = true
+    private var pendingAspectSnap = false
     private var streamPaused = false
     private var closed = false
 
@@ -433,9 +433,12 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
                 }
                 self.window?.title = "\(self.model.peerName) — \(meta.title)"
 
-                let firstSurface = !self.hasSyncedInitialSurface
-                self.hasSyncedInitialSurface = true
-                if self.pendingAspectSnap || !self.userHasResized {
+                let firstSurface = self.surfaceSize == nil
+                let logicalSize = CGSize(width: meta.logicalWidth, height: meta.logicalHeight)
+                let sizeChanged = self.surfaceSize != logicalSize
+                self.surfaceSize = logicalSize
+                // 只改变编码分辨率时，保留当前窗口的大小和位置。
+                if sizeChanged && (self.pendingAspectSnap || !self.userHasResized) {
                     self.pendingAspectSnap = false
                     self.syncWindowAspectToRemoteSurface(
                         logicalWidth: meta.logicalWidth,
@@ -534,7 +537,7 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
             remoteLogicalSize: CGSize(width: logicalWidth, height: logicalHeight),
             clientScreenFrame: screenFrame,
             clientVisibleFrame: visible,
-            isVirtual: isVirtualSession,
+            isVirtual: isVirtualSession && model.dynamicResolutionEnabled,
             titlebarHeight: titlebarH
         )
         if abs(window.frame.width - targetFrame.width) <= 2 && abs(window.frame.height - targetFrame.height) <= 2 {
@@ -588,7 +591,7 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
     }
 
     private func scheduleDebouncedDynamicResolution(delayMilliseconds: Int = 240) {
-        guard !closed, model.dynamicResolutionEnabled, (isVirtualSession || hasSyncedInitialSurface) else { return }
+        guard !closed, model.dynamicResolutionEnabled, (isVirtualSession || surfaceSize != nil) else { return }
         resizeDebounceTask?.cancel()
         resizeDebounceTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .milliseconds(delayMilliseconds)) } catch { return }
@@ -622,6 +625,7 @@ final class RemoteDesktopWindowController: NSWindowController, NSWindowDelegate 
 
     func windowWillStartLiveResize(_ notification: Notification) {
         userHasResized = true
+        pendingAspectSnap = false
         resizeDebounceTask?.cancel()
         resizeDebounceTask = nil
     }

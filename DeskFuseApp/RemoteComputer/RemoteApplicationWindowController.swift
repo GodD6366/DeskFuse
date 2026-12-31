@@ -116,6 +116,8 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
     private var hasSyncedInitialSize = false
     private var isSyncingLocalWindowSize = false
     private var userHasResized = false
+    private var userContentSize: CGSize?
+    private var awaitingResize = false
     private var lastSurfaceShowsMenuBar = false
     /// 对端最近一次上报的画面逻辑尺寸与缩放，用来判断本机窗口是否已经贴合画面。
     private var surfaceSize = CGSize.zero
@@ -611,35 +613,31 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
 
         let firstSurface = !hasSyncedInitialSize
         let menuBarToggled = hasSyncedInitialSize && (meta.showsMenuBar != lastSurfaceShowsMenuBar)
+        let logicalSize = CGSize(width: meta.logicalWidth, height: meta.logicalHeight)
         lastSurfaceShowsMenuBar = meta.showsMenuBar
-        hasSyncedInitialSize = true
-        surfaceSize = CGSize(width: meta.logicalWidth, height: meta.logicalHeight)
         surfaceScale = meta.scaleFactor
+        // 自动升档、标题和圆角更新也会重发画面信息，不能打断正在进行的窗口调整。
+        guard firstSurface || menuBarToggled || surfaceSize != logicalSize || awaitingResize else { return }
+        awaitingResize = false
+        hasSyncedInitialSize = true
+        surfaceSize = logicalSize
 
-        if menuBarToggled || !userHasResized {
+        if firstSurface && (userHasResized || window?.styleMask.contains(.fullScreen) == true) {
+            scheduleDebouncedVirtualResize()
+        } else if menuBarToggled || !userHasResized {
             syncLocalWindowSize(
                 logicalWidth: meta.logicalWidth,
                 logicalHeight: meta.logicalHeight,
-                preserveTopLeft: menuBarToggled
+                preserveTopLeft: !firstSurface
             )
-        } else if firstSurface {
-            // 用户在画面接通前就改过窗口尺寸：让远端画面跟随窗口，而不是把窗口拽回去留黑边。
-            scheduleDebouncedVirtualResize()
-        } else if let window, !window.styleMask.contains(.fullScreen) {
-            // 被控端应用可能因自身最小尺寸限制而撑大了虚拟屏：保持本机窗口与远端画面比例贴合，避免黑边与裁切。
-            let content = window.contentLayoutRect.size
-            if content.width > 1, content.height > 1, meta.logicalWidth > 1, meta.logicalHeight > 1 {
-                let localAspect = content.width / content.height
-                let remoteAspect = meta.logicalWidth / meta.logicalHeight
-                if abs(localAspect - remoteAspect) / max(remoteAspect, 0.01) > 0.02 {
-                    syncLocalWindowSize(
-                        logicalWidth: meta.logicalWidth,
-                        logicalHeight: meta.logicalHeight,
-                        preserveTopLeft: true,
-                        fitInsideCurrentContent: content
-                    )
-                }
-            }
+        } else if let window, !window.inLiveResize, !window.styleMask.contains(.fullScreen) {
+            // 弹窗展开和收起都会改变画面比例。始终以用户最后选的尺寸为上限，避免每次都缩小一圈。
+            syncLocalWindowSize(
+                logicalWidth: meta.logicalWidth,
+                logicalHeight: meta.logicalHeight,
+                preserveTopLeft: true,
+                fitInsideCurrentContent: userContentSize ?? window.contentLayoutRect.size
+            )
         }
     }
 
@@ -712,7 +710,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
         resizeDebounceTask?.cancel()
         resizeDebounceTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
-            guard let self, !self.closed, let window = self.window else { return }
+            guard let self, !self.closed, let window = self.window, !window.inLiveResize else { return }
             let content = window.contentLayoutRect.size
             let ratio = max(0.25, self.viewScale)
             let size = CGSize(width: content.width / ratio, height: content.height / ratio)
@@ -721,6 +719,7 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
             guard abs(size.width - self.surfaceSize.width) > 2
                 || abs(size.height - self.surfaceSize.height) > 2
                 || abs(scale - self.surfaceScale) > 0.05 else { return }
+            self.awaitingResize = true
             self.computerSession?.resizeVirtualDisplay(
                 sessionID: self.sessionID,
                 width: Int(size.width.rounded()),
@@ -742,8 +741,19 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
 
     func windowWillStartLiveResize(_ notification: Notification) {
         userHasResized = true
+        awaitingResize = false
         resizeDebounceTask?.cancel()
         resizeDebounceTask = nil
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        userContentSize = window?.contentLayoutRect.size
+        scheduleDebouncedVirtualResize()
+    }
+
+    func windowShouldZoom(_ window: NSWindow, toFrame newFrame: NSRect) -> Bool {
+        userHasResized = true
+        return true
     }
 
     // 拖拽、缩放按钮、快捷键放大、进出全屏都会走到这里：窗口尺寸一变就让远端虚拟屏跟随，
@@ -752,12 +762,12 @@ final class RemoteApplicationWindowController: NSWindowController, NSWindowDeleg
     func windowDidResize(_ notification: Notification) {
         updateWindowCorners()
         layoutControls()
-        guard !isSyncingLocalWindowSize else { return }
-        if !hasSyncedInitialSize {
-            userHasResized = true
-            return
-        }
+        // 安装内容视图、切换标题栏也会触发通知。首帧前只认用户实际拖拽或缩放，
+        // 避免把目录尚无窗口信息时的临时尺寸回写到远端。
+        guard !isSyncingLocalWindowSize, let window, !window.inLiveResize else { return }
+        guard hasSyncedInitialSize || userHasResized else { return }
         userHasResized = true
+        if !window.styleMask.contains(.fullScreen) { userContentSize = window.contentLayoutRect.size }
         scheduleDebouncedVirtualResize()
     }
 

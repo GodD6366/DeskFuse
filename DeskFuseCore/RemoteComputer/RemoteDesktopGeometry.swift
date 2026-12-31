@@ -155,6 +155,21 @@ public struct RemoteVirtualCaptureRegion: Equatable, Sendable {
         self.visibleQuartzFrame = visibleQuartzFrame
         self.hasMenuBar = hasMenuBar
     }
+
+    /// 仅收紧应用画面。保留虚拟屏布局范围，采集和输入坐标按同一偏移量调整。
+    public func fittedToApplication(_ frame: CGRect?) -> Self {
+        guard let frame, !frame.isEmpty else { return self }
+        let bounds = quartzBounds.intersection(frame.integral)
+        guard bounds.width >= CGFloat(RemoteVirtualDisplayLayout.appMinLogicalWidth),
+              bounds.height >= CGFloat(RemoteVirtualDisplayLayout.appMinLogicalHeight),
+              bounds != quartzBounds else { return self }
+        return Self(
+            sourceRect: bounds.offsetBy(dx: sourceRect.minX - quartzBounds.minX, dy: sourceRect.minY - quartzBounds.minY),
+            quartzBounds: bounds,
+            visibleQuartzFrame: visibleQuartzFrame,
+            hasMenuBar: hasMenuBar
+        )
+    }
 }
 
 /// Pure policy and geometry calculations for DeskFuse virtual displays.
@@ -268,7 +283,8 @@ public enum RemoteVirtualDisplayLayout {
             height: visibleH
         )
 
-        if showsMenuBar || !hasMenuBar {
+        // 即使没有顶部菜单栏，Dock 仍可能占用底部或侧边的空间。
+        if showsMenuBar {
             return RemoteVirtualCaptureRegion(
                 sourceRect: CGRect(x: 0, y: 0, width: dw, height: dh),
                 quartzBounds: displayBounds,

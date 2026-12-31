@@ -422,6 +422,8 @@ struct RemoteViewWindow::Impl {
     HWND menuButton = nullptr, fullButton = nullptr, statusButton = nullptr;
     HWND controlButton = nullptr, closeButton = nullptr;
     std::wstring surfaceTitle;
+    std::pair<double, double> surfaceSize{};
+    bool fittingSurface = false;
     COLORREF titleTint = CLR_INVALID;
     bool emptyWindows = false;
     bool userSized = false, pinned = false, highContrast = false, dark = false;
@@ -477,7 +479,7 @@ struct RemoteViewWindow::Impl {
         }
     }
 
-    // Measure the real non-client frame so the remote image fills the initial client area.
+    // Measure the real non-client frame so the remote image fills the client area.
     void fitWindow(double width, double height) {
         if (userSized || fullScreen || IsZoomed(window) || IsIconic(window) ||
             !(width >= 1 && width <= 32768 && height >= 1 && height <= 32768)) return;
@@ -495,8 +497,10 @@ struct RemoteViewWindow::Impl {
         if (ratio <= 0) return;
         const int w = int(std::lround(width * ratio)) + frameW;
         const int h = int(std::lround(height * ratio)) + frameH;
+        fittingSurface = true;
         SetWindowPos(window, nullptr, (work.left + work.right - w) / 2, (work.top + work.bottom - h) / 2,
-                     w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+                     w, h, SWP_NOZORDER | SWP_NOACTIVATE | (application() && receivedSurface ? SWP_NOMOVE : 0));
+        fittingSurface = false;
     }
 
     void drawText(HDC dc, const std::wstring& value, RECT rect, COLORREF color, int size, int weight,
@@ -916,11 +920,15 @@ struct RemoteViewWindow::Impl {
                 }
                 const bool firstSurface = !receivedSurface;
                 surfaceTitle = caption(field(*metadata, "title"));
-                if (firstSurface && (application() || !virtualSurface())) {
+                if (application() || !virtualSurface()) {
                     const auto* width = metadata->find("logicalWidth");
                     const auto* height = metadata->find("logicalHeight");
-                    if (width && height && width->isNumber() && height->isNumber())
-                        fitWindow(width->asDouble(), height->asDouble());
+                    if (width && height && width->isNumber() && height->isNumber()) {
+                        // Follow a corrected host layout, but ignore quality-only updates.
+                        const auto size = std::pair{width->asDouble(), height->asDouble()};
+                        if (firstSurface || size != surfaceSize) fitWindow(size.first, size.second);
+                        surfaceSize = size;
+                    }
                 }
                 const auto previousQuality = effectiveQuality();
                 supports4K = flag(*metadata, "supports4K");
@@ -1146,7 +1154,7 @@ struct RemoteViewWindow::Impl {
                         send("setStreamPaused", {{"sessionID", uuidString(session)}, {"paused", paused}});
                         if (!paused) sessionCommand("requestKeyFrame");
                     }
-                    if (virtualSurface() && !paused) SetTimer(window, 2, 240, nullptr);
+                    if (virtualSurface() && !paused && !fittingSurface) SetTimer(window, 2, 240, nullptr);
                 }
                 InvalidateRect(window, nullptr, FALSE);
                 return 0;
