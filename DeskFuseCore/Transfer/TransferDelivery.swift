@@ -15,25 +15,9 @@ public struct TransferDeliveryTarget: Sendable {
     }
 }
 
-/// A receipt for a single newly published file, including any local collision suffix.
-/// It is valid only while the exact non-executable file is still at that path.
-public struct DeliveredTransferFile: Sendable {
-    fileprivate let url: URL
-    fileprivate let device: dev_t
-    fileprivate let inode: ino_t
-
-    public var currentURL: URL? {
-        var info = stat()
-        guard lstat(url.path, &info) == 0, info.st_dev == device, info.st_ino == inode,
-              info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o111 == 0,
-              info.st_nlink == 1, info.st_uid == geteuid() else { return nil }
-        return url
-    }
-}
-
 enum TransferDelivery {
     static func write(_ manifest: TransferManifest, to destination: TransferDeliveryTarget,
-                      open: (Int, [String]) throws -> FileHandle) throws -> DeliveredTransferFile? {
+                      open: (Int, [String]) throws -> FileHandle) throws {
         try Task.checkCancellation()
         let target = try directory(at: destination.url)
         let current = try TransferFileSignature(target.descriptor)
@@ -78,10 +62,6 @@ enum TransferDelivery {
             }
             throw error
         }
-        guard manifest.entries.count == 1, manifest.entries[0].kind == .file,
-              let file = committed.first else { return nil }
-        return DeliveredTransferFile(url: destination.url.appendingPathComponent(file.destination, isDirectory: false),
-                                     device: destination.device, inode: file.inode)
     }
 
     fileprivate static func directory(at url: URL) throws -> TransferDirectory {

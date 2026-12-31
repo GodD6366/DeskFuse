@@ -627,8 +627,6 @@ public sealed partial class MainWindow : Window, IAppShell
     private void PollEngine(bool force = false)
     {
         if (!_observingClipboard) _explorer?.RefreshClipboard(CurrentState, _shelfEnabled);
-        var received = _engine.TakeOpenFile();
-        if (received.Length != 0) OpenReceivedDocument(received);
         var rev = _engine.GetStateRevision();
         if (!force && rev != 0 && rev == _lastStateRevision) return;
         var state = _engine.GetState();
@@ -675,16 +673,16 @@ public sealed partial class MainWindow : Window, IAppShell
             _historyWindow?.UpdateHistory(CurrentHistory);
         }
 
-        stateSig += $"|{state.Transfer.OpenAfter}|{state.Transfer.SenderName}";
+        stateSig += $"|{state.Transfer.SenderName}";
         if (state.Transfer.Phase == "offered" && state.Transfer.OfferId != CurrentState.Transfer.OfferId)
-            NotifyClipboardAction(state.Transfer.OpenAfter ? "收到文件打开请求，请到局域网传输页确认。" : "收到文件，请到局域网传输页确认。");
+            NotifyClipboardAction("收到文件，请到局域网传输页确认。");
         if (state.ClipboardNoticeRevision > CurrentState.ClipboardNoticeRevision)
             ShowToast(state.ClipboardNotice);
         stateSig += $"|{state.PointerFullScreenGuard}|{state.PointerLocked}|{state.PointerShortcuts}|{state.PointerGain}|{state.PointerSwapModifiers}|{state.PointerResistance}|{state.PointerPollLimit}|{state.PointerCorners}";
         stateSig += $"|{state.GroupPauseEnabled}|{state.InputEmergencyPaused}|{state.FreeHandoff}|{state.ShareLocalMouse}|{state.ShareLocalKeyboard}|{state.HandoffReady}|{state.FileDragAvailable}";
         if (!force && !historyChanged && stateSig == _lastStateSignature &&
-            state.Peers.Select(p => (p.TransferAvailable, p.OpenFileAvailable))
-                .SequenceEqual(CurrentState.Peers.Select(p => (p.TransferAvailable, p.OpenFileAvailable))) &&
+            state.Peers.Select(p => p.TransferAvailable)
+                .SequenceEqual(CurrentState.Peers.Select(p => p.TransferAvailable)) &&
             state.Peers.Select(p => (p.PlaybackVolume, p.ShareTrend, p.TrendAvailable, p.ShortTrend, p.LongTrend, p.ClipboardSend, p.ClipboardReceive))
                 .SequenceEqual(CurrentState.Peers.Select(p => (p.PlaybackVolume, p.ShareTrend, p.TrendAvailable, p.ShortTrend, p.LongTrend, p.ClipboardSend, p.ClipboardReceive))) &&
             state.Log.LastOrDefault() == CurrentState.Log.LastOrDefault() &&

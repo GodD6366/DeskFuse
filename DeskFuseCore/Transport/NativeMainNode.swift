@@ -164,7 +164,6 @@ public final class NativeMainNode {
     public var clipboardAvailable: Bool { businessActive && socket?.clipboardAvailable == true }
     public var clipboardConcealedAvailable: Bool { businessActive && socket?.clipboardConcealedAvailable == true }
     public var fileTransferAvailable: Bool { businessActive && socket?.fileTransferAvailable == true }
-    public var openFileAvailable: Bool { businessActive && socket?.openFileAvailable == true }
     public var sharedShelfAvailable: Bool { businessActive && socket?.sharedShelfAvailable == true }
     public var sharedShelfSyncAvailable: Bool { businessActive && socket?.sharedShelfSyncAvailable == true }
     public var clipboardFilesAvailable: Bool { businessActive && socket?.clipboardFilesAvailable == true }

@@ -437,10 +437,8 @@ public sealed class NativeBridge : IDisposable
     private static extern void dfw_send_files_to(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string paths,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string peer);
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    private static extern void dfw_send_shell_files(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string paths,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string peer, int openAfter);
-    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    private static extern IntPtr dfw_take_open_file(IntPtr handle);
+    private static extern void dfw_send_explorer_files(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string paths,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string peer);
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_set_clipboard_files_enabled(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string peer, int enabled);
 
@@ -476,13 +474,11 @@ public sealed class NativeBridge : IDisposable
             dfw_send_files_to(_handle, JsonSerializer.Serialize(paths), expectedPeerKey);
     }
 
-    internal void SendShellFiles(string[] paths, string peer, bool openAfter)
+    internal void SendExplorerFiles(string[] paths, string peer)
     {
-        if (_handle != IntPtr.Zero && paths.Length > 0 && (!openAfter || paths.Length == 1))
-            dfw_send_shell_files(_handle, JsonSerializer.Serialize(paths), peer, openAfter ? 1 : 0);
+        if (_handle != IntPtr.Zero && paths.Length > 0 && !string.IsNullOrEmpty(peer))
+            dfw_send_explorer_files(_handle, JsonSerializer.Serialize(paths), peer);
     }
-
-    internal string TakeOpenFile() => _handle == IntPtr.Zero ? "" : TakeString(dfw_take_open_file(_handle));
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_set_clipboard_direction(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string peer, int sending, int receiving);

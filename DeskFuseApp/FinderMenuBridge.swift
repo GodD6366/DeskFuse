@@ -9,7 +9,6 @@ import Security
 struct FinderMenuPeer: Codable, Sendable {
     let id: String
     let name: String
-    let canOpen: Bool
 }
 
 struct FinderMenuState: Codable, Sendable {

@@ -149,7 +149,6 @@ Bytes screenActionFrame(const Binding& binding, ScreenAction kind, const Uuid& r
 }
 
 const ControlHelloExtension fileDragHello{0x4644, {2}};
-const ControlHelloExtension openFileHello{0x4F46, {1}};
 const ControlHelloExtension layoutPreviewHello{0x4C50, {1}};
 constexpr std::uint64_t projectionIntervalMs = 50;
 constexpr std::uint64_t projectionTimeoutMs = 1800;
@@ -183,7 +182,6 @@ std::uint32_t negotiatedCapabilities(const ControlHello& hello) {
 
 void appendPlatformExtensions(ControlHello& hello, Platform& platform) {
     hello.extensions.push_back(fileDragHello);
-    hello.extensions.push_back(openFileHello);
     hello.extensions.push_back(layoutPreviewHello);
     hello.extensions.push_back(concealedHello);
     hello.extensions.push_back(trendHello);
@@ -498,7 +496,6 @@ struct Engine::Link {
     bool groupPauseAvailable = false;
     bool fileDragNegotiated = false;
     bool transferAvailable = false;
-    bool openFileAvailable = false;
     std::uint64_t lastInputPresenceAt = 0;
     std::optional<std::string> sharedDeskSsid;
     bool screenLinkAvailable = false;
@@ -597,16 +594,6 @@ Engine::Engine(Platform& platform, std::string dataDirectory)
           .reserveBulk = [this](std::size_t size) { return reserveBulk(size); },
           .log = [this](const std::string& message, const char* level, const char* category) {
               appendLog(message, level, category);
-          },
-          .onOpenFile = [this](const Binding& binding, const std::filesystem::path& saved) {
-              if (!supportsTransfer() || !mainLink_->openFileAvailable || mainBinding_ != binding ||
-                  !config_.trusted || !trustStore_.findTrusted(config_.peer) || sessionLocked_ ||
-                  !saved.is_absolute() || saved.parent_path() != platform_.downloadsDirectory()) return;
-              // Never queue a path supplied by the peer. This is the final,
-              // collision-resolved name published by the local download job.
-              std::lock_guard lock(openFileMutex_);
-              if (openFiles_.size() >= 8) openFiles_.pop_front();
-              openFiles_.emplace_back(nowMs() + 15000, pathUtf8(saved));
           },
       }), transfer_(transferCallbacks_), clipboardFiles_(transferCallbacks_),
       dragFiles_(dragCallbacks()), shelf_(transferCallbacks_, toPath(directory_) / "Shelf") {
@@ -1493,14 +1480,11 @@ void Engine::handleCommand(const EngineCommand& command) {
             std::erase_if(transferHistory_, [&](const auto& record) { return record.id == command.itemId; });
             break;
         case EngineCommand::Kind::resendTransfer:
-        case EngineCommand::Kind::sendShellFiles:
-        case EngineCommand::Kind::sendFile: {
-            const bool shell = command.kind == EngineCommand::Kind::sendShellFiles;
-            const bool openAfter = shell && command.enabled;
-            if (shell) {
+        case EngineCommand::Kind::sendExplorerFiles:
+        case EngineCommand::Kind::sendFile:
+            if (command.kind == EngineCommand::Kind::sendExplorerFiles) {
                 const auto target = parsePeerKey(command.itemId);
-                if (!target || command.itemIds.empty() || (openAfter && command.itemIds.size() != 1) ||
-                    meshOffer_ || !selectTransferPeer(*target, openAfter)) {
+                if (!target || command.itemIds.empty() || meshOffer_ || !selectTransferPeer(*target)) {
                     appendLog("未发送文件，请确认目标设备在线、支持此操作且没有进行中的传输。", "WARN", "transfer");
                     break;
                 }
@@ -1526,7 +1510,7 @@ void Engine::handleCommand(const EngineCommand& command) {
                         for (const auto& item : command.itemIds) paths->push_back(toPath(item));
                         sources = std::move(paths);
                     }
-                    if (transfer_.sendMany(*sources, false, {}, openAfter)) {
+                    if (transfer_.sendMany(*sources)) {
                         manualOffer_ = transfer_.snapshot().offerId;
                         manualRecipient_ = command.itemId;
                         manualSources_ = std::move(sources);
@@ -1541,7 +1525,6 @@ void Engine::handleCommand(const EngineCommand& command) {
                 if (mainLink_ && !mainLink_->failed) pumpWrites(*mainLink_);
             }
             break;
-        }
         case EngineCommand::Kind::cancelTransfer:
             if (const auto task = transfer_.snapshot(); task.offerId == command.offerId &&
                 command.offerId != Uuid{} && (transfer_.isActiveTransfer() || task.phase == FileTransferPhase::waitingForPeer)) {
@@ -1887,10 +1870,6 @@ void Engine::handleCommand(const EngineCommand& command) {
             if (sessionLocked_ == command.enabled) break;
             sessionLocked_ = command.enabled;
             if (sessionLocked_) {
-                {
-                    std::lock_guard lock(openFileMutex_);
-                    openFiles_.clear();
-                }
                 endFileDrag(1);
                 stopControlMac(true, "session-locked");
                 if (lease_) revokeLease(3);
@@ -3409,24 +3388,14 @@ bool Engine::supportsTransfer() const {
            (mainCapabilities_ & transferCapabilities) == transferCapabilities;
 }
 
-std::string Engine::takeOpenFile() {
-    std::lock_guard lock(openFileMutex_);
-    const auto now = nowMs();
-    while (!openFiles_.empty() && openFiles_.front().first <= now) openFiles_.pop_front();
-    if (openFiles_.empty()) return {};
-    auto path = std::move(openFiles_.front().second);
-    openFiles_.pop_front();
-    return path;
-}
-
 bool Engine::transferBusy() const {
     return transfer_.isActiveTransfer() || transfer_.phase() == FileTransferPhase::offered ||
            transfer_.phase() == FileTransferPhase::waitingForPeer || !shelfDirectIds_.empty();
 }
 
-bool Engine::selectTransferPeer(const DeviceId& peer, bool openAfter) {
+bool Engine::selectTransferPeer(const DeviceId& peer) {
     auto* link = findActiveLinkForPeer(peer);
-    if (!link || !link->transferAvailable || (openAfter && !link->openFileAvailable) ||
+    if (!link || !link->transferAvailable ||
         !trustStore_.findTrusted(peer) || sessionLocked_ || transferBusy()) return false;
     if (link != mainLink_.get()) {
         // The transfer engine owns a single active stream. Only an explicit
@@ -3456,7 +3425,7 @@ void Engine::receiveMeshOffer(MeshPeerSession& session, Link& link, Bytes payloa
     const auto* sender = trustStore_.findTrusted(session.peerId);
     if (!sender) return;
     try {
-        auto offer = FileTransfer::inspectOffer(std::move(payload), link.openFileAvailable);
+        auto offer = FileTransfer::inspectOffer(std::move(payload));
         if (!offer) return;
         if (meshOffer_ && meshOffer_->peer == session.peerId && meshOffer_->binding == session.binding &&
             meshOffer_->offer.withdraw == offer->withdraw) return;
@@ -3466,7 +3435,7 @@ void Engine::receiveMeshOffer(MeshPeerSession& session, Link& link, Bytes payloa
         }
         // Use a local confirmation id, so two peers cannot compete for the
         // same accept button by supplying the same wire transfer id.
-        if (!offer->display.openAfter) offer->display.offerId = randomUuid();
+        offer->display.offerId = randomUuid();
         offer->display.senderName = sender->name();
         meshOffer_ = MeshOffer{session.peerId, session.binding, std::move(*offer), nowMs() + 300000};
         snapshotDirty_ = true;
@@ -3496,12 +3465,12 @@ bool Engine::resolveMeshOffer(const Uuid& offerId, bool accept) {
         try { sendControlOnLink(*link, encodeControlTransfer(pending.binding, pending.offer.decline)); }
         catch (const std::exception&) {}
     } else {
-        if (!selectTransferPeer(pending.peer, pending.offer.display.openAfter)) {
+        if (!selectTransferPeer(pending.peer)) {
             pending.offer.display.error = "请先结束键鼠控制、远程窗口和其他传输，再接收文件。";
             return true;
         }
         if (mainBinding_ == pending.binding) {
-            transfer_.onControl(std::move(pending.offer.payload), false, nullptr, link->openFileAvailable);
+            transfer_.onControl(std::move(pending.offer.payload));
             transfer_.acceptToDownloads(platform_.downloadsDirectory());
             if (mainLink_ && !mainLink_->failed) pumpWrites(*mainLink_);
         }
@@ -3531,10 +3500,6 @@ void Engine::stopRemoteView(bool flush) {
 }
 
 void Engine::closeMainFeatures() {
-    {
-        std::lock_guard lock(openFileMutex_);
-        openFiles_.clear();
-    }
     if (lease_ && mainLink_ && lease_->peer == mainLink_->peerId) revokeLease(2);
     stopRemoteView();
     resetBulk(false);
@@ -4130,8 +4095,6 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
         const auto capabilities = negotiatedCapabilities(hello);
         link.fileDragNegotiated = supportsFileDrag(hello);
         link.transferAvailable = (capabilities & transferCapabilities) == transferCapabilities;
-        link.openFileAvailable = link.transferAvailable &&
-            std::find(hello.extensions.begin(), hello.extensions.end(), openFileHello) != hello.extensions.end();
         link.layoutPreviewAvailable =
             std::find(hello.extensions.begin(), hello.extensions.end(), layoutPreviewHello) != hello.extensions.end();
         link.groupPauseAvailable = (hello.capabilities & capInput) && (hello.capabilities & capInputEnvironment) &&
@@ -4257,7 +4220,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
                 syncShelfParticipation();
                 if (!handleFileDrag(envelope.payload) && !handleClipboardFiles(envelope.payload) &&
                     !shelf_.onControl(envelope.payload))
-                    transfer_.onControl(std::move(envelope.payload), false, nullptr, link.openFileAvailable);
+                    transfer_.onControl(std::move(envelope.payload));
             }
             break;
         case 16: {
@@ -7377,7 +7340,6 @@ void Engine::updateSnapshot() {
         ps.screenLinkEnabled = screenLinkPeers_.contains(rec.deviceId);
         if (auto* link = findActiveLinkForPeer(rec.deviceId)) {
             ps.transferAvailable = link->transferAvailable;
-            ps.openFileAvailable = link->openFileAvailable;
             ps.systemAudioAvailable = link->systemAudioAvailable;
             ps.systemAudioMode = link->systemAudioMode;
             ps.playbackVolume = link->playbackVolume;
@@ -8808,8 +8770,6 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
         const auto capabilities = negotiatedCapabilities(hello);
         link.fileDragNegotiated = supportsFileDrag(hello);
         link.transferAvailable = (capabilities & transferCapabilities) == transferCapabilities;
-        link.openFileAvailable = link.transferAvailable &&
-            std::find(hello.extensions.begin(), hello.extensions.end(), openFileHello) != hello.extensions.end();
         link.layoutPreviewAvailable =
             std::find(hello.extensions.begin(), hello.extensions.end(), layoutPreviewHello) != hello.extensions.end();
         link.groupPauseAvailable = (hello.capabilities & capInput) && (hello.capabilities & capInputEnvironment) &&
@@ -8920,7 +8880,7 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
             if (session.active && (session.capabilities & capClipboardFiles) && envelope.payload.size() == 10 &&
                 std::memcmp(envelope.payload.data(), "DF2XFER1", 8) == 0 && envelope.payload[8] == 5 && envelope.payload[9] <= 1)
                 session.peerClipboardFiles = envelope.payload[9] != 0;
-            if (envelope.payload.size() >= 9 && (envelope.payload[8] == 1 || envelope.payload[8] == 3 || envelope.payload[8] == 15))
+            if (envelope.payload.size() >= 9 && (envelope.payload[8] == 1 || envelope.payload[8] == 3))
                 receiveMeshOffer(session, link, std::move(envelope.payload));
             break;
         case 16: {

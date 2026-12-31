@@ -80,7 +80,6 @@ public sealed class SnapPreviewResult
 
 public sealed class TransferInfo
 {
-    public bool OpenAfter { get; set; }
     public string SenderName { get; set; } = "";
     public string OfferId { get; set; } = "";
     [JsonPropertyName("phase")] public string Phase { get; set; } = "disconnected";
@@ -114,7 +113,6 @@ public sealed class PendingPairRequestInfo
 public sealed class PeerStateInfo
 {
     public bool TransferAvailable { get; set; }
-    public bool OpenFileAvailable { get; set; }
     [JsonPropertyName("systemAudioAvailable")] public bool SystemAudioAvailable { get; set; }
     [JsonPropertyName("playbackVolume")] public int PlaybackVolume { get; set; } = 75;
     [JsonPropertyName("systemAudioMode")] public int SystemAudioMode { get; set; }

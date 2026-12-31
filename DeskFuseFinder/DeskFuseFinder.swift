@@ -69,7 +69,6 @@ final class DeskFuseFinderSync: FIFinderSync {
         selection.removeAll()
         destination = nil
         devices.removeAll()
-        var singleFile = false
         switch menuKind {
         case .contextualMenuForContainer:
             guard let url = controller.targetedURL(), url.isFileURL else { return nil }
@@ -82,10 +81,7 @@ final class DeskFuseFinderSync: FIFinderSync {
                let info = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]),
                info.isSymbolicLink != true {
                 if info.isDirectory == true { destination = url.path }
-                if info.isRegularFile == true {
-                    singleFile = true
-                    destination = url.deletingLastPathComponent().path
-                }
+                if info.isRegularFile == true { destination = url.deletingLastPathComponent().path }
             }
         default: return nil
         }
@@ -109,7 +105,7 @@ final class DeskFuseFinderSync: FIFinderSync {
         if !offline, !selection.isEmpty {
             // Finder proxies the NSMenuItem. Keep paths and peer identifiers in
             // this process and resolve even identical machine names uniquely.
-            var peers: [(String, Bool)] = []
+            var peers: [String] = []
             for peer in state.peers {
                 let name = peer.name.isEmpty ? "电脑" : peer.name
                 var title = name
@@ -119,13 +115,9 @@ final class DeskFuseFinderSync: FIFinderSync {
                     number += 1
                 }
                 devices[title] = peer.id
-                peers.append((title, peer.canOpen))
+                peers.append(title)
             }
-            menu.addItem(peerMenu("发送到其他电脑", action: #selector(sendFile(_:)), icon: "paperplane",
-                                  names: peers.map { $0.0 }))
-            let available = peers.filter { $0.1 }.map { $0.0 }
-            menu.addItem(peerMenu("在其他电脑打开", action: #selector(openFile(_:)), icon: "arrow.up.forward.app",
-                                  names: singleFile ? available : []))
+            menu.addItem(peerMenu("发送到其他电脑", action: #selector(sendFile(_:)), icon: "paperplane", names: peers))
             if state.shelfEnabled {
                 menu.addItem(item("添加到暂存区", action: #selector(addToShelf(_:)), icon: "tray.and.arrow.down"))
             }
@@ -163,7 +155,7 @@ final class DeskFuseFinderSync: FIFinderSync {
                                       pasteboardChangeCount: NSPasteboard.general.changeCount)
         guard offline else { _ = request(paste); return }
         // Launch only the containing app after a deliberate paste click. Never
-        // launch or retry a send/open operation in response to a menu query.
+        // launch or retry a send operation in response to a menu query.
         Task { @MainActor in
             let config = NSWorkspace.OpenConfiguration()
             config.activates = false
@@ -183,11 +175,6 @@ final class DeskFuseFinderSync: FIFinderSync {
     @objc private func sendFile(_ sender: NSMenuItem) {
         guard let id = devices[sender.title] else { return }
         _ = request(.init(action: "send", paths: selection, peerID: id))
-    }
-
-    @objc private func openFile(_ sender: NSMenuItem) {
-        guard let id = devices[sender.title] else { return }
-        _ = request(.init(action: "open", paths: selection, peerID: id))
     }
 
     @objc private func addToShelf(_ sender: NSMenuItem) {

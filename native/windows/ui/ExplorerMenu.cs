@@ -18,8 +18,8 @@ namespace DeskFuse.Windows;
 internal sealed class ExplorerMenu : IDisposable
 {
     internal const string Argument = "--explorer-action";
-    internal record Target(string Peer, bool OpenAfter);
-    private record Device(string Id, string Name, bool OpenAfter);
+    internal record Target(string Peer);
+    private record Device(string Id, string Name);
     private const string Classes = @"Software\Classes\";
     private static readonly string Exe = Environment.ProcessPath!;
     private static readonly string PipeName = $"DeskFuse.Explorer.{Process.GetCurrentProcess().SessionId}";
@@ -65,7 +65,7 @@ internal sealed class ExplorerMenu : IDisposable
         }
         bool paste = enabled && (exiting || _canPaste);
         var devices = state.Peers.Where(p => p.Connected && p.TransferAvailable && p.DeviceKey.Length != 0)
-            .Select(p => new Device(p.DeviceKey, p.DisplayName, p.OpenFileAvailable))
+            .Select(p => new Device(p.DeviceKey, p.DisplayName))
             .OrderBy(p => p.Id, StringComparer.Ordinal).ToArray();
         bool sameTargets = _devices != null && _devices.SequenceEqual(devices) && shelf == _shelf;
         if (sameTargets && paste == _paste) return true;
@@ -75,8 +75,7 @@ internal sealed class ExplorerMenu : IDisposable
             // device joining. Keep the opaque command for each still-live target.
             foreach (var (id, target) in _targets.ToArray())
             {
-                bool available = target.Peer.Length == 0 ? shelf :
-                    devices.Any(d => d.Id == target.Peer && (!target.OpenAfter || d.OpenAfter));
+                bool available = target.Peer.Length == 0 ? shelf : devices.Any(d => d.Id == target.Peer);
                 if (!available) _targets.Remove(id);
             }
         }
@@ -85,9 +84,9 @@ internal sealed class ExplorerMenu : IDisposable
         _paste = paste;
         try
         {
-            WriteMenu("*", files: true, background: false);
-            WriteMenu("Directory", files: false, background: false);
-            WriteMenu(@"Directory\Background", files: false, background: true);
+            WriteMenu("*", background: false);
+            WriteMenu("Directory", background: false);
+            WriteMenu(@"Directory\Background", background: true);
             SHChangeNotify(0x08000000, 0, 0, 0); // SHCNE_ASSOCCHANGED
             return true;
         }
@@ -98,7 +97,7 @@ internal sealed class ExplorerMenu : IDisposable
         }
     }
 
-    private void WriteMenu(string location, bool files, bool background)
+    private void WriteMenu(string location, bool background)
     {
         string key = Classes + location + @"\shell\DeskFuse";
         Registry.CurrentUser.DeleteSubKeyTree(key, false);
@@ -108,9 +107,8 @@ internal sealed class ExplorerMenu : IDisposable
         using var entries = Cascade(root, "DeskFuse");
         if (_paste) AddCommand(entries, "10paste", "粘贴为文件", "paste", true, background);
         if (background) return;
-        AddTargets(entries, "20send", "发送到其他电脑", false);
-        if (files) AddTargets(entries, "30open", "在其他电脑打开", true);
-        if (_shelf) AddCommand(entries, "40shelf", "添加到暂存区", Register(new("", false)), false);
+        AddTargets(entries);
+        if (_shelf) AddCommand(entries, "40shelf", "添加到暂存区", Register(new("")), false);
     }
 
     private static RegistryKey Cascade(RegistryKey key, string label)
@@ -120,20 +118,18 @@ internal sealed class ExplorerMenu : IDisposable
         return key.CreateSubKey("shell");
     }
 
-    private void AddTargets(RegistryKey entries, string key, string title, bool open)
+    private void AddTargets(RegistryKey entries)
     {
-        var devices = _devices!.Where(d => !open || d.OpenAfter).ToArray();
-        if (devices.Length == 0) return;
-        using var group = entries.CreateSubKey(key);
-        if (open) group.SetValue("MultiSelectModel", "Single");
-        using var items = Cascade(group, title);
+        if (_devices is not { Length: > 0 } devices) return;
+        using var group = entries.CreateSubKey("20send");
+        using var items = Cascade(group, "发送到其他电脑");
         int index = 0;
         foreach (var device in devices)
         {
             string name = string.Concat(device.Name.Where(c => !char.IsControl(c))).Replace("&", "&&");
             if (devices.Count(d => d.Name == device.Name) > 1)
                 name += " · " + device.Id[..Math.Min(6, device.Id.Length)];
-            AddCommand(items, $"peer{index++:D3}", name, Register(new(device.Id, open)), open);
+            AddCommand(items, $"peer{index++:D3}", name, Register(new(device.Id)), false);
         }
     }
 
@@ -227,7 +223,6 @@ internal sealed class ExplorerMenu : IDisposable
                         return;
                     }
                     accepted.TrySetResult(true);
-                    if (target.OpenAfter) { _dispatch(target, [request[32..]]); return; }
                     if (!_batches.TryGetValue(target, out var paths))
                         _batches[target] = paths = new(StringComparer.OrdinalIgnoreCase);
                     paths.Add(request[32..]);
@@ -241,10 +236,6 @@ internal sealed class ExplorerMenu : IDisposable
             catch (Exception) { return; }
         }
     }
-
-    internal static bool CanOpen(string filename) => Path.GetExtension(filename).ToLowerInvariant() is
-        ".txt" or ".pdf" or ".png" or ".jpg" or ".jpeg" or ".gif" or ".bmp" or ".webp" or ".heic" or
-        ".heif" or ".tiff" or ".tif" or ".avif" or ".mp3" or ".wav" or ".m4a" or ".mp4" or ".mov";
 
     public void Dispose()
     {

@@ -119,10 +119,8 @@ DFW_API void dfw_shelf_remove(DfwHandle* handle, const char* ids_json);
 DFW_API void dfw_shelf_send(DfwHandle* handle, const char* peer_key, const char* ids_json);
 DFW_API void dfw_send_files(DfwHandle* handle, const char* paths_json);
 DFW_API void dfw_send_files_to(DfwHandle* handle, const char* paths_json, const char* peer_key);
-// Shell commands always bind the selected peer; open_after requires exactly one ordinary file.
-DFW_API void dfw_send_shell_files(DfwHandle* handle, const char* paths_json, const char* peer_key, int open_after);
-// Consumes one completed download, or returns null. Free the UTF-8 path with dfw_free_string.
-DFW_API char* dfw_take_open_file(DfwHandle* handle);
+// Explorer sends to the selected connected peer, even when it is not the current peer.
+DFW_API void dfw_send_explorer_files(DfwHandle* handle, const char* paths_json, const char* peer_key);
 DFW_API void dfw_set_clipboard_files_enabled(DfwHandle* handle, const char* peer, int enabled);
 DFW_API void dfw_send_file(DfwHandle* handle, const char* source_path_utf8);
 DFW_API void dfw_resend_transfer(DfwHandle* handle, const char* record_id, const char* peer_key);

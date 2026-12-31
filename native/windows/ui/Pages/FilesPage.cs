@@ -119,7 +119,7 @@ public sealed class FilesPage : UserControl, IRefreshablePage
         if (peerChanged || previous.HasTransferError != state.HasTransferError ||
             a.Phase != b.Phase || a.OfferId != b.OfferId || a.Error != b.Error ||
             a.Filename != b.Filename || a.TotalBytes != b.TotalBytes ||
-            a.SenderName != b.SenderName || a.OpenAfter != b.OpenAfter) Rebuild();
+            a.SenderName != b.SenderName) Rebuild();
         else if (Active && a.TransferredBytes != b.TransferredBytes) UpdateProgress(b);
 
         if (peerChanged || a.Phase != b.Phase ||
@@ -274,11 +274,7 @@ public sealed class FilesPage : UserControl, IRefreshablePage
             _shell.ShowToast("已拒绝接收文件");
             _shell.RefreshNow();
         };
-        var acceptBtn = new Button
-        {
-            Style = DFTheme.Style("DFAccentButton"),
-            Content = !t.OpenAfter ? "接收到下载" : ExplorerMenu.CanOpen(t.Filename) ? "接收并打开" : "接收并定位",
-        };
+        var acceptBtn = new Button { Style = DFTheme.Style("DFAccentButton"), Content = "接收到下载" };
         acceptBtn.Click += (_, _) =>
         {
             _shell.Engine.AcceptFileToDownloads(t.OfferId);
