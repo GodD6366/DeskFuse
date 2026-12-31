@@ -149,6 +149,7 @@ enum class LeaseKind : std::uint8_t {
     controllerPresence = 13,
     controllerSelection = 14,
     forgetControllerEnvironment = 15,
+    layoutPreview = 16,
 };
 
 struct DisplayDescriptor {
@@ -172,7 +173,7 @@ struct InputLeaseMessage {
     std::uint8_t reason = 0;
     std::uint64_t generation = 0;
     std::vector<DisplayDescriptor> displays;
-    // Tag 10/11 payload (layoutSync JSON or displayWallpaper JPEG)
+    // Layout JSON (10/16, empty ends preview on 16) or displayWallpaper JPEG (11).
     Bytes payload;
     // Tag 13/14/15 input sharing environment fields
     bool isController = false;

@@ -15,13 +15,20 @@ struct InputPageView: View {
 
     var body: some View {
         Group {
-            if model.canConfigureInputLayout {
-                controllerView
+            if model.inputEmergencyPaused {
+                DFEmptyState(
+                    icon: .keyboard, title: "键鼠共享已紧急暂停",
+                    message: "键鼠只在本机生效。其他电脑需分别恢复共享。",
+                    actionTitle: "恢复本机共享", action: { model.resumeInputLocally() }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if model.showsInputLayout {
+                layoutView
             } else {
                 receiverOrWaitingView
             }
         }
-        .animation(reduceMotion ? .easeOut(duration: 0.16) : DFMotion.settle, value: model.canConfigureInputLayout)
+        .animation(reduceMotion ? .easeOut(duration: 0.16) : DFMotion.settle, value: model.showsInputLayout)
         .background(Color.clear)
         .onAppear { model.autoEnableCrossingIfReady() }
         .onChange(of: model.screenInputAvailable) { _, _ in model.autoEnableCrossingIfReady() }
@@ -32,7 +39,7 @@ struct InputPageView: View {
         }
     }
 
-    private var controllerView: some View {
+    private var layoutView: some View {
         GeometryReader { proxy in
             let canvasHeight = max(416, proxy.size.height - 118)
             ScrollView {
@@ -42,12 +49,13 @@ struct InputPageView: View {
                         .transition(.opacity.combined(with: .move(edge: .top)))
                     ScreenCanvasView(
                         model: model,
-                        session: model.primaryScreenSession,
+                        session: model.primaryScreenSession ?? model.temporaryHandoffNeighbor,
                         canvasHeight: canvasHeight,
                         navigate: navigate,
                         onAddScreen: { showAddScreenPopover = true }
                     )
                     // Below the canvas so a transient error never shifts the layout above it.
+                    fileAccessNotice
                     if let error = model.inputError ?? model.onlineIncludedScreenSessions.compactMap(\.inputError).first {
                         inputErrorBanner(error)
                             .transition(.opacity.combined(with: .move(edge: .top)))
@@ -61,10 +69,72 @@ struct InputPageView: View {
         }
     }
 
+    private var sharingMenuTitle: String { model.freeHandoffEnabled ? "自由接管" : "共享选项" }
+
+    private var sharingMenu: some View {
+        Menu {
+            Toggle("自由接管", isOn: Binding(
+                get: { model.freeHandoffEnabled },
+                set: { enabled in
+                    model.setFreeHandoffEnabled(enabled)
+                    if enabled { PermissionCoordinator.shared.ensurePermissions(.inputController) }
+                }
+            ))
+            Toggle("允许同组设备长按 Esc 5 秒互相暂停键鼠", isOn: Binding(
+                get: { model.groupPauseEnabled },
+                set: { enabled in
+                    model.setGroupPauseEnabled(enabled)
+                    if enabled { PermissionCoordinator.shared.ensurePermissions(.inputController) }
+                }
+            ))
+            Divider()
+            Group {
+                Toggle("共享本机键盘", isOn: Binding(
+                    get: { model.sharesLocalKeyboard },
+                    set: { model.setLocalInputSharing(keyboard: $0, mouse: model.sharesLocalMouse) }
+                ))
+                Toggle("共享本机鼠标和触控板", isOn: Binding(
+                    get: { model.sharesLocalMouse },
+                    set: { model.setLocalInputSharing(keyboard: model.sharesLocalKeyboard, mouse: $0) }
+                ))
+            }
+            .disabled(!model.canChangeLocalInput)
+            if model.showsInputLayout {
+                Divider()
+                Button("撤销屏幕调整") { Task { await model.restoreLayoutMove(redo: false) } }
+                    .disabled(!model.hasLayoutHistory || model.layoutUndo.isEmpty)
+                Button("重做屏幕调整") { Task { await model.restoreLayoutMove(redo: true) } }
+                    .disabled(!model.hasLayoutHistory || model.layoutRedo.isEmpty)
+            }
+            if model.showsInputLayout, model.sharesLocalKeyboard, !model.sharesLocalMouse {
+                Divider()
+                ForEach(model.onlineIncludedScreenSessions.filter(\.inputAvailable), id: \.id) { peer in
+                    Button("将键盘切换到“\(peer.peer.name)”") {
+                        Task { await model.selectSharedKeyboardTarget(peer) }
+                    }
+                    .disabled(!model.canChangeLocalInput || model.inputEnvironment?.receiverPausedByUser == true
+                              || model.inputEnvironment?.peerReceiverPaused.contains(peer.id.fingerprint) == true)
+                }
+            }
+        } label: {
+            HStack(spacing: DFSpace.xs) {
+                Text(sharingMenuTitle)
+                DFIcon(.chevronDown, size: 12).dfSecondaryText()
+            }
+        }
+        .menuStyle(.button)
+        .buttonStyle(.dfGlassSecondary)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .accessibilityLabel("键鼠共享选项")
+        .accessibilityValue(model.freeHandoffEnabled ? "自由接管已开启" : "自由接管已关闭")
+    }
+
     private var receiverOrWaitingView: some View {
         GeometryReader { proxy in
             ScrollView {
                 VStack(spacing: DFSpace.l) {
+                    sharingMenu.frame(maxWidth: .infinity, alignment: .trailing)
                     switch model.inputRoleState {
                     case let .controlled(controllerFP):
                         controlledStage(controllerFP: controllerFP, paused: false)
@@ -84,6 +154,7 @@ struct InputPageView: View {
                         .frame(maxHeight: .infinity)
                     }
 
+                    fileAccessNotice
                     if let error = model.inputError ?? model.sessions.compactMap(\.inputError).first {
                         inputErrorBanner(error)
                             .transition(.opacity.combined(with: .move(edge: .top)))
@@ -332,6 +403,22 @@ struct InputPageView: View {
         return "其他设备"
     }
 
+    @ViewBuilder private var fileAccessNotice: some View {
+        if let issue = model.fileDragAccessIssue {
+            DFNotice(
+                tone: .warning, title: issue == .read ? "无法读取拖动的文件" : "无法写入目标文件夹",
+                message: "请检查文件夹的读写权限。如果「文件与文件夹」中列出了 DeskFuse，请允许访问对应位置，然后重新拖动。",
+                actionTitle: "打开文件与文件夹",
+                action: {
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_FilesAndFolders") {
+                        NSWorkspace.shared.open(url)
+                    }
+                },
+                onDismiss: { model.fileDragAccessIssue = nil }
+            )
+        }
+    }
+
     private func inputErrorBanner(_ error: String) -> some View {
         let permission = MacInputEnvironment.cached()
         return VStack(alignment: .leading, spacing: DFSpace.xs) {
@@ -340,7 +427,7 @@ struct InputPageView: View {
                 if !permission.accessibilityTrusted || !permission.postAccess {
                     Button("打开辅助功能设置") { DevicesModel.openInputPermissions() }
                 }
-                if model.canConfigureInputLayout && !permission.listenAccess {
+                if model.showsInputLayout && !permission.listenAccess {
                     Button("打开输入监控设置") { DevicesModel.openInputPermissions(monitoring: true) }
                 }
                 if model.canConfigureInputLayout {
@@ -359,19 +446,46 @@ struct InputPageView: View {
         .onDisappear { copiedInputError = nil }
     }
 
+    private var layoutHint: String {
+        if model.inputControlling {
+            return model.sharesLocalMouse ? "沿相接的屏幕边缘移回本机" : "正在共享本机键盘"
+        }
+        if model.inputEnvironment?.receiverPausedByUser == true { return "恢复接收后即可跨屏接管" }
+        if !model.sharesLocalMouse {
+            return model.sharesLocalKeyboard ? "仅共享键盘，在「\(sharingMenuTitle)」中选择设备" : "本机键盘和鼠标均已停止共享"
+        }
+        guard model.freeHandoffEnabled else { return "拖动屏幕匹配实际位置，排布会随场景保存" }
+        if let owner = model.receiveOwner, !owner.canYieldToLocalInput || owner.isReceivingFileDrag {
+            let source = model.sharesLocalKeyboard ? "键鼠" : "鼠标"
+            return "等对方松开按键或结束拖动，再用本机\(source)接管"
+        }
+        return "拖动屏幕调整位置，移过相接边缘即可接管"
+    }
+
     private var header: some View {
         HStack(spacing: DFSpace.m) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("本机主控").font(DFType.title)
-                Text(model.inputControlling ? "沿相接边缘移回，或按 ⌃⌥⌘Esc 返回" : "拖动屏幕匹配实际位置，排布会随场景保存")
-                    .font(DFType.detail).dfSecondaryText().lineLimit(2)
+            VStack(alignment: .leading, spacing: DFSpace.xxs) {
+                Text(model.freeHandoffEnabled ? "屏幕排布" : "本机主控").font(DFType.title)
+                Text(layoutHint)
+                    .font(DFType.detail).dfSecondaryText()
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: DFSpace.s)
+            .frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: DFSpace.s) {
-                Button("结束主控") {
-                    model.stopAsInputController()
+                sharingMenu
+                if !model.freeHandoffEnabled {
+                    Button("结束主控") { model.stopAsInputController() }
+                        .buttonStyle(.dfGlassSecondary)
+                } else if model.inputEnvironment?.receiverPausedByUser == true {
+                    Button("恢复接收") {
+                        model.resumeIncomingInputControl()
+                        PermissionCoordinator.shared.ensurePermissions(.inputReceiver)
+                    }
+                    .buttonStyle(.dfGlassSecondary)
+                } else if model.inputEnvironment?.controlledByPeer != nil {
+                    Button("暂停接收") { model.closeIncomingInputControl() }
+                        .buttonStyle(.dfGlassSecondary)
                 }
-                .buttonStyle(.dfGlassSecondary)
                 InputWifiIdentityPill(model: model)
                 Group {
                     if model.inputControlling {
@@ -390,6 +504,7 @@ struct InputPageView: View {
                     DFGlassPrimaryActionPill("返回本机", keycap: nil) { model.endInputControl() }
                 }
             }
+            .fixedSize(horizontal: true, vertical: false)
         }
     }
 
@@ -632,6 +747,12 @@ struct ScreenCanvasView: View {
         }
     }
 
+    private var hasVisiblePeer: Bool {
+        guard let layout = model.routingLayout else { return false }
+        let unavailable = model.unavailableLayoutDisplays(layout)
+        return layout.remoteDisplays.contains { !unavailable.contains($0.key) }
+    }
+
     private var screenCount: Int {
         if let layout = model.routingLayout {
             let unavailable = model.unavailableLayoutDisplays(layout)
@@ -654,9 +775,10 @@ struct ScreenCanvasView: View {
                         canvasOverlayHeader
                             .allowsHitTesting(false)
                         Spacer(minLength: 0)
-                        if session == nil || pendingScreen != nil {
+                        if !hasVisiblePeer && (session == nil || pendingScreen != nil) {
                             HStack {
                                 awaitingPeerBanner
+                                    .frame(maxWidth: DFMetrics.mainColumnMinWidth, alignment: .leading)
                                 Spacer(minLength: 0)
                             }
                         }
@@ -665,6 +787,11 @@ struct ScreenCanvasView: View {
                 }
             }
             .frame(height: canvasHeight)
+            if hasVisiblePeer, pendingScreen != nil {
+                awaitingPeerBanner
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding([.horizontal, .bottom], DFSpace.m)
+            }
             DFGlassDivider()
             canvasFooter(session)
         }
@@ -684,7 +811,7 @@ struct ScreenCanvasView: View {
         let actionTitle: String
         let action: () -> Void
         if let pendingScreen {
-            message = "已添加 \(pendingScreen.peer.name)，正在等待对方发送屏幕信息"
+            message = "正在等待 \(pendingScreen.peer.name) 的屏幕信息"
             actionTitle = "管理屏幕"
             action = onAddScreen
         } else if let onlineCandidate {
@@ -696,7 +823,7 @@ struct ScreenCanvasView: View {
             actionTitle = "前往设备"
             action = { navigate(.devices) }
         } else if model.includedScreenPeers.isEmpty {
-            message = "尚未添加远端屏幕，点击“添加屏幕”选择要跨屏控制的设备（其余设备仅同步剪贴板）"
+            message = "添加另一台电脑的屏幕，即可跨屏共享键鼠"
             actionTitle = "添加屏幕"
             action = onAddScreen
         } else {
@@ -709,9 +836,12 @@ struct ScreenCanvasView: View {
                 .dfSecondaryText()
             Text(message)
                 .font(DFType.detail)
+                .lineLimit(2)
+                .truncationMode(.middle)
                 .foregroundStyle(Color.primary.opacity(0.86))
             Button(actionTitle, action: action)
                 .buttonStyle(.dfGlassSecondary(compact: true))
+                .fixedSize()
         }
         .padding(.horizontal, DFSpace.m)
         .padding(.vertical, DFSpace.s)
@@ -722,7 +852,7 @@ struct ScreenCanvasView: View {
         HStack(spacing: DFSpace.m) {
             statusPill
             Spacer(minLength: DFSpace.s)
-            Text("pt 为 macOS 逻辑尺寸")
+            Text(hasVisiblePeer && model.canMoveInputScreens ? "拖动四角缩放，屏幕边缘亮线标出可跨区域" : "pt 为屏幕逻辑尺寸")
                 .font(DFType.caption)
                 .dfSecondaryText()
                 .padding(.horizontal, DFSpace.m)
@@ -733,7 +863,10 @@ struct ScreenCanvasView: View {
 
     private var statusPill: some View {
         HStack(spacing: DFSpace.s) {
-            if session != nil {
+            if model.inputEnvironment?.receiverPausedByUser == true {
+                DFIcon(.alert, size: 12).foregroundStyle(DFPalette.warning)
+                Text("已暂停接收键鼠").font(DFType.caption.weight(.semibold))
+            } else if session != nil {
                 ZStack(alignment: .leading) {
                     Capsule()
                         .fill(DFPalette.glassTrack(scheme))
@@ -744,6 +877,7 @@ struct ScreenCanvasView: View {
                 }
                 Text(model.inputControlling ? "正在控制" : (model.inputReceiving ? "正在接收" : "键鼠在本机"))
                     .font(DFType.caption.weight(.semibold))
+                    .fixedSize()
                 HStack(spacing: 4) {
                     Circle()
                         .fill(model.inputControlling ? DFPalette.systemAccent : DFPalette.success)
@@ -771,22 +905,63 @@ struct ScreenCanvasView: View {
     private var statusDetail: String {
         if let owner = model.controlSession { return owner.peer.name }
         if let owner = model.receiveOwner { return owner.peer.name }
-        if let transport = session?.mainSnapshot?.transport {
-            return "\(transport.rawValue.uppercased()) · 就绪"
+        return "\(screenCount) 个屏幕"
+    }
+
+    /// The transfer channel and drag capability are independent of the optional file shelf.
+    static func fileDragHint(for model: DevicesModel) -> String {
+        var online = model.onlineIncludedScreenSessions
+        if let neighbor = model.temporaryHandoffNeighbor { online.append(neighbor) }
+        if online.isEmpty {
+            return model.mainActive && model.includedScreenPeers.isEmpty
+                ? "文件直拖 · 先添加对方屏幕" : "文件直拖 · 尚未连接排布中的设备"
         }
-        return "就绪"
+        guard model.sharesLocalMouse else { return "文件直拖 · 请先共享本机鼠标和触控板" }
+        guard model.connectionBlocksAreEmpty, let env = model.inputEnvironment, !env.pendingTransition else {
+            return "文件直拖 · 等待当前场景就绪"
+        }
+        if env.receiverPausedByUser { return "文件直拖 · 请先恢复键鼠接收" }
+        let permissions = MacInputEnvironment.cached()
+        guard permissions.accessibilityTrusted, permissions.listenAccess else { return "文件直拖 · 请先授权辅助功能和输入监控" }
+        let nearby = online.filter { env.sameDeskPeers.contains($0.id.fingerprint) && $0.inputPeerLinkLocality != .remoteTunnel }
+        guard !nearby.isEmpty else { return "文件直拖 · 仅支持同桌设备" }
+        let available = nearby.filter { !env.peerReceiverPaused.contains($0.id.fingerprint) && !$0.isLockScreenConnection }
+        guard !available.isEmpty else { return "文件直拖 · 对方已锁屏或暂停接收" }
+        let inputs = available.filter { $0.inputAvailable && !$0.inputRemoteDisplays.isEmpty }
+        guard !inputs.isEmpty, let layout = model.routingLayout, model.routingLayoutScene == env.sceneKey else {
+            return "文件直拖 · 等待键鼠连接和屏幕信息"
+        }
+        let neighbors = Set(layout.allSeams().filter { $0.source.deviceFingerprint == layout.localDevice }.map(\.target.deviceFingerprint))
+        let adjacent = inputs.filter { neighbors.contains($0.id.fingerprint) }
+        guard !adjacent.isEmpty else { return "文件直拖 · 请将对方屏幕与本机边缘相接" }
+        let transfers = adjacent.filter(\.filesAvailable)
+        if transfers.isEmpty {
+            return "文件直拖 · " + (adjacent.first?.fileSendUnavailableReason ?? "文件传输通道未就绪")
+        }
+        let targets = transfers.filter(\.fileDragAvailable)
+        guard !targets.isEmpty else { return "文件直拖 · 对方当前版本或连接不支持" }
+        if !model.canConfigureInputLayout && !targets.contains(where: \.inputEnvironmentAvailable) {
+            return "文件直拖 · 对方不支持自由接管"
+        }
+        return targets.count == adjacent.count
+            ? "将文件拖过屏幕边缘，在对方电脑上松开"
+            : "将文件拖过屏幕边缘 · \(targets.count) 台支持直拖"
     }
 
     private func canvasFooter(_ session: DevicesPeerSession?) -> some View {
         HStack(spacing: DFSpace.m) {
-            HStack(spacing: DFSpace.xs + 2) {
-                DFIcon(.command, size: 12)
-                    .dfSecondaryText()
-                Text(model.inputControlling ? "返回本机：⌃⌥⌘Esc" : "边缘相接处即为真实跨屏通道")
-                    .font(DFType.caption)
-                    .dfSecondaryText()
+            if model.inputControlling {
+                DFKeyboardHint(keys: "⌃⌥⌘Esc", label: "返回本机")
+            } else {
+                HStack(spacing: DFSpace.xs + 2) {
+                    DFIcon(.folder, size: 12).dfSecondaryText()
+                    Text(Self.fileDragHint(for: model))
+                        .font(DFType.caption)
+                        .dfSecondaryText()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            Spacer()
+            Spacer(minLength: DFSpace.xs)
             if let snapshot = session?.mainSnapshot {
                 DFGlassMicroBadge(
                     "\(snapshot.transport.rawValue.uppercased()) · \(state(snapshot.phase))\(session?.routeKind.map { " · \($0)" } ?? "")",
@@ -797,7 +972,7 @@ struct ScreenCanvasView: View {
             }
         }
         .padding(.horizontal, DFMetrics.cardPadding)
-        .frame(height: 40)
+        .frame(minHeight: 40)
         .background(DFPalette.glassBlockFill(scheme).opacity(0.55))
     }
 
@@ -825,6 +1000,7 @@ private struct CanvasScreen: Identifiable {
     let offline: Bool
     let image: NSImage?
     let tint: Color
+    var nativeSize: CGSize? = nil
 }
 
 private struct CanvasViewport {
@@ -835,19 +1011,31 @@ private struct CanvasViewport {
         CGRect(
             x: frame.minX * scale + offset.width + delta.width,
             y: frame.minY * scale + offset.height + delta.height,
-            width: max(48, frame.width * scale),
-            height: max(34, frame.height * scale)
+            width: frame.width * scale,
+            height: frame.height * scale
         )
     }
 }
 
 private struct ActiveDrag {
     let deviceFingerprint: String
+    let frozenScene: InputSceneKey
     let frozenLayout: ScreenLayout?
     let frozenUnavailable: Set<ScreenLayoutDisplayKey>
     let frozenScreens: [CanvasScreen]
     let frozenViewport: CanvasViewport
     var snap: ScreenLayoutSnapResult
+}
+
+private struct ActiveResize {
+    let device: String
+    let scene: InputSceneKey
+    let original: ScreenLayout
+    let unavailable: Set<ScreenLayoutDisplayKey>
+    let size: CGSize
+    let initialScale: Double
+    var preview: ScreenLayout? = nil
+    var scale: Double
 }
 
 private struct ScreenCanvasSurface: View {
@@ -858,21 +1046,40 @@ private struct ScreenCanvasSurface: View {
     @Environment(\.colorScheme) private var scheme
     @State private var activeDrag: ActiveDrag?
     @State private var hoveredDisplayID: String?
+    @State private var selectedDevice: String?
+    @State private var resize: ActiveResize?
+    @GestureState private var resizing = false
+    @GestureState private var moving = false
+    @FocusState private var canvasFocused: Bool
 
     var body: some View {
-        let screens = activeDrag?.frozenScreens ?? currentScreens()
+        let screens = activeDrag?.frozenScreens ?? currentScreens(preview: resizePreview)
         let viewport = activeDrag?.frozenViewport ?? viewport(for: screens)
         let deviceCount = Set(screens.map(\.deviceFingerprint)).count
-        let canDrag = model.canConfigureInputLayout && !model.inputControlling && deviceCount > 1 && model.routingLayout != nil
+        let canDrag = model.canMoveInputScreens && deviceCount > 1 && model.routingLayout != nil
 
         ZStack(alignment: .top) {
             DFDotGrid()
-
-            // Highlight active cross-device seams when controlling or hovering.
-            seamHighlights(screens: screens, viewport: viewport)
+                .contentShape(Rectangle())
+                .onTapGesture { selectedDevice = nil }
 
             ForEach(screens) { screen in
                 screenTile(screen, viewport: viewport, canDrag: canDrag)
+            }
+            seamHighlights(viewport: viewport)
+                .zIndex(12)
+            if canDrag, activeDrag == nil, let selectedDevice,
+               let layout = model.routingLayout,
+               let display = layout.displays(of: selectedDevice).first,
+               screens.contains(where: { $0.deviceFingerprint == selectedDevice }) {
+                let group = screens.filter { $0.deviceFingerprint == selectedDevice }
+                let bounds = viewport.rect(for: unionRect(group.map(\.frame)))
+                resizeHandles(display: display, bounds: bounds, layout: layout)
+                    .zIndex(15)
+                scaleControls(display: display, layout: layout)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .padding(DFSpace.s)
+                    .zIndex(16)
             }
 
             if let drag = activeDrag {
@@ -882,6 +1089,40 @@ private struct ScreenCanvasSurface: View {
             }
         }
         .coordinateSpace(name: Self.coordinateSpaceName)
+        .focusable(canDrag)
+        .focused($canvasFocused)
+        .focusEffectDisabled()
+        .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow], phases: .down) { key in
+            guard canvasFocused, canDrag, resize == nil, activeDrag == nil,
+                  key.modifiers.contains(.command), !key.modifiers.contains(.option),
+                  !key.modifiers.contains(.control), let selectedDevice, let layout = model.routingLayout,
+                  let display = layout.displays(of: selectedDevice).first else { return .ignored }
+            let delta = key.modifiers.contains(.shift) ? 0.01 : 0.10
+            let increase = key.key == .rightArrow || key.key == .upArrow
+            applyScale(display.layoutScale + (increase ? delta : -delta), device: selectedDevice, layout: layout)
+            return .handled
+        }
+        .onChange(of: screens.map(\.id), initial: true) { _, _ in
+            if !screens.contains(where: { $0.deviceFingerprint == selectedDevice }) {
+                selectedDevice = screens.first(where: { !$0.local })?.deviceFingerprint
+            }
+        }
+        .onChange(of: resizing) { _, active in
+            if !active, resize != nil {
+                resize = nil
+                model.layoutPreview.cancelEditing()
+            }
+        }
+        .onChange(of: moving) { _, active in
+            if !active, activeDrag != nil {
+                activeDrag = nil
+                model.layoutPreview.cancelEditing()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            model.layoutPreview.cancelEditing()
+        }
+        .onDisappear { model.layoutPreview.cancelEditing() }
         .overlay(alignment: .bottomTrailing) {
             if !wallpapers.captureAllowed {
                 Button("显示真实壁纸") {
@@ -913,6 +1154,13 @@ private struct ScreenCanvasSurface: View {
         }
     }
 
+    // Keep the original gesture snapshot until release, even if a peer edit
+    // replaces the layout. Never restart from a new scene with old drag deltas.
+    private var resizePreview: ScreenLayout? {
+        guard let resize, resize.scene == model.currentInputSceneKey, resize.original == model.routingLayout else { return nil }
+        return resize.preview
+    }
+
     private var wallpaperRequestKey: String {
         model.sessions
             .filter(\.mainActive)
@@ -932,8 +1180,8 @@ private struct ScreenCanvasSurface: View {
         await wallpapers.refresh()
     }
 
-    private func currentScreens() -> [CanvasScreen] {
-        if let layout = model.routingLayout {
+    private func currentScreens(preview: ScreenLayout? = nil) -> [CanvasScreen] {
+        if let layout = preview ?? model.routingLayout {
             let names = model.screenLayoutDeviceNames()
             let unavailable = model.unavailableLayoutDisplays(layout)
             let visibleDisplays = layout.displays.filter { !unavailable.contains($0.key) }
@@ -968,7 +1216,8 @@ private struct ScreenCanvasSurface: View {
                         local: display.isLocal,
                         offline: false,
                         image: remoteImage,
-                        tint: display.isLocal ? DFPalette.accent : Self.identityColor(for: fingerprint)
+                        tint: display.isLocal ? DFPalette.accent : Self.identityColor(for: fingerprint),
+                        nativeSize: CGSize(width: display.nativeBounds.width, height: display.nativeBounds.height)
                     )
                 }
             }
@@ -1071,7 +1320,7 @@ private struct ScreenCanvasSurface: View {
     private func viewport(for screens: [CanvasScreen]) -> CanvasViewport {
         let bounds = unionRect(screens.map(\.frame))
         let topInset: CGFloat = 58
-        let bottomInset: CGFloat = model.primaryScreenSession == nil ? 64 : 28
+        let bottomInset: CGFloat = model.primaryScreenSession == nil ? 64 : 54
         let sideInset: CGFloat = 38
 
         let availW = max(120, size.width - sideInset * 2)
@@ -1080,7 +1329,7 @@ private struct ScreenCanvasSurface: View {
         let rawScale = min(availW / max(1, bounds.width), availH / max(1, bounds.height))
         // Keep a single display from blowing up edge-to-edge while preserving exact proportions.
         let maxSingleScale: CGFloat = screens.count == 1 ? 0.24 : 0.42
-        let scale = max(0.02, min(rawScale, maxSingleScale))
+        let scale = min(rawScale, maxSingleScale)
 
         let renderedW = bounds.width * scale
         let renderedH = bounds.height * scale
@@ -1102,6 +1351,8 @@ private struct ScreenCanvasSurface: View {
         let peerSession = model.sessions.first { $0.peer.deviceID.fingerprint == screen.deviceFingerprint }
         let controlling = !screen.local && peerSession != nil && model.controlSession === peerSession
         let hovered = hoveredDisplayID == screen.id
+        let selected = canDrag && selectedDevice == screen.deviceFingerprint
+        let native = screen.nativeSize ?? screen.frame.size
         let dimmed = (model.controlSession != nil && !controlling && screen.local) || screen.offline
         let displayTitle = screen.showDisplayName ? "\(screen.deviceLabel) · \(screen.displayName)" : screen.deviceLabel
         let tileShape = RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
@@ -1131,7 +1382,7 @@ private struct ScreenCanvasSurface: View {
 
             // Bottom-left frosted pill matching the shipping DeskFuse layout card.
             HStack(spacing: 6) {
-                DFIcon(screen.local && !screen.showDisplayName ? .laptop : (screen.frame.width > 1800 ? .monitor : .laptop),
+                DFIcon(screen.local && !screen.showDisplayName ? .laptop : (native.width > 1800 ? .monitor : .laptop),
                        size: 11, lineWidth: 1.7)
                     .opacity(0.88)
                 Circle()
@@ -1141,7 +1392,7 @@ private struct ScreenCanvasSurface: View {
                     Text(displayTitle)
                         .font(DFType.caption.weight(.semibold))
                         .lineLimit(1)
-                    Text("\(String(Int(screen.frame.width.rounded()))) × \(String(Int(screen.frame.height.rounded()))) pt")
+                    Text("\(String(Int(native.width.rounded()))) × \(String(Int(native.height.rounded()))) pt")
                         .font(DFType.tiny.monospacedDigit())
                         .opacity(0.82)
                 }
@@ -1152,6 +1403,7 @@ private struct ScreenCanvasSurface: View {
             .background(.black.opacity(0.56), in: Capsule())
             .overlay { Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: DFMetrics.hairline) }
             .padding(7)
+            .opacity(rect.width >= 132 && rect.height >= 56 ? 1 : 0)
         }
         .frame(width: rect.width, height: rect.height)
         .clipShape(tileShape)
@@ -1163,10 +1415,10 @@ private struct ScreenCanvasSurface: View {
             } else {
                 tileShape
                     .strokeBorder(
-                        isDraggingDevice || controlling
+                        isDraggingDevice || controlling || selected
                             ? DFPalette.glassSelectionBorder(scheme)
                             : Color.white.opacity(hovered ? 0.56 : 0.34),
-                        lineWidth: (isDraggingDevice || controlling) ? 2 : 1
+                        lineWidth: (isDraggingDevice || controlling || selected) ? 2 : 1
                     )
             }
         }
@@ -1213,6 +1465,12 @@ private struct ScreenCanvasSurface: View {
         .onHover { over in
             hoveredDisplayID = over ? screen.id : (hoveredDisplayID == screen.id ? nil : hoveredDisplayID)
         }
+        .onTapGesture {
+            if canDrag {
+                selectedDevice = screen.deviceFingerprint
+                canvasFocused = true
+            }
+        }
         .highPriorityGesture(
             dragGesture(for: screen, viewport: viewport),
             including: canDrag ? .all : .none
@@ -1228,9 +1486,131 @@ private struct ScreenCanvasSurface: View {
         .zIndex(isDraggingDevice ? 10 : (hovered ? 2 : 1))
     }
 
+    private func applyScale(_ scale: Double, device: String, layout: ScreenLayout,
+                            handle: ScreenLayoutResizeHandle = .center) {
+        let scene = model.currentInputSceneKey
+        let limits = ScreenLayout.editableScales
+        let value = min(limits.upperBound, max(limits.lowerBound, scale))
+        let preview = try? layout.resizingDevice(device, scale: value, handle: handle,
+                                                 ignoring: model.unavailableLayoutDisplays(layout))
+        model.layoutPreview.update(preview, in: model)
+        model.layoutPreview.finish()
+        Task {
+            guard model.currentInputSceneKey == scene, model.routingLayout == layout else { return }
+            await model.resizeDeviceInScreenLayout(device, scale: value, handle: handle)
+        }
+    }
+
+    private func scaleControls(display: ScreenLayoutDisplay, layout: ScreenLayout) -> some View {
+        let scale = resize?.scale ?? display.layoutScale
+        let percent = Int((scale * 100).rounded())
+        return HStack(spacing: DFSpace.s) {
+            Text(resize != nil && resizePreview == nil ? "无法缩放" : (display.isLocal ? "本机布局" : "对端布局"))
+                .font(DFType.caption.weight(.medium))
+            Menu {
+                ForEach([50, 75, 100, 125, 150, 200], id: \.self) { value in
+                    Button("\(value)%") {
+                        applyScale(Double(value) / 100, device: display.deviceFingerprint, layout: layout)
+                    }
+                }
+            } label: {
+                HStack(spacing: DFSpace.xs) {
+                    Text("\(percent)%").monospacedDigit()
+                    DFIcon(.chevronDown, size: 12)
+                }
+            }
+            .menuStyle(.button)
+            .menuIndicator(.hidden)
+            .buttonStyle(.dfGlassSecondary(compact: true))
+            .accessibilityLabel("屏幕布局比例 \(percent)%")
+            Button("还原") { applyScale(1, device: display.deviceFingerprint, layout: layout) }
+                .buttonStyle(.dfGlassSecondary(compact: true))
+                .disabled(percent == 100)
+        }
+        .disabled(resize != nil)
+        .fixedSize()
+        .padding(.leading, DFSpace.s)
+    }
+
+    private func resizeHandles(display: ScreenLayoutDisplay, bounds: CGRect, layout: ScreenLayout) -> some View {
+        ForEach(ScreenLayoutResizeHandle.allCases.filter { $0 != .center }, id: \.self) { handle in
+            let left = handle == .topLeft || handle == .bottomLeft
+            let top = handle == .topLeft || handle == .topRight
+            Circle()
+                .fill(DFPalette.accent)
+                .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
+                .frame(width: 11, height: 11)
+                .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
+                .frame(width: 26, height: 26)
+                .contentShape(Rectangle())
+                .gesture(resizeGesture(display: display, bounds: bounds, handle: handle, layout: layout))
+                .position(x: bounds.midX + (left ? -1 : 1) * max(15, bounds.width / 2),
+                          y: bounds.midY + (top ? -1 : 1) * max(15, bounds.height / 2))
+        }
+    }
+
+    private func resizeGesture(display: ScreenLayoutDisplay, bounds: CGRect,
+                               handle: ScreenLayoutResizeHandle, layout: ScreenLayout) -> some Gesture {
+        DragGesture(minimumDistance: 0, coordinateSpace: .named(Self.coordinateSpaceName))
+            .updating($resizing) { _, active, _ in active = true }
+            .onChanged { value in
+                guard activeDrag == nil else { return }
+                canvasFocused = true
+                var edit = resize ?? ActiveResize(
+                    device: display.deviceFingerprint, scene: model.currentInputSceneKey,
+                    original: layout, unavailable: model.unavailableLayoutDisplays(layout),
+                    size: bounds.size, initialScale: display.layoutScale, scale: display.layoutScale
+                )
+                guard edit.scene == model.currentInputSceneKey, edit.original == model.routingLayout,
+                      edit.unavailable == model.unavailableLayoutDisplays(edit.original) else {
+                    model.layoutPreview.cancelEditing()
+                    return
+                }
+                // Project onto the original diagonal. Auto-fitting the preview must
+                // never change the gesture's scale or amplify the following sample.
+                let w = Double(edit.size.width)
+                let h = Double(edit.size.height)
+                let dx = Double(value.translation.width) * (handle == .topLeft || handle == .bottomLeft ? -1 : 1)
+                let dy = Double(value.translation.height) * (handle == .topLeft || handle == .topRight ? -1 : 1)
+                let factor = 1 + (dx * w + dy * h) / max(1, w * w + h * h)
+                let limits = ScreenLayout.editableScales
+                let proposed = (edit.initialScale * factor * 100).rounded() / 100
+                edit.scale = min(limits.upperBound, max(limits.lowerBound, proposed))
+                edit.preview = try? edit.original.resizingDevice(edit.device, scale: edit.scale,
+                                                                handle: handle, ignoring: edit.unavailable)
+                resize = edit
+                model.layoutPreview.update(edit.preview, in: model)
+            }
+            .onEnded { _ in
+                defer { resize = nil }
+                guard let edit = resize, model.currentInputSceneKey == edit.scene,
+                      model.routingLayout == edit.original,
+                      model.unavailableLayoutDisplays(edit.original) == edit.unavailable else {
+                    model.layoutPreview.cancelEditing()
+                    return
+                }
+                guard edit.scale != edit.initialScale else { model.layoutPreview.finish(); return }
+                applyScale(edit.scale, device: edit.device, layout: edit.original, handle: handle)
+            }
+    }
+
+    private func previewMove(_ drag: ActiveDrag, dx: Double, dy: Double) {
+        guard let layout = drag.frozenLayout, model.currentInputSceneKey == drag.frozenScene,
+              model.routingLayout == layout, model.unavailableLayoutDisplays(layout) == drag.frozenUnavailable else {
+            model.layoutPreview.cancelEditing()
+            return
+        }
+        let preview = try? layout.movingDevice(deviceFingerprint: drag.deviceFingerprint, dx: dx, dy: dy,
+                                              ignoring: drag.frozenUnavailable)
+        model.layoutPreview.update(preview, in: model)
+    }
+
     private func dragGesture(for screen: CanvasScreen, viewport: CanvasViewport) -> some Gesture {
         DragGesture(minimumDistance: 6, coordinateSpace: .named(Self.coordinateSpaceName))
+            .updating($moving) { _, active, _ in active = true }
             .onChanged { value in
+                selectedDevice = screen.deviceFingerprint
+                canvasFocused = true
                 let baseDrag: ActiveDrag
                 if let existing = activeDrag, existing.deviceFingerprint == screen.deviceFingerprint {
                     baseDrag = existing
@@ -1238,6 +1618,7 @@ private struct ScreenCanvasSurface: View {
                     let layout = model.routingLayout
                     baseDrag = ActiveDrag(
                         deviceFingerprint: screen.deviceFingerprint,
+                        frozenScene: model.currentInputSceneKey,
                         frozenLayout: layout,
                         frozenUnavailable: layout.map { model.unavailableLayoutDisplays($0) } ?? [],
                         frozenScreens: currentScreens(),
@@ -1267,6 +1648,7 @@ private struct ScreenCanvasSurface: View {
                 var next = baseDrag
                 next.snap = preview
                 activeDrag = next
+                previewMove(next, dx: preview.dx, dy: preview.dy)
             }
             .onEnded { value in
                 guard let finished = activeDrag else { return }
@@ -1276,7 +1658,11 @@ private struct ScreenCanvasSurface: View {
                 let finalDY = finished.snap.snapped ? finished.snap.dy : rawDY
                 let targetFingerprint = finished.deviceFingerprint
                 activeDrag = nil
+                previewMove(finished, dx: finalDX, dy: finalDY)
+                model.layoutPreview.finish()
                 Task {
+                    guard model.currentInputSceneKey == finished.frozenScene,
+                          model.routingLayout == finished.frozenLayout else { return }
                     await model.moveDeviceInScreenLayout(
                         deviceFingerprint: targetFingerprint,
                         dx: finalDX,
@@ -1287,8 +1673,8 @@ private struct ScreenCanvasSurface: View {
     }
 
     @ViewBuilder
-    private func seamHighlights(screens: [CanvasScreen], viewport: CanvasViewport) -> some View {
-        if let layout = activeDrag?.frozenLayout ?? model.routingLayout, activeDrag == nil {
+    private func seamHighlights(viewport: CanvasViewport) -> some View {
+        if let layout = resizePreview ?? model.routingLayout, activeDrag == nil {
             let unavailable = model.unavailableLayoutDisplays(layout)
             Canvas { context, _ in
                 for seam in layout.allSeams() {
@@ -1296,39 +1682,21 @@ private struct ScreenCanvasSurface: View {
                           !unavailable.contains(seam.target),
                           seam.source.deviceFingerprint < seam.target.deviceFingerprint,
                           let source = layout.display(seam.source) else { continue }
-                    let active = model.inputControlling
-                    let color = DFPalette.accent.opacity(active ? 0.85 : 0.28)
-                    let width: CGFloat = active ? 2.5 : 1.5
+                    let active = model.inputControlling || seam.source.deviceFingerprint == selectedDevice ||
+                        seam.target.deviceFingerprint == selectedDevice
+                    let color = DFPalette.accent.opacity(active ? 1 : 0.55)
+                    let width: CGFloat = active ? 4 : 2
                     var path = Path()
-                    switch seam.sourceEdge {
-                    case .right:
-                        let x = CGFloat(source.frame.maxX) * viewport.scale + viewport.offset.width
-                        let lower = CGFloat(seam.overlap.lower) * viewport.scale + viewport.offset.height
-                        let upper = CGFloat(seam.overlap.upper) * viewport.scale + viewport.offset.height
-                        let cornerInset = min(DFRadius.control, max(0, (upper - lower) * 0.25))
-                        path.move(to: CGPoint(x: x, y: lower + cornerInset))
-                        path.addLine(to: CGPoint(x: x, y: upper - cornerInset))
-                    case .left:
-                        let x = CGFloat(source.frame.minX) * viewport.scale + viewport.offset.width
-                        let lower = CGFloat(seam.overlap.lower) * viewport.scale + viewport.offset.height
-                        let upper = CGFloat(seam.overlap.upper) * viewport.scale + viewport.offset.height
-                        let cornerInset = min(DFRadius.control, max(0, (upper - lower) * 0.25))
-                        path.move(to: CGPoint(x: x, y: lower + cornerInset))
-                        path.addLine(to: CGPoint(x: x, y: upper - cornerInset))
-                    case .below:
-                        let y = CGFloat(source.frame.maxY) * viewport.scale + viewport.offset.height
-                        let lower = CGFloat(seam.overlap.lower) * viewport.scale + viewport.offset.width
-                        let upper = CGFloat(seam.overlap.upper) * viewport.scale + viewport.offset.width
-                        let cornerInset = min(DFRadius.control, max(0, (upper - lower) * 0.25))
-                        path.move(to: CGPoint(x: lower + cornerInset, y: y))
-                        path.addLine(to: CGPoint(x: upper - cornerInset, y: y))
-                    case .above:
-                        let y = CGFloat(source.frame.minY) * viewport.scale + viewport.offset.height
-                        let lower = CGFloat(seam.overlap.lower) * viewport.scale + viewport.offset.width
-                        let upper = CGFloat(seam.overlap.upper) * viewport.scale + viewport.offset.width
-                        let cornerInset = min(DFRadius.control, max(0, (upper - lower) * 0.25))
-                        path.move(to: CGPoint(x: lower + cornerInset, y: y))
-                        path.addLine(to: CGPoint(x: upper - cornerInset, y: y))
+                    let frame = viewport.rect(for: CGRect(x: source.frame.x, y: source.frame.y,
+                                                         width: source.frame.width, height: source.frame.height))
+                    if seam.sourceEdge.isVertical {
+                        let x = seam.sourceEdge == .right ? frame.maxX : frame.minX
+                        path.move(to: CGPoint(x: x, y: CGFloat(seam.overlap.lower) * viewport.scale + viewport.offset.height))
+                        path.addLine(to: CGPoint(x: x, y: CGFloat(seam.overlap.upper) * viewport.scale + viewport.offset.height))
+                    } else {
+                        let y = seam.sourceEdge == .below ? frame.maxY : frame.minY
+                        path.move(to: CGPoint(x: CGFloat(seam.overlap.lower) * viewport.scale + viewport.offset.width, y: y))
+                        path.addLine(to: CGPoint(x: CGFloat(seam.overlap.upper) * viewport.scale + viewport.offset.width, y: y))
                     }
                     context.stroke(path, with: .color(color),
                                    style: StrokeStyle(lineWidth: width, lineCap: .round))
@@ -1498,7 +1866,7 @@ private struct InputMissingPermissionBanner: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("需要开启系统权限：\(missingList)")
                             .font(DFType.bodyMedium)
-                        Text("允许后即可把鼠标移过屏幕边缘控制另一台 Mac；完整状态可在「设置 → 权限」查看。")
+                        Text("允许后即可跨屏共享键鼠，完整状态可在「设置 → 权限」查看。")
                             .font(DFType.caption)
                             .dfSecondaryText()
                     }
@@ -1552,7 +1920,7 @@ private struct ReceiverAccessibilityBanner: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("需要开启辅助功能权限")
                             .font(DFType.bodyMedium)
-                        Text("允许后主控电脑的鼠标和键盘才能操作这台 Mac。")
+                        Text("允许后，已配对电脑的鼠标和键盘才能操作这台 Mac。")
                             .font(DFType.caption)
                             .dfSecondaryText()
                     }
@@ -1657,7 +2025,7 @@ private struct InputWifiIdentityPill: View {
     }
 
     private var needsAttention: Bool {
-        if env?.conflict == true { return true }
+        if !model.freeHandoffEnabled, env?.conflict == true { return true }
         return !wifiGranted && sceneKey == .defaultScene
     }
 
@@ -1730,16 +2098,18 @@ private struct InputWifiIdentityPill: View {
                     label("场景判定")
                     sceneDecisionValue
                 }
-                GridRow {
-                    label("首选主控")
-                    HStack(spacing: DFSpace.s) {
-                        Text(preferredControllerName ?? "当前场景未保存主控")
-                            .font(DFType.detail)
-                        if let storageKey = env?.sceneKey.storageKey, preferredControllerName != nil {
-                            Button("清除记忆") {
-                                model.forgetSceneControllerRule(storageKey: storageKey)
+                if !model.freeHandoffEnabled {
+                    GridRow {
+                        label("首选主控")
+                        HStack(spacing: DFSpace.s) {
+                            Text(preferredControllerName ?? "当前场景未保存主控")
+                                .font(DFType.detail)
+                            if let storageKey = env?.sceneKey.storageKey, preferredControllerName != nil {
+                                Button("清除记忆") {
+                                    model.forgetSceneControllerRule(storageKey: storageKey)
+                                }
+                                .buttonStyle(.df(.plain, compact: true))
                             }
-                            .buttonStyle(.df(.plain, compact: true))
                         }
                     }
                 }
@@ -1766,7 +2136,7 @@ private struct InputWifiIdentityPill: View {
                 }
             }
 
-            if let message = env?.message, !message.isEmpty {
+            if let message = env?.message, !message.isEmpty, !model.freeHandoffEnabled || env?.pendingTransition == true {
                 DFDivider()
                 Text(message)
                     .font(DFType.caption)
@@ -1935,7 +2305,7 @@ private struct InputWifiIdentityPill: View {
                         .dfSecondaryText()
                 }
                 Spacer(minLength: DFSpace.s)
-                if model.canConfigureInputLayout {
+                if model.showsInputLayout {
                     Button("加入桌面") {
                         model.addPeerToScreenLayout(row.status.fingerprint)
                     }

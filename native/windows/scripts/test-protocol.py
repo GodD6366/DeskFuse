@@ -406,6 +406,8 @@ def run_shared_shelf(root):
                 assert sha256_of(destination) == digest, destination
 
             mac.wait(r"TRANSFER ready link=true largeChunks=true")
+            win.wait("SHELF_ENABLED 0")
+            win.send("shelfenabled on")
             win.send("shelfcontroller")
             win.send("shelflayout on")
             mac.wait("SHELF local=true")

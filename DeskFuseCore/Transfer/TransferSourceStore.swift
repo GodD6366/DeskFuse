@@ -71,8 +71,7 @@ public actor TransferSourceStore {
         do {
             for source in sources {
                 let name = source.lastPathComponent.precomposedStringWithCanonicalMapping
-                let fd = open(source.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-                guard fd >= 0 else { throw TransferError.unsafeFile }
+                let fd = try Self.openSource(source.path)
                 defer { Darwin.close(fd) }
                 try copy(descriptor: fd, relative: name, job: job, entries: &entries, payloads: &payloads, total: &total, remainingQuota: quotaBytes - used)
             }
@@ -167,6 +166,27 @@ public actor TransferSourceStore {
         for reader in readers.values { reader.close() }; readers.removeAll()
         root.close()
     }
+    /// Check only the selected roots before handing the pointer to the peer.
+    /// macOS may ask the user for access here, while the original drag is local.
+    package static func checkDragAccess(_ urls: [URL]) throws {
+        for url in urls {
+            try Task.checkCancellation()
+            let descriptor = try openSource(url.path)
+            Darwin.close(descriptor)
+        }
+    }
+
+    private static func openSource(_ path: String, relativeTo parent: Int32? = nil) throws -> Int32 {
+        let flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        let descriptor = parent.map { openat($0, path, flags) } ?? open(path, flags)
+        if descriptor >= 0 { return descriptor }
+        switch errno {
+        case EACCES: throw POSIXError(.EACCES)
+        case EPERM: throw POSIXError(.EPERM)
+        default: throw TransferError.unsafeFile
+        }
+    }
+
     private func live() throws { guard !closed else { throw TransferError.closed } }
     private func copy(descriptor: Int32, relative: String, job: TransferDirectory, entries: inout [TransferEntry], payloads: inout [String: String], total: inout UInt64, remainingQuota: UInt64) throws {
         try Task.checkCancellation(); try TransferPath.validate(relative)
@@ -178,10 +198,12 @@ public actor TransferSourceStore {
             guard before.device != storage.device || before.inode != storage.inode else { throw TransferError.unsafeFile }
             entries.append(try TransferEntry(path: relative, kind: .directory))
             let directory = try TransferDirectory(taking: dup(descriptor), privateOnly: false)
-            for name in try directory.names(limit: TransferManifest.maximumEntries - entries.count) {
-                let child = openat(descriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-                guard child >= 0 else { throw TransferError.unsafeFile }
+            // Reserve a slot for Finder metadata. An explicitly chosen root
+            // or a folder with this name is still transferred normally.
+            for name in try directory.names(limit: TransferManifest.maximumEntries - entries.count + 1) {
+                let child = try Self.openSource(name, relativeTo: descriptor)
                 defer { Darwin.close(child) }
+                if name == ".DS_Store", try TransferFileSignature(child).kind == S_IFREG { continue }
                 try copy(descriptor: child, relative: relative + "/" + name.precomposedStringWithCanonicalMapping,
                          job: job, entries: &entries, payloads: &payloads, total: &total, remainingQuota: remainingQuota)
             }

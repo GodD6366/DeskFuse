@@ -1,6 +1,7 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
 #include "common/quic_client.hpp"
 #else
 #include <arpa/inet.h>
@@ -86,7 +87,111 @@ std::string joinTypes(const std::map<std::string, Bytes>& formats) {
     return out;
 }
 
-void appendWindowsRdpPort(ControlHello& hello, Platform& platform) {
+const ControlHelloExtension systemAudioHello{0x5341, {1}};
+constexpr std::uint8_t systemAudioTag = 0x22;
+constexpr int audioOff = 0, audioShare = 1, audioPlay = 2;
+
+Bytes systemAudioFrame(const Binding& binding, std::uint8_t kind, const Bytes& samples = {}) {
+    Bytes body{systemAudioTag};
+    append(body, binding.session);
+    storeLE64(body, binding.generation);
+    body.push_back(kind);
+    append(body, samples);
+    return body;
+}
+
+const ControlHelloExtension trendHello{0x4451, {1}};
+constexpr std::uint8_t trendTag = 0x23;
+
+struct RoundTripTrend {
+    std::deque<std::pair<std::uint64_t, std::uint16_t>> values;
+    bool record(std::uint64_t now, std::uint16_t ms) {
+        if (!values.empty() && now < values.back().first + 500) return false;
+        while (!values.empty() && now >= values.front().first + 300000) values.pop_front();
+        values.emplace_back(now, ms);
+        return true;
+    }
+    std::string summary(std::uint64_t now, std::uint64_t window) const {
+        std::vector<int> sorted;
+        for (const auto& [time, value] : values) if (time + window >= now) sorted.push_back(value);
+        if (sorted.empty()) return {};
+        const auto last = sorted.back();
+        const auto peak = std::max(1, *std::max_element(sorted.begin(), sorted.end()));
+        static constexpr const char* marks[] = {"▁","▂","▃","▄","▅","▆","▇","█"};
+        std::string graph;
+        const auto bars = std::min<std::size_t>(sorted.size(), 24);
+        for (std::size_t i = 0; i < bars; ++i) {
+            const auto first = sorted.begin() + i * sorted.size() / bars;
+            const auto end = sorted.begin() + (i + 1) * sorted.size() / bars;
+            graph += marks[*std::max_element(first, end) * 7 / peak];
+        }
+        std::sort(sorted.begin(), sorted.end());
+        const auto p = [&](std::size_t percent) { return std::to_string(sorted[(sorted.size() * percent - 1) / 100]); };
+        return std::to_string(last) + " ms · P50 " + p(50) + " · P90 " + p(90) + " · P99 " + p(99) + "\n" + graph;
+    }
+};
+
+const ControlHelloExtension screenLinkHello{0x4C4B, {1}};
+constexpr std::uint8_t screenActionTag = 0x21;
+const ControlHelloExtension groupPauseHello{0x4750, {1}};
+constexpr std::uint8_t groupPauseTag = 0x24;
+enum class ScreenAction : std::uint8_t {
+    lock = 1, wakeForAuthentication, lockRequested, wakeRequested, denied, unavailable, alreadyActive, unlocked
+};
+
+Bytes screenActionFrame(const Binding& binding, ScreenAction kind, const Uuid& request) {
+    Bytes body{screenActionTag};
+    append(body, binding.session);
+    storeLE64(body, binding.generation);
+    body.push_back(static_cast<std::uint8_t>(kind));
+    append(body, request);
+    return body;
+}
+
+const ControlHelloExtension fileDragHello{0x4644, {2}};
+const ControlHelloExtension downloadRevealHello{0x5246, {1}};
+const ControlHelloExtension layoutPreviewHello{0x4C50, {1}};
+constexpr std::uint64_t projectionIntervalMs = 50;
+constexpr std::uint64_t projectionTimeoutMs = 1800;
+constexpr std::uint64_t projectionLingerMs = 1200;
+constexpr std::uint64_t fileDragEntryTimeoutMs = 3000;
+const ControlHelloExtension concealedHello{0x4343, {1}};
+
+bool supportsFileDrag(const ControlHello& hello) {
+    const auto& extensions = hello.extensions;
+    if (std::find(extensions.begin(), extensions.end(), fileDragHello) != extensions.end()) return true;
+    // Only these exact pre-merge beta Hellos used bit 31 for the same drag payload.
+    if (!(hello.capabilities & capClipboardConcealed)) return false;
+    if (extensions == std::vector<ControlHelloExtension>{screenLinkHello, systemAudioHello, trendHello, groupPauseHello}) return true;
+    auto count = extensions.size();
+    if (count && extensions.back().type == 0x5244 && extensions.back().value.size() == 2) --count;
+    return (count == 3 || (count == 4 && extensions[3] == systemAudioHello)) &&
+           extensions[0] == trendHello && extensions[1] == screenLinkHello && extensions[2] == groupPauseHello;
+}
+
+std::uint32_t negotiatedCapabilities(const ControlHello& hello) {
+    auto result = localCapabilities & hello.capabilities;
+    // Old beta peers used bit 31 for drag. The original release had only the
+    // optional RDP port. Require explicit confirmation for extended peers.
+    if ((result & capClipboardConcealed) &&
+        std::find(hello.extensions.begin(), hello.extensions.end(), concealedHello) == hello.extensions.end() &&
+        !std::all_of(hello.extensions.begin(), hello.extensions.end(), [](const auto& ext) {
+            return ext.type == 0x5244 && ext.value.size() == 2;
+        })) result &= ~capClipboardConcealed;
+    return result;
+}
+
+void appendPlatformExtensions(ControlHello& hello, Platform& platform) {
+    hello.extensions.push_back(fileDragHello);
+    hello.extensions.push_back(downloadRevealHello);
+    hello.extensions.push_back(layoutPreviewHello);
+    hello.extensions.push_back(concealedHello);
+    hello.extensions.push_back(trendHello);
+    hello.extensions.push_back(screenLinkHello);
+    hello.extensions.push_back(groupPauseHello);
+#ifdef _WIN32
+    hello.extensions.push_back(systemAudioHello);
+#endif
     if (auto port = platform.windowsRdpPort()) {
         Bytes payload;
         storeLE16(payload, *port);
@@ -116,6 +221,46 @@ std::uint64_t epochMs() {
     using namespace std::chrono;
     return static_cast<std::uint64_t>(
         duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
+}
+
+bool validLayoutRevision(std::uint64_t revision) {
+    return revision > 0 && revision <= epochMs() + 24 * 60 * 60 * 1000;
+}
+
+constexpr std::size_t previousLayoutScenes = 7;
+
+PeerLayoutRecord readPeerLayout(const Json& item) {
+    PeerLayoutRecord layout;
+    if (auto scene = item.find("layoutScene"); scene && scene->isString() &&
+        scene->asString().size() == 64 && unhex(scene->asString())) layout.scene = scene->asString();
+    if (auto ho = item.find("hasPeerLayoutOffset"); ho && ho->isBool()) layout.hasOffset = ho->asBool();
+    if (auto ox = item.find("peerLayoutOffsetX"); ox && ox->isNumber()) layout.x = ox->asDouble();
+    if (auto oy = item.find("peerLayoutOffsetY"); oy && oy->isNumber()) layout.y = oy->asDouble();
+    // A pre-sync saved offset outranks a fresh install's default.
+    layout.revision = layout.hasOffset ? 2 : 1;
+    if (auto rev = item.find("layoutSyncRevision"); rev && rev->isInteger() && rev->asInt() > 0 &&
+        validLayoutRevision(static_cast<std::uint64_t>(rev->asInt()))) {
+        layout.revision = static_cast<std::uint64_t>(rev->asInt());
+        if (auto data = item.find("layoutSyncPayload"); data && data->isString() &&
+            data->asString().size() <= (inputLayoutPayloadMaximum + 2) / 3 * 4) {
+            auto payload = base64Decode(data->asString());
+            if (payload && payload->size() <= inputLayoutPayloadMaximum) layout.payload = std::move(*payload);
+        }
+    }
+    return layout;
+}
+
+void writePeerLayout(Json::Object& obj, const PeerLayoutRecord& layout, std::size_t& budget) {
+    if (!layout.scene.empty()) obj["layoutScene"] = Json(layout.scene);
+    obj["hasPeerLayoutOffset"] = Json(layout.hasOffset);
+    obj["peerLayoutOffsetX"] = Json(layout.x);
+    obj["peerLayoutOffsetY"] = Json(layout.y);
+    obj["layoutSyncRevision"] = Json(static_cast<std::int64_t>(layout.revision));
+    const auto encodedSize = (layout.payload.size() + 2) / 3 * 4;
+    if (encodedSize && encodedSize <= budget) {
+        obj["layoutSyncPayload"] = Json(base64Encode(layout.payload));
+        budget -= encodedSize;
+    }
 }
 
 std::string pathUtf8(const std::filesystem::path& path) {
@@ -308,6 +453,69 @@ struct Engine::Link {
     std::uint32_t inputId = 0;
     std::uint32_t motionId = 0;
     Binding inputBinding;
+    bool layoutPreviewAvailable = false;
+    struct LayoutProjection {
+        std::optional<Bytes> outbound, inbound;
+        std::uint64_t nextSend = 0, nextRead = 0;
+        std::uint64_t localUntil = 0, remoteUntil = 0;
+        bool lingering = false;
+    } projection;
+    std::optional<InputLeaseMessage> pendingLayout;
+    std::uint64_t sentLayoutRevision = 0;
+    std::uint64_t answeredLayoutRevision = 0;
+    std::uint64_t nextLayoutAttempt = 0;
+    bool layoutOffered = false;
+    std::uint64_t repeatInitialLayoutAt = 0;
+    void resetLayoutSync(bool newScene = false) {
+        pendingLayout.reset();
+        sentLayoutRevision = answeredLayoutRevision = nextLayoutAttempt = 0;
+        if (newScene) layoutOffered = false;
+        repeatInitialLayoutAt = 0;
+    }
+    void resetLayoutSession(bool newScene = false) {
+        projection = {};
+        resetLayoutSync(newScene);
+    }
+    bool receiverAllowsLayout(const Engine& engine) const {
+        // Win32 injects into the leased display's native bounds. Updating
+        // routing geometry does not move the pointer or change that display.
+        const auto& lease = engine.lease_;
+        return !lease || (lease->peer == peerId && lease->binding == inputBinding &&
+            lease->topology == localTopology && lease->expiresAt > nowMs() && engine.motionGate_ &&
+            engine.held_.empty() && !engine.dragButton_ && engine.futureMotion_.empty());
+    }
+    Bytes deferredNetworkMembership;
+    bool systemAudioAvailable = false;
+    int systemAudioMode = audioOff;
+    int playbackVolume = 75;
+    bool systemAudioSubscribed = false;
+    std::string systemAudioStatus;
+    std::shared_ptr<SystemAudioPort> audioPort;
+    std::uint64_t lastAudioFrame = 0;
+    bool trendAvailable = false;
+    bool shareTrend = false;
+    RoundTripTrend localTrend, peerTrend;
+    bool groupPauseAvailable = false;
+    bool fileDragNegotiated = false;
+    bool transferAvailable = false;
+    bool revealNegotiated = false;
+    void negotiateTransfer(const ControlHello& hello, std::uint32_t capabilities) {
+        transferAvailable = (capabilities & transferCapabilities) == transferCapabilities;
+        revealNegotiated = transferAvailable &&
+            std::find(hello.extensions.begin(), hello.extensions.end(), downloadRevealHello) != hello.extensions.end();
+    }
+    std::uint64_t lastInputPresenceAt = 0;
+    std::optional<std::string> sharedDeskSsid;
+    bool screenLinkAvailable = false;
+    std::optional<Uuid> screenRequest;
+    std::optional<Uuid> unlockReceipt;
+    std::uint64_t unlockReceiptDeadline = 0;
+    bool waitingForUnlock = false;
+    bool requestedLock = false;
+    std::uint64_t screenRequestDeadline = 0;
+    std::uint64_t nextScreenActionAt = 0;
+    std::uint64_t nextEntryWakeAt = 0;
+    std::string screenLinkStatus;
     std::uint64_t localTopology = 0;
     std::uint64_t remoteTopology = 0;
     std::vector<DisplayDescriptor> remoteDisplays;
@@ -395,7 +603,19 @@ Engine::Engine(Platform& platform, std::string dataDirectory)
           .log = [this](const std::string& message, const char* level, const char* category) {
               appendLog(message, level, category);
           },
-      }), transfer_(transferCallbacks_), clipboardFiles_(transferCallbacks_), shelf_(transferCallbacks_, toPath(directory_) / "Shelf") {
+          .revealDownloads = [this](const Binding& binding, std::vector<std::filesystem::path> paths) {
+              if (!supportsTransfer() || !mainLink_->revealNegotiated || mainBinding_ != binding ||
+                  !config_.trusted || !trustStore_.findTrusted(config_.peer) || sessionLocked_ ||
+                  !platform_.inputDesktopAvailable() || paths.empty()) return;
+              const auto downloads = platform_.downloadsDirectory();
+              for (const auto& path : paths)
+                  if (!path.is_absolute() || path.parent_path() != downloads) return;
+              std::lock_guard lock(revealMutex_);
+              if (downloadReveals_.size() >= 8) downloadReveals_.pop_front();
+              downloadReveals_.emplace_back(nowMs() + 15000, std::move(paths));
+          },
+      }), transfer_(transferCallbacks_), clipboardFiles_(transferCallbacks_),
+      dragFiles_(dragCallbacks()), shelf_(transferCallbacks_, toPath(directory_) / "Shelf") {
     loadConfig();
 #ifdef _WIN32
     remoteHost_ = std::make_unique<RemoteHost>(
@@ -412,6 +632,7 @@ Engine::Engine(Platform& platform, std::string dataDirectory)
             postDiagnostic(category, line, level);
         });
 #endif
+    snapshot_.newPairingPaused = config_.newPairingPaused;
     snapshot_.fileShelfEnabled = config_.fileShelfEnabled;
     snapshot_.clipboardFilesEnabled = config_.clipboardFilesEnabled;
     snapshot_.shelf = shelf_.snapshot();
@@ -433,12 +654,20 @@ void Engine::stop() {
     stop_ = true;
     commandCv_.notify_all();
     thread_.join();
-    if (mainLink_) mainLink_->tls.close();
+    if (mainLink_) {
+        mainLink_->audioPort.reset();
+        mainLink_->systemAudioMode = audioOff;
+        mainLink_->tls.close();
+    }
     if (pinnedLink_) pinnedLink_->tls.close();
     if (initialLink_) initialLink_->tls.close();
     for (auto& [_, s] : meshSessions_) {
         s.listener.close();
-        if (s.link) s.link->tls.close();
+        if (s.link) {
+            s.link->audioPort.reset();
+            s.link->systemAudioMode = audioOff;
+            s.link->tls.close();
+        }
     }
 }
 
@@ -477,7 +706,11 @@ void Engine::post(EngineCommand command) {
             }
             ++pendingRemoteHostVideos_;
         }
-        commands_.push_back(std::move(command));
+        if (command.kind == EngineCommand::Kind::projectLayout && !commands_.empty() &&
+            commands_.back().kind == command.kind && commands_.back().projectionKind == command.projectionKind)
+            commands_.back() = std::move(command);
+        else
+            commands_.push_back(std::move(command));
     }
     commandCv_.notify_one();
 }
@@ -493,6 +726,18 @@ SnapResult Engine::previewMovePeer(double dx, double dy,
     return screenLayout_.previewMovePeer(dx, dy, snapDistance);
 }
 
+Json Engine::previewScaleLayout(const LayoutScaleEdit& edit) const {
+    std::lock_guard lock(layoutMutex_);
+    const auto preview = screenLayout_.scaled(edit);
+    if (!preview) return Json::Object{};
+    return preview->toJson({}, {}, true, {});
+}
+
+std::string Engine::layoutProjectionJson() const {
+    std::lock_guard lock(layoutMutex_);
+    return projectionJson_;
+}
+
 std::string Engine::historyJson() const {
     Json snapshot;
     {
@@ -505,6 +750,16 @@ std::string Engine::historyJson() const {
 std::string Engine::historyItemText(const std::string& itemId) const {
     std::lock_guard lock(historyMutex_);
     return history_.loadText(itemId);
+}
+
+std::vector<std::filesystem::path> Engine::takeDownloadReveal() {
+    std::lock_guard lock(revealMutex_);
+    const auto now = nowMs();
+    while (!downloadReveals_.empty() && downloadReveals_.front().first <= now) downloadReveals_.pop_front();
+    if (downloadReveals_.empty()) return {};
+    auto paths = std::move(downloadReveals_.front().second);
+    downloadReveals_.pop_front();
+    return paths;
 }
 
 std::deque<Bytes> Engine::takeRemoteData(std::uint64_t& disconnects) {
@@ -570,6 +825,7 @@ void Engine::run() {
         config_.localControllerEnabled,
         config_.localClaimedAtMs > 0 ? std::optional<std::uint64_t>(config_.localClaimedAtMs) : std::nullopt);
     refreshWifiSsid(nowMs(), true, false);
+    refreshLayoutScene();
     refreshLocalDisplays();
     refreshLocalWallpaper();
     platform_.startClipboardNotifications();
@@ -607,7 +863,7 @@ void Engine::run() {
     snapshot_.localFingerprint = deviceIdFingerprint(identity_->deviceId);
     snapshot_.clipboardEnabled = config_.clipboardEnabled;
     snapshot_.inputAllowed = inputAllowed_;
-    snapshot_.canControl = mainActive_ && (mainCapabilities_ & capInput) != 0 &&
+    snapshot_.canControl = !config_.inputEmergencyPaused && mainActive_ && (mainCapabilities_ & capInput) != 0 &&
                            !peerTargets_.empty() && !lease_.has_value();
     snapshot_.controlling = controllerCapturing_ || controllerRequesting_;
     snapshot_.host = config_.host;
@@ -617,6 +873,7 @@ void Engine::run() {
         identity_->deviceId,
         [this](const DeviceId& sender, const std::string& remoteHost, std::uint16_t remotePort,
                std::uint64_t /*nonce*/) {
+            if (config_.newPairingPaused) return;
             const auto now = nowMs();
             if (pairingAsAcceptor_ && pairingListener_.isOpen() && !initialLink_) {
                 discovery_.sendDirectAnnounce(
@@ -758,7 +1015,9 @@ void Engine::run() {
         if (pinnedLink_ && pollLink(*pinnedLink_)) ioProgress = true;
         if (mainLink_ && pollLink(*mainLink_)) ioProgress = true;
         if (pollMeshSessions(loopNow)) ioProgress = true;
-        if (pollBulk(loopNow)) {
+        // pollLink may have just received a Bulk offer and stamped lastActivity
+        // after loopNow. A stale unsigned timestamp would expire the new dial.
+        if (pollBulk(nowMs())) {
             ioProgress = true;
             if (mainLink_ && !mainLink_->failed) pumpWrites(*mainLink_);
         }
@@ -884,6 +1143,38 @@ void Engine::handleCommand(const EngineCommand& command) {
             announceClipboardFiles();
             saveConfig();
             break;
+        case EngineCommand::Kind::setClipboardDirection: {
+            const auto peer = parsePeerKey(command.itemId);
+            auto* rec = peer ? trustStore_.findTrustedMutable(*peer) : nullptr;
+            if (!rec || (rec->clipboardSend == command.clipboardSend && rec->clipboardReceive == command.clipboardReceive)) break;
+            rec->clipboardSend = command.clipboardSend;
+            rec->clipboardReceive = command.clipboardReceive;
+            if (config_.trusted && *peer == config_.peer) {
+                cancelClipboardFiles();
+                announceClipboardFiles();
+                primaryCollectionSync_.reset();
+                if (!rec->clipboardReceive) incomingClip_.reset();
+                if (!rec->clipboardSend) {
+                    outgoingClip_.reset();
+                    lastOfferedHash_.clear();
+                    if (bulk_) {
+                        bulk_->blobQueue.clear();
+                        bulk_->reads.clear();
+                    }
+                }
+            } else if (auto it = meshSessions_.find(*peer); it != meshSessions_.end()) {
+                auto& session = it->second;
+                session.collectionSync.reset();
+                if (!rec->clipboardReceive) session.incomingClip.reset();
+                if (!rec->clipboardSend) {
+                    session.outgoingClip.reset();
+                    session.lastOfferedHash.clear();
+                }
+            }
+            saveConfig();
+            if (canSyncCollections(*peer)) triggerCollectionSyncNow();
+            break;
+        }
         case EngineCommand::Kind::setClipboard:
             config_.clipboardEnabled = command.enabled;
             announceClipboardFiles();
@@ -903,6 +1194,9 @@ void Engine::handleCommand(const EngineCommand& command) {
             } else {
                 primaryCollectionSync_.reset();
                 for (auto& [_, session] : meshSessions_) {
+                    session.incomingClip.reset();
+                    session.outgoingClip.reset();
+                    session.lastOfferedHash.clear();
                     session.collectionSync.reset();
                 }
             }
@@ -925,12 +1219,47 @@ void Engine::handleCommand(const EngineCommand& command) {
             }
             appendLog(command.enabled ? "已允许远程键鼠控制" : "已停止远程键鼠控制", "INFO", "input");
             break;
+        case EngineCommand::Kind::setShareLocalKeyboard:
+        case EngineCommand::Kind::setShareLocalMouse: {
+            auto& sharing = command.kind == EngineCommand::Kind::setShareLocalKeyboard ?
+                config_.shareLocalKeyboard : config_.shareLocalMouse;
+            if (sharing == command.enabled || fileDragActive()) break;
+            if (controllerCapturing_ || controllerRequesting_) stopControlMac(true, "sharing-changed");
+            sharing = command.enabled;
+            saveConfig();
+            syncEdgeMonitor();
+            break;
+        }
+        case EngineCommand::Kind::setGroupPauseEnabled:
+            config_.groupPauseEnabled = command.enabled;
+            saveConfig();
+            syncEdgeMonitor();
+            break;
+        case EngineCommand::Kind::resumeInputLocally:
+            if (!config_.inputEmergencyPaused || sessionLocked_) break;
+            config_.inputEmergencyPaused = false;
+            saveConfig();
+            broadcastControllerPresence(true);
+            syncEdgeMonitor();
+            break;
+        case EngineCommand::Kind::setFreeHandoff:
+            config_.freeHandoff = command.enabled;
+            saveConfig();
+            syncEdgeMonitor();
+            break;
+        case EngineCommand::Kind::takeOverController:
         case EngineCommand::Kind::enableLocalController: {
-            if (!identity_) break;
+            if (!identity_ || config_.inputEmergencyPaused) break;
             if (lease_) revokeLease(3);
             refreshWifiSsid(nowMs(), true, false);
             syncPeerLinkContext();
-            const auto msgs = roleMachine_.enableLocalController(identity_->deviceId, epochMs(), nowMs());
+            auto msgs = roleMachine_.enableLocalController(identity_->deviceId, epochMs(), nowMs());
+            roleMachine_.tick(nowMs(), mainActive_, lease_.has_value());
+            if (command.kind == EngineCommand::Kind::takeOverController) {
+                for (auto& message : msgs) {
+                    if (message.kind == LeaseKind::controllerSelection) message.remember = false;
+                }
+            }
             config_.localControllerEnabled = true;
             config_.localClaimedAtMs = roleMachine_.localClaimedAtMs().value_or(epochMs());
             saveConfig();
@@ -941,6 +1270,7 @@ void Engine::handleCommand(const EngineCommand& command) {
             break;
         }
         case EngineCommand::Kind::stopLocalController: {
+            config_.freeHandoff = false;
             stopControlMac(true, "controller-disabled");
             const auto msgs = roleMachine_.stopLocalController(nowMs());
             config_.localControllerEnabled = false;
@@ -962,6 +1292,28 @@ void Engine::handleCommand(const EngineCommand& command) {
             const auto msg = roleMachine_.resumeIncomingControl();
             sendEnvironmentLease(msg);
             appendLog("已恢复接受远程控制", "INFO", "input");
+            break;
+        }
+        case EngineCommand::Kind::setPointerOption: {
+            const int value = command.pointerValue;
+            auto& opts = config_.pointer;
+            switch (command.pointerOption) {
+                case 0: opts.resistance = std::clamp(value, 0, 2); break;
+                case 1: opts.corners = std::clamp(value, 0, 20); break;
+                case 2: opts.gain = std::clamp(value, 25, 300); break;
+                case 3: opts.pollLimit = value == 125 || value == 250 || value == 500 ? value : 0; break;
+                case 4: opts.shortcuts = value != 0; break;
+                case 5:
+                    if (!controllerCapturing_ && !controllerRequesting_) opts.swapModifiers = value != 0;
+                    break;
+                case 6: pointerLocked_ = value != 0; pointerPassUntil_ = 0; break;
+                case 7: pointerAction(value); break;
+                case 8: restoreLayoutOffset(value != 0); break;
+                case 9: opts.fullScreenGuard = value != 0; saveConfig(); break;
+                default: break;
+            }
+            lastEdgeKey_.clear();
+            if (command.pointerOption < 6) saveConfig();
             break;
         }
         case EngineCommand::Kind::setScreenCrossing:
@@ -993,18 +1345,46 @@ void Engine::handleCommand(const EngineCommand& command) {
             syncEdgeMonitor();
             appendLog(command.enabled ? "已将对端屏幕加入排布" : "已将对端屏幕移出排布", "INFO", "input");
             break;
+        case EngineCommand::Kind::projectLayout:
+            projectLayout(command);
+            break;
+        case EngineCommand::Kind::scaleLayout:
         case EngineCommand::Kind::movePeerLayout: {
+            if (!config_.trusted || !config_.peerIncludedInLayout || controllerCapturing_ ||
+                controllerRequesting_ || fileDragActive()) break;
             std::optional<std::pair<double, double>> updated;
             {
                 std::lock_guard lock(layoutMutex_);
-                updated = screenLayout_.commitMovePeer(command.dx, command.dy);
+                if (command.kind == EngineCommand::Kind::scaleLayout) {
+                    // A peer or scene can change while the handle is held.
+                    if (command.layoutRevision != layoutRevision_ || config_.inputEmergencyPaused ||
+                        (lease_ && (!mainLink_ || !mainLink_->receiverAllowsLayout(*this)))) break;
+                    auto scaled = screenLayout_.scaled(command.layoutScale);
+                    if (!scaled) break;
+                    // A resize can keep the same peer offset. Compare sizes instead.
+                    const auto& before = screenLayout_.displays();
+                    const auto& after = scaled->displays();
+                    if (std::equal(before.begin(), before.end(), after.begin(), after.end(),
+                                   [](const auto& a, const auto& b) { return a.frame == b.frame; })) break;
+                    screenLayout_ = std::move(*scaled);
+                    updated = screenLayout_.peerOffset();
+                } else {
+                    const auto before = screenLayout_.peerOffset();
+                    updated = screenLayout_.commitMovePeer(command.dx, command.dy);
+                    if (updated == before) break;
+                }
             }
             if (updated) {
+                if (layoutHistoryPeer_ != config_.peer) layoutUndo_.clear();
+                layoutHistoryPeer_ = config_.peer;
+                layoutRedo_.clear();
+                layoutUndo_.push_back(currentLayoutOffset());
+                if (layoutUndo_.size() > 30) layoutUndo_.pop_front();
                 config_.hasPeerLayoutOffset = true;
                 config_.peerLayoutOffsetX = updated->first;
                 config_.peerLayoutOffsetY = updated->second;
                 ++layoutRevision_;
-                saveConfig();
+                saveLayoutEdit();
                 syncEdgeMonitor();
             }
             break;
@@ -1027,6 +1407,9 @@ void Engine::handleCommand(const EngineCommand& command) {
             saveConfig();
             break;
         case EngineCommand::Kind::controlMac:
+            if (config_.freeHandoff && !controllerCapturing_ && !controllerRequesting_ &&
+                (!config_.peerIncludedInLayout || roleMachine_.peerReceiverPaused() || fileDragActive() ||
+                 !claimForCrossing())) break;
             toggleControlMac();
             break;
         case EngineCommand::Kind::capture: {
@@ -1109,8 +1492,7 @@ void Engine::handleCommand(const EngineCommand& command) {
         case EngineCommand::Kind::shelfSend: {
             if (!config_.fileShelfEnabled) break;
             const auto target = parsePeerKey(command.itemId);
-            if (!target || !shelfDirectIds_.empty() || transfer_.isActiveTransfer() ||
-                transfer_.snapshot().phase == FileTransferPhase::offered || transfer_.snapshot().phase == FileTransferPhase::waitingForPeer) {
+            if (!target || meshOffer_ || transferBusy()) {
                 shelf_.error("无法发送，请确认目标设备在线且当前传输已结束"); break;
             }
             if (*target != config_.peer) {
@@ -1127,7 +1509,15 @@ void Engine::handleCommand(const EngineCommand& command) {
             std::erase_if(transferHistory_, [&](const auto& record) { return record.id == command.itemId; });
             break;
         case EngineCommand::Kind::resendTransfer:
+        case EngineCommand::Kind::sendExplorerFiles:
         case EngineCommand::Kind::sendFile:
+            if (command.kind == EngineCommand::Kind::sendExplorerFiles) {
+                const auto target = parsePeerKey(command.itemId);
+                if (!target || command.itemIds.empty() || meshOffer_ || !selectTransferPeer(*target)) {
+                    appendLog("未发送文件，请确认目标设备在线、支持此操作且没有进行中的传输。", "WARN", "transfer");
+                    break;
+                }
+            }
             // The active device can change while the picker or the command queue is open.
             if (!command.itemId.empty() && (!config_.trusted || command.itemId != deviceIdFingerprint(config_.peer))) {
                 appendLog("发送目标已变化，已取消此次发送。请重新选择设备。", "WARN", "transfer");
@@ -1149,7 +1539,8 @@ void Engine::handleCommand(const EngineCommand& command) {
                         for (const auto& item : command.itemIds) paths->push_back(toPath(item));
                         sources = std::move(paths);
                     }
-                    if (transfer_.sendMany(*sources)) {
+                    const bool fromExplorer = command.kind == EngineCommand::Kind::sendExplorerFiles;
+                    if (transfer_.sendMany(*sources, false, {}, fromExplorer)) {
                         manualOffer_ = transfer_.snapshot().offerId;
                         manualRecipient_ = command.itemId;
                         manualSources_ = std::move(sources);
@@ -1172,6 +1563,7 @@ void Engine::handleCommand(const EngineCommand& command) {
             }
             break;
         case EngineCommand::Kind::acceptToDownloads:
+            if (resolveMeshOffer(command.offerId, true)) break;
             if (supportsTransfer() && transfer_.snapshot().offerId == command.offerId) {
                 transfer_.acceptToDownloads(platform_.downloadsDirectory());
                 if (mainLink_ && !mainLink_->failed) pumpWrites(*mainLink_);
@@ -1184,7 +1576,8 @@ void Engine::handleCommand(const EngineCommand& command) {
             }
             break;
         case EngineCommand::Kind::declineFile:
-            if (supportsTransfer()) {
+            if (resolveMeshOffer(command.offerId, false)) break;
+            if (supportsTransfer() && (command.offerId == Uuid{} || command.offerId == transfer_.snapshot().offerId)) {
                 transfer_.decline();
                 if (mainLink_ && !mainLink_->failed) pumpWrites(*mainLink_);
             }
@@ -1363,6 +1756,30 @@ void Engine::handleCommand(const EngineCommand& command) {
         case EngineCommand::Kind::pairDiscovered:
             pairDiscovered(command.auxText);
             break;
+        case EngineCommand::Kind::setNewPairingPaused: {
+            if (config_.newPairingPaused == command.enabled) break;
+            config_.newPairingPaused = command.enabled;
+            saveConfig();
+            if (command.enabled) {
+                discovery_.cancelWakeup();
+                if (!pairCommitted_ && (pairingAsAcceptor_ || initialLink_ || pinnedLink_ ||
+                                         phase_ == EnginePhase::pairing)) {
+                    stopPairingWindow("new-pairing-paused");
+                }
+            } else {
+                // Replay at most one roster per still-authenticated connection.
+                for (const auto& rec : trustStore_.trustedPeersSorted()) {
+                    auto* link = findActiveLinkForPeer(rec.deviceId);
+                    if (!link || link->deferredNetworkMembership.empty()) continue;
+                    Bytes roster;
+                    roster.swap(link->deferredNetworkMembership);
+                    handleNetworkMembershipMessage(rec.deviceId, rec.name(), roster);
+                }
+            }
+            syncDiscoveryAdvertisements();
+            updateSnapshot();
+            break;
+        }
         case EngineCommand::Kind::startPairingWindow:
             beginAcceptingPairing(120000);
             break;
@@ -1381,6 +1798,7 @@ void Engine::handleCommand(const EngineCommand& command) {
             break;
         case EngineCommand::Kind::selectPeer: {
             if (auto target = parsePeerKey(command.itemId)) {
+                if (*target != config_.peer && transferBusy()) break;
                 switchPrimaryPeer(*target);
             }
             break;
@@ -1389,10 +1807,10 @@ void Engine::handleCommand(const EngineCommand& command) {
             auto target = parsePeerKey(command.itemId);
             if (!target && config_.trusted) target = config_.peer;
             if (!target || !trustStore_.findTrusted(*target)) break;
-            manuallyDisconnected_.erase(*target);
             if (!config_.trusted || *target != config_.peer) {
-                switchPrimaryPeer(*target);
+                if (transferBusy() || !switchPrimaryPeer(*target)) break;
             }
+            manuallyDisconnected_.erase(*target);
             if (!command.host.empty()) config_.host = command.host;
             if (command.port > 0) config_.mainPort = command.port;
             saveConfig();
@@ -1433,6 +1851,90 @@ void Engine::handleCommand(const EngineCommand& command) {
             }
             break;
         }
+        case EngineCommand::Kind::setPlaybackVolume: {
+            if (const auto peer = parsePeerKey(command.itemId); peer && trustStore_.findTrusted(*peer)) {
+                if (auto* link = findActiveLinkForPeer(*peer); link && link->systemAudioMode == audioPlay) {
+                    link->playbackVolume = std::clamp(command.playbackVolume, 0, 100);
+                    snapshotDirty_ = true;
+                }
+            }
+            break;
+        }
+        case EngineCommand::Kind::setSystemAudio: {
+            const auto peer = parsePeerKey(command.itemId);
+            if (!peer || !trustStore_.findTrusted(*peer)) break;
+            if (auto* link = findActiveLinkForPeer(*peer)) setSystemAudio(*link, command.systemAudioMode);
+            break;
+        }
+        case EngineCommand::Kind::setShareTrend: {
+            if (const auto peer = parsePeerKey(command.itemId); peer && trustStore_.findTrusted(*peer)) {
+                if (auto* link = findActiveLinkForPeer(*peer); link && link->trendAvailable) {
+                    link->shareTrend = command.enabled && !sessionLocked_;
+                    snapshotDirty_ = true;
+                }
+            }
+            break;
+        }
+        case EngineCommand::Kind::setScreenLink: {
+            const auto peer = parsePeerKey(command.itemId);
+            if (!peer || !trustStore_.findTrusted(*peer)) break;
+            if (command.enabled) screenLinkPeers_.insert(*peer);
+            else {
+                screenLinkPeers_.erase(*peer);
+                if (auto* link = findActiveLinkForPeer(*peer)) {
+                    link->screenRequest.reset();
+                    link->unlockReceipt.reset();
+                    link->waitingForUnlock = false;
+                    link->screenLinkStatus.clear();
+                }
+            }
+            snapshotDirty_ = true;
+            break;
+        }
+        case EngineCommand::Kind::requestScreenAction: {
+            const auto peer = parsePeerKey(command.itemId);
+            if (peer && !sessionLocked_) sendScreenAction(*peer, command.enabled);
+            break;
+        }
+        case EngineCommand::Kind::screenSessionChanged: {
+            if (sessionLocked_ == command.enabled) break;
+            sessionLocked_ = command.enabled;
+            if (sessionLocked_) {
+                {
+                    std::lock_guard lock(revealMutex_);
+                    downloadReveals_.clear();
+                }
+                endFileDrag(1);
+                stopControlMac(true, "session-locked");
+                if (lease_) revokeLease(3);
+                pointerLocked_ = false;
+                pointerPassUntil_ = 0;
+                lastEdgeKey_.clear();
+                for (const auto& rec : trustStore_.trustedPeersSorted()) {
+                    if (auto* link = findActiveLinkForPeer(rec.deviceId)) link->shareTrend = false;
+                }
+                snapshotDirty_ = true;
+            }
+            syncEdgeMonitor();
+            if (sessionLocked_) tickSystemAudio(nowMs());
+            else {
+                for (const auto& peer : screenLinkPeers_) {
+                    auto* link = findActiveLinkForPeer(peer);
+                    if (!link || !link->unlockReceipt) continue;
+                    const auto request = *link->unlockReceipt;
+                    link->unlockReceipt.reset();
+                    if (nowMs() >= link->unlockReceiptDeadline || !trustStore_.findTrusted(peer)) continue;
+                    try { sendControlOnLink(*link, screenActionFrame(link->inputBinding, ScreenAction::unlocked, request)); }
+                    catch (const std::exception&) { appendLog("解锁确认未送达", "WARN", "network"); }
+                }
+            }
+            if (sessionLocked_ ? nowMs() >= suppressScreenLockUntil_ : !suppressNextWake_) {
+                for (const auto& peer : screenLinkPeers_) sendScreenAction(peer, sessionLocked_);
+            }
+            suppressScreenLockUntil_ = 0;
+            suppressNextWake_ = false;
+            break;
+        }
         case EngineCommand::Kind::forgetPeer: {
             auto target = parsePeerKey(command.itemId);
             if (!target && config_.trusted) target = config_.peer;
@@ -1462,6 +1964,7 @@ void Engine::handleCommand(const EngineCommand& command) {
 }
 
 void Engine::beginPairing(const std::string& host, std::uint16_t port) {
+    if (config_.newPairingPaused) return;
     appendLog("发起配对", "INFO", "pairing");
     if (!identity_ || host.empty() || port == 0) {
         setPhase(EnginePhase::error, "配对地址或端口无效");
@@ -1520,7 +2023,7 @@ void Engine::beginPairing(const std::string& host, std::uint16_t port) {
 }
 
 void Engine::beginAcceptingPairing(std::uint64_t durationMs) {
-    if (!identity_) return;
+    if (!identity_ || config_.newPairingPaused) return;
     discovery_.cancelWakeup();
     closeLink(pinnedLink_, "restart pairing window");
     closeLink(initialLink_, "restart pairing window");
@@ -1649,7 +2152,7 @@ void Engine::rejectPairing(const std::string& contextHex) {
 }
 
 void Engine::pairDiscovered(const std::string& fingerprint) {
-    if (!identity_ || fingerprint.empty()) return;
+    if (!identity_ || config_.newPairingPaused || fingerprint.empty()) return;
     const DiscoveredDevice* target = nullptr;
     for (const auto& d : discoveredDevices_) {
         if (d.fingerprint == fingerprint &&
@@ -1742,10 +2245,10 @@ void Engine::startAcceptorMainAfterPairing() {
 void Engine::syncDiscoveryAdvertisements() {
     if (!discovery_.isRunning()) return;
     std::vector<LanAdvertisement> ads;
-    if (pairingAsAcceptor_ && pairingListener_.isOpen() && !initialLink_) {
+    if (!config_.newPairingPaused && pairingAsAcceptor_ && pairingListener_.isOpen() && !initialLink_) {
         ads.push_back(LanAdvertisement{DiscoveryPurpose::pairing, pairingListener_.port(),
                                        std::nullopt, localDeviceName_});
-    } else {
+    } else if (!config_.newPairingPaused) {
         ads.push_back(LanAdvertisement{DiscoveryPurpose::presence, 0,
                                        std::nullopt, localDeviceName_});
     }
@@ -1765,7 +2268,7 @@ void Engine::syncDiscoveryAdvertisements() {
 
 void Engine::pollListeners(std::uint64_t now) {
     if (!identity_) return;
-    if (pairingListener_.isOpen() && !initialLink_) {
+    if (!config_.newPairingPaused && pairingListener_.isOpen() && !initialLink_) {
         std::string err;
         auto tls = pairingListener_.pollAccept(*identity_, std::string(pairingAlpn),
                                                std::nullopt, &err, 3000);
@@ -1878,7 +2381,7 @@ void Engine::beginMain(const std::string& host, std::uint16_t port, const char* 
     hello.capabilities = localCapabilities;
     hello.required = capHeartbeat;
     hello.receiveMaximum = 2 * 1024 * 1024;
-    appendWindowsRdpPort(hello, platform_);
+    appendPlatformExtensions(hello, platform_);
     sendControl(encodeControlHello(hello));
     config_.host = host;
     config_.mainPort = port;
@@ -1912,6 +2415,7 @@ void Engine::disconnect(bool keepTrust) {
                   "INFO", "input");
         lease_.reset();
         held_.clear();
+        dragButton_ = false;
         motionGate_ = false;
     }
     roleMachine_.setPeerDisconnected();
@@ -1985,8 +2489,33 @@ void Engine::loadConfig() {
         return result;
     };
 
+    if (auto paused = root->find("newPairingPaused"); paused && paused->isBool())
+        config_.newPairingPaused = paused->asBool();
     if (auto enabled = root->find("fileShelfEnabled"); enabled && enabled->isBool())
         config_.fileShelfEnabled = enabled->asBool();
+    auto pointerNumber = [&](const char* key, int fallback, int hi) {
+        const auto* n = root->find(key);
+        if (!n || !n->isInteger() || n->asInt() < 0 || n->asInt() > hi) return fallback;
+        return static_cast<int>(n->asInt());
+    };
+    config_.pointer.resistance = pointerNumber("pointerResistance", 0, 2);
+    config_.pointer.corners = pointerNumber("pointerCorners", 0, 20);
+    config_.pointer.gain = std::max(25, pointerNumber("pointerGain", 100, 300));
+    const auto rate = pointerNumber("pointerPollLimit", 0, 500);
+    config_.pointer.pollLimit = rate == 125 || rate == 250 || rate == 500 ? rate : 0;
+    if (auto flags = root->find("pointerFullScreenGuard"); flags && flags->isBool()) config_.pointer.fullScreenGuard = flags->asBool();
+    if (auto flags = root->find("pointerShortcuts"); flags && flags->isBool()) config_.pointer.shortcuts = flags->asBool();
+    if (auto flags = root->find("pointerSwapModifiers"); flags && flags->isBool()) config_.pointer.swapModifiers = flags->asBool();
+    if (auto monitor = root->find("groupPauseEnabled"); monitor && monitor->isBool())
+        config_.groupPauseEnabled = monitor->asBool();
+    if (auto paused = root->find("inputEmergencyPaused"); paused && paused->isBool())
+        config_.inputEmergencyPaused = paused->asBool();
+    if (auto handoff = root->find("freeHandoff"); handoff && handoff->isBool())
+        config_.freeHandoff = handoff->asBool();
+    if (auto keyboard = root->find("shareLocalKeyboard"); keyboard && keyboard->isBool())
+        config_.shareLocalKeyboard = keyboard->asBool();
+    if (auto mouse = root->find("shareLocalMouse"); mouse && mouse->isBool())
+        config_.shareLocalMouse = mouse->asBool();
     if (auto lc = root->find("localControllerEnabled"); lc && lc->isBool())
         config_.localControllerEnabled = lc->asBool();
     if (auto lcm = root->find("localClaimedAtMs"); lcm && lcm->isNumber() && lcm->asInt() >= 0)
@@ -2019,18 +2548,26 @@ void Engine::loadConfig() {
                 rec.mainPort = static_cast<std::uint16_t>(p->asInt());
             if (auto cb = item.find("clipboardEnabled"); cb && cb->isBool())
                 rec.clipboardEnabled = cb->asBool();
+            if (auto send = item.find("clipboardSend"); send && send->isBool())
+                rec.clipboardSend = send->asBool();
+            if (auto receive = item.find("clipboardReceive"); receive && receive->isBool())
+                rec.clipboardReceive = receive->asBool();
             if (auto files = item.find("clipboardFilesEnabled"); files && files->isBool())
                 rec.clipboardFilesEnabled = files->asBool();
             if (auto in = item.find("inputAllowed"); in && in->isBool())
                 rec.inputAllowed = in->asBool();
             if (auto pi = item.find("peerIncludedInLayout"); pi && pi->isBool())
                 rec.peerIncludedInLayout = pi->asBool();
-            if (auto ho = item.find("hasPeerLayoutOffset"); ho && ho->isBool())
-                rec.hasPeerLayoutOffset = ho->asBool();
-            if (auto ox = item.find("peerLayoutOffsetX"); ox && ox->isNumber())
-                rec.peerLayoutOffsetX = ox->asDouble();
-            if (auto oy = item.find("peerLayoutOffsetY"); oy && oy->isNumber())
-                rec.peerLayoutOffsetY = oy->asDouble();
+            rec.layout = readPeerLayout(item);
+            if (auto scenes = item.find("otherLayouts"); scenes && scenes->isArray()) {
+                std::set<std::string> seen{rec.layout.scene};
+                for (const auto& entry : scenes->asArray()) {
+                    if (rec.otherLayouts.size() >= previousLayoutScenes) break;
+                    auto layout = readPeerLayout(entry);
+                    if (!layout.scene.empty() && seen.insert(layout.scene).second)
+                        rec.otherLayouts.push_back(std::move(layout));
+                }
+            }
             rec.cachedPeerDisplays = parseDisplays(item.find("cachedPeerDisplays"));
             trustStore_.loadEntry(std::move(rec));
         }
@@ -2064,12 +2601,7 @@ void Engine::loadConfig() {
                         rec.inputAllowed = in->asBool();
                     if (auto pi = root->find("peerIncludedInLayout"); pi && pi->isBool())
                         rec.peerIncludedInLayout = pi->asBool();
-                    if (auto ho = root->find("hasPeerLayoutOffset"); ho && ho->isBool())
-                        rec.hasPeerLayoutOffset = ho->asBool();
-                    if (auto ox = root->find("peerLayoutOffsetX"); ox && ox->isNumber())
-                        rec.peerLayoutOffsetX = ox->asDouble();
-                    if (auto oy = root->find("peerLayoutOffsetY"); oy && oy->isNumber())
-                        rec.peerLayoutOffsetY = oy->asDouble();
+                    rec.layout = readPeerLayout(*root);
                     rec.cachedPeerDisplays = parseDisplays(root->find("cachedPeerDisplays"));
                     trustStore_.loadEntry(std::move(rec));
                 }
@@ -2124,6 +2656,7 @@ void Engine::saveConfig() {
 
         Json::Object root;
         root["schema"] = Json(1);
+        root["newPairingPaused"] = Json(config_.newPairingPaused);
         root["fileShelfEnabled"] = Json(config_.fileShelfEnabled);
         root["trusted"] = Json(config_.trusted);
         root["device"] = encodeDeviceId(config_.peer);
@@ -2133,8 +2666,20 @@ void Engine::saveConfig() {
         root["mainPort"] = Json(static_cast<std::int64_t>(config_.mainPort));
         root["clipboardEnabled"] = Json(config_.clipboardEnabled);
         root["inputAllowed"] = Json(config_.inputAllowed);
+        root["groupPauseEnabled"] = Json(config_.groupPauseEnabled);
+        root["inputEmergencyPaused"] = Json(config_.inputEmergencyPaused);
+        root["freeHandoff"] = Json(config_.freeHandoff);
+        root["shareLocalKeyboard"] = Json(config_.shareLocalKeyboard);
+        root["shareLocalMouse"] = Json(config_.shareLocalMouse);
         root["localControllerEnabled"] = Json(config_.localControllerEnabled);
         root["localClaimedAtMs"] = Json(static_cast<std::int64_t>(config_.localClaimedAtMs));
+        root["pointerResistance"] = Json(config_.pointer.resistance);
+        root["pointerCorners"] = Json(config_.pointer.corners);
+        root["pointerGain"] = Json(config_.pointer.gain);
+        root["pointerPollLimit"] = Json(config_.pointer.pollLimit);
+        root["pointerFullScreenGuard"] = Json(config_.pointer.fullScreenGuard);
+        root["pointerShortcuts"] = Json(config_.pointer.shortcuts);
+        root["pointerSwapModifiers"] = Json(config_.pointer.swapModifiers);
         root["screenCrossingEnabled"] = Json(config_.screenCrossingEnabled);
         root["peerIncludedInLayout"] = Json(config_.peerIncludedInLayout);
         root["hasPeerLayoutOffset"] = Json(config_.hasPeerLayoutOffset);
@@ -2146,6 +2691,9 @@ void Engine::saveConfig() {
         }
 
         Json::Array peersArr;
+        // Leave headroom for pairing data in the 8 MiB configuration document.
+        // The per-device revision and offset survive even if the cache is full.
+        std::size_t layoutBudget = 4 * 1024 * 1024;
         for (const auto& [_, rec] : trustStore_.peers()) {
             Json::Object obj;
             obj["device"] = encodeDeviceId(rec.deviceId);
@@ -2159,12 +2707,21 @@ void Engine::saveConfig() {
             obj["host"] = Json(rec.host);
             obj["mainPort"] = Json(static_cast<std::int64_t>(rec.mainPort));
             obj["clipboardEnabled"] = Json(rec.clipboardEnabled);
+            obj["clipboardSend"] = Json(rec.clipboardSend);
+            obj["clipboardReceive"] = Json(rec.clipboardReceive);
             obj["clipboardFilesEnabled"] = Json(rec.clipboardFilesEnabled);
             obj["inputAllowed"] = Json(rec.inputAllowed);
             obj["peerIncludedInLayout"] = Json(rec.peerIncludedInLayout);
-            obj["hasPeerLayoutOffset"] = Json(rec.hasPeerLayoutOffset);
-            obj["peerLayoutOffsetX"] = Json(rec.peerLayoutOffsetX);
-            obj["peerLayoutOffsetY"] = Json(rec.peerLayoutOffsetY);
+            writePeerLayout(obj, rec.layout, layoutBudget);
+            if (!rec.otherLayouts.empty()) {
+                Json::Array scenes;
+                for (const auto& layout : rec.otherLayouts) {
+                    Json::Object entry;
+                    writePeerLayout(entry, layout, layoutBudget);
+                    scenes.emplace_back(std::move(entry));
+                }
+                obj["otherLayouts"] = Json(std::move(scenes));
+            }
             obj["cachedPeerDisplays"] = encodeDisplays(rec.cachedPeerDisplays);
             peersArr.emplace_back(std::move(obj));
         }
@@ -2865,6 +3422,97 @@ bool Engine::supportsTransfer() const {
            (mainCapabilities_ & transferCapabilities) == transferCapabilities;
 }
 
+bool Engine::transferBusy() const {
+    return transfer_.isActiveTransfer() || transfer_.phase() == FileTransferPhase::offered ||
+           transfer_.phase() == FileTransferPhase::waitingForPeer || !shelfDirectIds_.empty();
+}
+
+bool Engine::selectTransferPeer(const DeviceId& peer) {
+    auto* link = findActiveLinkForPeer(peer);
+    if (!link || !link->transferAvailable ||
+        !trustStore_.findTrusted(peer) || sessionLocked_ || transferBusy()) return false;
+    if (link != mainLink_.get()) {
+        // The transfer engine owns a single active stream. Only an explicit
+        // local action may promote a connected peer, never an incoming packet.
+        if (controllerCapturing_ || controllerRequesting_ || lease_ || fileDragActive() || remoteViewerActive_ ||
+            clipboardFiles_.isActiveTransfer() || shelf_.hasActiveTransfers()) return false;
+#ifdef _WIN32
+        if (remoteHost_ && remoteHost_->active()) return false;
+#endif
+        if (!switchPrimaryPeer(peer)) return false;
+    }
+    return config_.trusted && config_.peer == peer && mainLink_.get() == link && supportsTransfer();
+}
+
+FileTransferSnapshot Engine::displayedTransfer() const {
+    return meshOffer_ && !transferBusy() ? meshOffer_->offer.display : transfer_.snapshot();
+}
+
+void Engine::receiveMeshOffer(MeshPeerSession& session, Link& link, Bytes payload) {
+    if (!session.active || !link.transferAvailable || link.failed || session.link.get() != &link) return;
+    if (meshOffer_ && meshOffer_->peer == session.peerId && meshOffer_->binding == session.binding &&
+        meshOffer_->offer.withdraw == payload) {
+        meshOffer_.reset();
+        snapshotDirty_ = true;
+        return;
+    }
+    const auto* sender = trustStore_.findTrusted(session.peerId);
+    if (!sender) return;
+    try {
+        auto offer = FileTransfer::inspectOffer(std::move(payload), link.revealNegotiated);
+        if (!offer) return;
+        if (meshOffer_ && meshOffer_->peer == session.peerId && meshOffer_->binding == session.binding &&
+            meshOffer_->offer.withdraw == offer->withdraw) return;
+        if (meshOffer_ || transferBusy()) {
+            sendControlOnLink(link, encodeControlTransfer(session.binding, offer->decline));
+            return;
+        }
+        // Use a local confirmation id, so two peers cannot compete for the
+        // same accept button by supplying the same wire transfer id.
+        offer->display.offerId = randomUuid();
+        offer->display.senderName = sender->name();
+        meshOffer_ = MeshOffer{session.peerId, session.binding, std::move(*offer), nowMs() + 300000};
+        snapshotDirty_ = true;
+    } catch (const std::exception&) {
+        appendLog("忽略无效的网内文件请求", "WARN", "transfer");
+    }
+}
+
+Engine::Link* Engine::pendingOfferLink() {
+    if (!meshOffer_ || nowMs() >= meshOffer_->expires || !trustStore_.findTrusted(meshOffer_->peer)) return nullptr;
+    auto* link = findActiveLinkForPeer(meshOffer_->peer);
+    if (!link || (link == mainLink_.get() ? mainBinding_ : meshSessions_.at(meshOffer_->peer).binding) != meshOffer_->binding)
+        return nullptr;
+    return link;
+}
+
+bool Engine::resolveMeshOffer(const Uuid& offerId, bool accept) {
+    if (!meshOffer_ || meshOffer_->offer.display.offerId != offerId) return false;
+    auto& pending = *meshOffer_;
+    auto* link = pendingOfferLink();
+    snapshotDirty_ = true;
+    if (!link) {
+        meshOffer_.reset();
+        return true;
+    }
+    if (!accept) {
+        try { sendControlOnLink(*link, encodeControlTransfer(pending.binding, pending.offer.decline)); }
+        catch (const std::exception&) {}
+    } else {
+        if (!selectTransferPeer(pending.peer)) {
+            pending.offer.display.error = "请先结束键鼠控制、远程窗口和其他传输，再接收文件。";
+            return true;
+        }
+        if (mainBinding_ == pending.binding) {
+            transfer_.onControl(std::move(pending.offer.payload));
+            transfer_.acceptToDownloads(platform_.downloadsDirectory());
+            if (mainLink_ && !mainLink_->failed) pumpWrites(*mainLink_);
+        }
+    }
+    meshOffer_.reset();
+    return true;
+}
+
 bool Engine::supportsRemoteView() const {
     return mainActive_ && mainLink_ && !mainLink_->failed && (mainCapabilities_ & capRemoteView);
 }
@@ -2893,6 +3541,8 @@ void Engine::closeMainFeatures() {
     if (!shelfDirectIds_.empty()) shelf_.error("连接已断开，未发送的文件仍在暂存区");
     shelfDirectIds_.clear(); shelfDirectOffer_.reset();
     transfer_.disconnect();
+    endFileDrag(1, false);
+    dragFiles_.disconnect();
     clipboardFiles_.disconnect();
     cancelClipboardFiles();
     peerClipboardFiles_ = false;
@@ -2925,6 +3575,7 @@ void Engine::resetBulk(bool notifyTransfer) {
     if (had && notifyTransfer) {
         shelf_.onBulkClosed();
         transfer_.onBulkClosed();
+        dragFiles_.onBulkClosed();
         clipboardFiles_.onBulkClosed();
         if (incomingClip_ && incomingClip_->bulk) {
             incomingClip_->requested = 0;
@@ -3141,7 +3792,8 @@ bool Engine::pollBulk(std::uint64_t now) {
                         receiveClipboardBulk(std::span<const std::uint8_t>(&*(start + 1), length - 1));
                     } else if (length >= 9 && std::memcmp(&*(start + 1), "DF2FILE1", 8) == 0) {
                         Bytes payload(start + 1, start + length);
-                        if (clipboardFiles_.ownsBulk(payload)) clipboardFiles_.onBulk(payload);
+                        if (dragFiles_.ownsBulk(payload)) dragFiles_.onBulk(payload);
+                        else if (clipboardFiles_.ownsBulk(payload)) clipboardFiles_.onBulk(payload);
                         else if (!shelf_.onBulk(payload)) transfer_.onBulk(payload);
                     }
                 } else {
@@ -3156,6 +3808,7 @@ bool Engine::pollBulk(std::uint64_t now) {
         if (bulk.active) pumpClipboardBulk();
         if (becameActive || wrote) {
             // 握手完成立即拉取，发送队列腾出空间继续泵出分块，不必等 20 ms 的 tick。
+            dragFiles_.onBulkWritable();
             clipboardFiles_.onBulkWritable();
             transfer_.onBulkWritable(); shelf_.onBulkWritable();
         }
@@ -3467,17 +4120,32 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
             return;
         }
         const auto& hello = *envelope.hello;
+#ifdef _WIN32
+        link.systemAudioAvailable = (hello.capabilities & capInput) && hello.receiveMaximum >= 1946 &&
+            std::find(hello.extensions.begin(), hello.extensions.end(), systemAudioHello) != hello.extensions.end();
+#endif
+        link.trendAvailable = (hello.capabilities & capInput) &&
+            std::find(hello.extensions.begin(), hello.extensions.end(), trendHello) != hello.extensions.end();
+        const auto capabilities = negotiatedCapabilities(hello);
+        link.fileDragNegotiated = supportsFileDrag(hello);
+        link.negotiateTransfer(hello, capabilities);
+        link.layoutPreviewAvailable =
+            std::find(hello.extensions.begin(), hello.extensions.end(), layoutPreviewHello) != hello.extensions.end();
+        link.groupPauseAvailable = (hello.capabilities & capInput) && (hello.capabilities & capInputEnvironment) &&
+            std::find(hello.extensions.begin(), hello.extensions.end(), groupPauseHello) != hello.extensions.end();
+        link.screenLinkAvailable = (hello.capabilities & capInput) &&
+            std::find(hello.extensions.begin(), hello.extensions.end(), screenLinkHello) != hello.extensions.end();
         if (link.mux.isInitiator()) {
             if (hello.initiator || hello.device != config_.peer || hello.version != 2 ||
                 hello.binding != mainBinding_ || (hello.required & ~hello.capabilities) != 0 ||
-                (hello.required & capHeartbeat) == 0 || (hello.required & ~localCapabilities) != 0) {
+                (hello.required & capHeartbeat) == 0 || (hello.required & ~capabilities) != 0) {
                 appendLog("主会话握手不匹配", "WARN", "network");
                 link.failed = true;
                 onLinkFailure(link);
                 return;
             }
             mainHelloReceived_ = true;
-            mainCapabilities_ = localCapabilities & hello.capabilities;
+            mainCapabilities_ = capabilities;
             mainPeerReceiveMaximum_ = hello.receiveMaximum;
             if (!mainReadySent_) {
                 sendControl(encodeControlReady(mainBinding_, true));
@@ -3486,7 +4154,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
         } else {
             if (!hello.initiator || hello.device != config_.peer || hello.version != 2 ||
                 (hello.required & ~hello.capabilities) != 0 ||
-                (hello.required & capHeartbeat) == 0 || (hello.required & ~localCapabilities) != 0) {
+                (hello.required & capHeartbeat) == 0 || (hello.required & ~capabilities) != 0) {
                 appendLog("入站主会话握手不匹配", "WARN", "network");
                 link.failed = true;
                 onLinkFailure(link);
@@ -3494,7 +4162,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
             }
             mainBinding_ = hello.binding;
             mainHelloReceived_ = true;
-            mainCapabilities_ = localCapabilities & hello.capabilities;
+            mainCapabilities_ = capabilities;
             mainPeerReceiveMaximum_ = hello.receiveMaximum;
             ControlHello reply;
             reply.device = identity_->deviceId;
@@ -3504,7 +4172,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
             reply.capabilities = localCapabilities;
             reply.required = capHeartbeat;
             reply.receiveMaximum = 2 * 1024 * 1024;
-            appendWindowsRdpPort(reply, platform_);
+            appendPlatformExtensions(reply, platform_);
             sendControl(encodeControlHello(reply));
             if (!mainReadySent_) {
                 sendControl(encodeControlReady(mainBinding_, true));
@@ -3542,6 +4210,7 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
             if (pendingHeartbeat_ != 0 && envelope.nonce == pendingHeartbeat_) {
                 pingRttMs_ = static_cast<std::int64_t>(nowMs() - pendingHeartbeatAt_);
                 ++pingSamples_;
+                recordTrend(link, pingRttMs_, false);
                 pendingHeartbeat_ = 0;
             }
             break;
@@ -3576,8 +4245,15 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
             break;
         case 9:
             if (supportsTransfer()) {
+                if (meshOffer_ && config_.peer == meshOffer_->peer && mainBinding_ == meshOffer_->binding &&
+                    meshOffer_->offer.withdraw == envelope.payload) {
+                    meshOffer_.reset();
+                    snapshotDirty_ = true;
+                    break;
+                }
                 syncShelfParticipation();
-                if (!handleClipboardFiles(envelope.payload) && !shelf_.onControl(envelope.payload))
+                if (!handleFileDrag(envelope.payload) && !handleClipboardFiles(envelope.payload) &&
+                    !shelf_.onControl(envelope.payload))
                     transfer_.onControl(std::move(envelope.payload));
             }
             break;
@@ -3590,9 +4266,24 @@ void Engine::handleControlBody(Link& link, const Bytes& body) {
                 config_.peer, config_.peerName.empty() ? "Mac" : config_.peerName, envelope.payload);
             break;
         }
+        case systemAudioTag:
+            if (mainActive_) receiveSystemAudio(link, envelope);
+            break;
+        case trendTag:
+            if (mainActive_ && link.trendAvailable && envelope.binding == link.inputBinding && envelope.payload.size() == 2) {
+                recordTrend(link, envelope.payload[0] | (envelope.payload[1] << 8), true);
+            }
+            break;
+        case groupPauseTag:
+            if (mainActive_ && link.groupPauseAvailable && envelope.binding == link.inputBinding &&
+                envelope.payload.size() == 1 && envelope.payload.front() == 1) pauseInputGroup(&link);
+            break;
+        case screenActionTag:
+            if (mainActive_) receiveScreenAction(link, envelope);
+            break;
         case 17: {
             if (!mainActive_ || (mainCapabilities_ & capClipboardCollections) == 0 ||
-                !config_.clipboardEnabled) {
+                !canSyncCollections(config_.peer)) {
                 break;
             }
             handleCollectionSyncMessage(
@@ -3624,8 +4315,9 @@ void Engine::activateMain() {
         saveConfig();
     }
     if (supportsTransfer()) {
-        transfer_.connect(mainBinding_);
+        transfer_.connect(mainBinding_, mainLink_->revealNegotiated);
         clipboardFiles_.connect(mainBinding_);
+        dragFiles_.connect(mainBinding_);
         announceClipboardFiles();
     }
     setPhase(EnginePhase::active,
@@ -3676,7 +4368,7 @@ void Engine::activateMain() {
     pendingCrossEntry_.reset();
     broadcastNetworkMembership();
     primaryCollectionSync_.reset();
-    if (config_.clipboardEnabled && (mainCapabilities_ & capClipboardCollections) != 0 && mainLink_) {
+    if (canSyncCollections(config_.peer) && (mainCapabilities_ & capClipboardCollections) != 0 && mainLink_) {
         pollCollectionSyncPeer(*mainLink_, mainBinding_, mainPeerReceiveMaximum_,
                                primaryCollectionSync_, nowMs(), true);
     }
@@ -3724,6 +4416,7 @@ void Engine::announceTargets(Link& link) {
     }
     InputLeaseMessage message;
     message.kind = LeaseKind::targets;
+    if (link.localTopology) link.resetLayoutSession();
     message.generation = ++link.localTopology;
     message.displays = std::move(logicalDisplays);
     try {
@@ -3763,7 +4456,7 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
             const bool allowed = link.isMesh
                 ? roleMachine_.allowsMeshController(deviceIdFingerprint(link.peerId))
                 : roleMachine_.shouldAllowIncomingControl(mainActive_, (mainCapabilities_ & capInputEnvironment) != 0);
-            if (!allowed) {
+            if (sessionLocked_ || config_.inputEmergencyPaused || !allowed) {
                 InputLeaseMessage denied = message;
                 denied.kind = LeaseKind::denied;
                 denied.reason = 1;  // permissionDenied
@@ -3832,7 +4525,7 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
                 revokeLease(1);
                 return;
             }
-            if (!platform_.inputDesktopAvailable()) {
+            if (sessionLocked_ || !platform_.inputDesktopAvailable()) {
                 appendLog("被控桌面不可用，无法续租", "WARN", "input");
                 revokeLease(3);
                 return;
@@ -3851,6 +4544,7 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
             break;
         case LeaseKind::targets:
             if (message.generation > link.remoteTopology) {
+                if (link.remoteTopology) link.resetLayoutSession();
                 link.remoteTopology = message.generation;
                 link.remoteDisplays = message.displays;
                 if (link.isMesh) {
@@ -3874,7 +4568,7 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
             }
             break;
         case LeaseKind::grant:
-            if (controllerRequesting_ && message.requestId == controllerRequestId_)
+            if (mainLink_.get() == &link && !controllerCapturing_ && message.requestId == controllerRequestId_)
                 beginControllerGrant(message);
             break;
         case LeaseKind::denied:
@@ -3899,8 +4593,19 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
                 stopControlMac(false, "peer-revoked");
             }
             break;
+        case LeaseKind::layoutPreview:
+            // Bind each preview to the receiving screen topology. A new gesture
+            // can replace a released preview, but cannot interrupt a local drag.
+            if (&link == mainLink_.get() && canProjectLayout(true) && message.generation == link.localTopology &&
+                (!link.projection.localUntil || link.projection.lingering))
+                link.projection.inbound = message.payload;
+            break;
         case LeaseKind::layoutSync:
-            // Peer controller synced its 2D layout; keep local view alive without disconnecting.
+            // Keep at most one bounded update per authenticated primary session.
+            // The target list and current input operation can still be in flight.
+            if (&link == mainLink_.get() && canSyncLayout() && validLayoutRevision(message.generation) &&
+                (!link.pendingLayout || message.generation >= link.pendingLayout->generation))
+                link.pendingLayout = message;
             break;
         case LeaseKind::displayWallpaper: {
             if (message.displayId.empty()) break;
@@ -3935,6 +4640,10 @@ void Engine::handleLease(Link& link, const InputLeaseMessage& message) {
             sendLocalWallpapers();
             break;
         case LeaseKind::controllerPresence:
+            link.lastInputPresenceAt = nowMs();
+            if (!link.isMesh && link.sharedDeskSsid != message.ssid)
+                refreshWifiSsid(link.lastInputPresenceAt, true, true);
+            link.sharedDeskSsid = message.ssid;
             if (link.isMesh) {
                 const auto* record = trustStore_.findTrusted(link.peerId);
                 if (!record) return;
@@ -3987,6 +4696,11 @@ void Engine::handleInputBody(Link& link, Channel channel, const Bytes& body) {
 }
 
 void Engine::handleIncomingPacket(const InputPacket& packet) {
+    // A cancelled OLE operation must not leave a live stream of cursor moves
+    // or a trailing button-up aimed at the window underneath it.
+    if (dragButton_ && (!fileDrag_ || fileDrag_->job->done || platform_.leftButtonHeld()))
+        return revokeLease(10);
+
     auto settle = [&](const MotionSample& sample, InjectionBatch& batch, bool anchored = false) {
         // The final sample and absolute anchor describe one endpoint. Position
         // once before any pending scroll or button, even if motion was lost.
@@ -4070,6 +4784,21 @@ void Engine::handleIncomingPacket(const InputPacket& packet) {
     }
     switch (packet.reliableKind) {
         case ReliableKind::enter: {
+            // Both senders reserve a held left button at entry for a file drag.
+            // Reject an unmatched entry before its anchor or buffered motion
+            // reaches the desktop. Ordinary clicks arrive later as transitions.
+            const auto left = InputControl::mouseButton(0);
+            const bool carriesLeft = std::find(packet.held.begin(), packet.held.end(), left) != packet.held.end();
+            const bool dragEntry = carriesLeft && packet.held.size() == 1 && !motionGate_ &&
+                packet.controlSequence == 1 && packet.epoch == 1 &&
+                fileDrag_ && fileDrag_->role == FileDrag::Role::target && !fileDrag_->entered &&
+                nowMs() - fileDrag_->activity <= fileDragEntryTimeoutMs && mainLink_ && lease_ &&
+                lease_->peer == mainLink_->peerId && lease_->binding == mainBinding_ &&
+                fileDragAllowed() && !platform_.leftButtonHeld();
+            if (dragButton_ || (carriesLeft && !dragEntry)) {
+                appendLog("文件拖拽未就绪，已取消跨屏", "WARN", "input");
+                return revokeLease(10);
+            }
             controlSequence_ = packet.controlSequence;
             epoch_ = packet.epoch;
             motionGate_ = true;
@@ -4093,11 +4822,21 @@ void Engine::handleIncomingPacket(const InputPacket& packet) {
                                  ? InjectionEvent::Kind::keyDown
                                  : InjectionEvent::Kind::buttonDown;
                 event.control = control;
-                batch.events.push_back(event);
+                // OLE owns the button until release, so do not click through
+                // to a random window at the entry point.
+                if (!dragEntry) batch.events.push_back(event);
                 held_.insert(control);
             }
             flushFuture(batch);
             commit(batch);
+            if (dragEntry && lease_ && fileDrag_) {
+                dragButton_ = true;
+                fileDrag_->entered = true;
+                if (!platform_.startFileDrag(fileDrag_->job, false)) {
+                    endFileDrag(3);
+                    revokeLease(4);
+                }
+            }
             break;
         }
         case ReliableKind::transition: {
@@ -4129,7 +4868,12 @@ void Engine::handleIncomingPacket(const InputPacket& packet) {
                 default:
                     break;
             }
-            if (packet.semantic.kind == SemanticKind::trackpad) {
+            const bool dragControl = dragButton_ && semantic.control == InputControl::mouseButton(0);
+            const bool dragRelease = dragControl && packet.semantic.kind == SemanticKind::release;
+            if (dragControl) {
+                // OLE owns this button, including duplicate presses.
+                if (dragRelease) dragButton_ = false;
+            } else if (packet.semantic.kind == SemanticKind::trackpad) {
                 for (const auto& event : trackpadInjections(packet.semantic.trackpad, held_, trackpadZoom_))
                     batch.events.push_back(event);
             } else {
@@ -4143,6 +4887,11 @@ void Engine::handleIncomingPacket(const InputPacket& packet) {
             appliedDx_ = appliedDy_ = appliedScrollX_ = appliedScrollY_ = 0;
             flushFuture(batch);
             commit(batch);
+            if (dragRelease && fileDrag_ && fileDrag_->role == FileDrag::Role::target) {
+                fileDrag_->released = true;
+                fileDrag_->job->released = true;
+                platform_.wakeFileDrag();
+            }
             break;
         }
         case ReliableKind::snapshot:
@@ -4172,6 +4921,8 @@ void Engine::handleIncomingPacket(const InputPacket& packet) {
 
 void Engine::revokeLease(std::uint8_t reason) {
     if (!lease_) return;
+    if (fileDrag_ && fileDrag_->role == FileDrag::Role::target && !fileDrag_->released) endFileDrag(1);
+    dragButton_ = false;
     const auto owner = *lease_;
     const auto heldCount = held_.size();
     const auto buffered = futureMotion_.size();
@@ -4214,10 +4965,25 @@ ClipboardFingerprint Engine::fingerprintClipboard(const std::map<std::string, By
     return fingerprint;
 }
 
+bool Engine::canSendClipboard(const DeviceId& peer) const {
+    const auto* rec = trustStore_.findTrusted(peer);
+    return config_.clipboardEnabled && rec && rec->clipboardSend;
+}
+
+bool Engine::canReceiveClipboard(const DeviceId& peer) const {
+    const auto* rec = trustStore_.findTrusted(peer);
+    return config_.clipboardEnabled && rec && rec->clipboardReceive;
+}
+
+// The collection protocol exchanges and merges both peers' digests and entries.
+bool Engine::canSyncCollections(const DeviceId& peer) const {
+    return canSendClipboard(peer) && canReceiveClipboard(peer);
+}
+
 bool Engine::anyClipboardPeerReady() const {
-    if (mainActive_ && mainLink_ && (mainCapabilities_ & capClipboard) != 0) return true;
+    if (mainActive_ && mainLink_ && (mainCapabilities_ & capClipboard) != 0 && canSendClipboard(config_.peer)) return true;
     for (const auto& [_, s] : meshSessions_) {
-        if (s.active && s.link && (s.capabilities & capClipboard) != 0) return true;
+        if (s.active && s.link && (s.capabilities & capClipboard) != 0 && canSendClipboard(s.peerId)) return true;
     }
     return false;
 }
@@ -4244,7 +5010,7 @@ void Engine::cancelClipboardFiles() {
 }
 
 void Engine::announceClipboardFiles() {
-    const bool enabled = config_.clipboardEnabled && config_.clipboardFilesEnabled;
+    const bool enabled = config_.clipboardFilesEnabled && (canSendClipboard(config_.peer) || canReceiveClipboard(config_.peer));
     if (!enabled) cancelClipboardFiles();
     if (!transferLinkNegotiated() || !(mainCapabilities_ & capClipboardFiles) || !(mainCapabilities_ & capClipboard)) return;
     Bytes announcement;
@@ -4253,6 +5019,180 @@ void Engine::announceClipboardFiles() {
     announcement.push_back(enabled ? 1 : 0);
     try { transferCallbacks_.sendControl(announcement); }
     catch (const std::exception&) { appendLog("无法发送文件剪贴板状态", "WARN", "clipboard"); }
+}
+
+bool Engine::fileDragAllowed() const {
+    return !sessionLocked_ && !config_.inputEmergencyPaused && transferLinkNegotiated() && mainLink_ && mainLink_->fileDragNegotiated &&
+           (mainCapabilities_ & capInput) && roleMachine_.peerIsSameDesk() &&
+           roleMachine_.peerLocality() != PeerLinkLocality::remoteTunnel;
+}
+
+FileTransferCallbacks Engine::dragCallbacks() {
+    auto callbacks = transferCallbacks_;
+    callbacks.sendControl = [this](const Bytes& payload) {
+        if (payload.size() <= 9 || payload[8] != 1) return transferCallbacks_.sendControl(payload);
+        if (!fileDrag_ || fileDrag_->role != FileDrag::Role::source || !fileDrag_->entered) return false;
+        auto offer = payload;
+        offer[8] = 13;
+        offer.insert(offer.begin() + 9, fileDrag_->id.begin(), fileDrag_->id.end());
+        return transferCallbacks_.sendControl(offer);
+    };
+    return callbacks;
+}
+
+void Engine::sendDragEnd(const Uuid& id, std::uint8_t reason) {
+    Bytes packet;
+    append(packet, std::string_view{"DF2XFER1"});
+    packet.push_back(14);
+    append(packet, id);
+    packet.push_back(reason);
+    transferCallbacks_.sendControl(packet);
+}
+
+void Engine::endFileDrag(std::uint8_t reason, bool notify) {
+    if (!fileDrag_) return;
+    auto drag = std::move(*fileDrag_);
+    fileDrag_.reset();
+    if (!drag.job->done) {
+        drag.job->cancelled = true;
+        if (drag.entered && drag.role == FileDrag::Role::target) platform_.wakeFileDrag();
+    }
+    if (drag.role == FileDrag::Role::probe) return;
+    if (notify && supportsTransfer()) sendDragEnd(drag.id, reason);
+    dragFiles_.cancel();
+    if (!drag.stage.empty() && reason != 2) {
+        std::error_code ignored;
+        std::filesystem::remove_all(drag.stage, ignored);
+    }
+    if (drag.role == FileDrag::Role::source && !drag.entered && controllerRequesting_)
+        stopControlMac(false, "drag-cancelled");
+}
+
+bool Engine::handleFileDrag(const Bytes& payload) {
+    if (payload.size() < 9 || std::memcmp(payload.data(), "DF2XFER1", 8)) return false;
+    const auto tag = payload[8];
+    if (tag == 2 || tag == 3) {
+        const auto id = dragFiles_.snapshot().offerId;
+        if (!fileDrag_ || payload.size() < 25 || id == Uuid{} ||
+            !std::equal(id.begin(), id.end(), payload.begin() + 9)) return false;
+        dragFiles_.onControl(payload);
+        return true;
+    }
+    if (tag < 12 || tag > 14) return false;
+    if (!fileDragAllowed() || payload.size() < 26) return true;
+    Reader reader(std::span<const std::uint8_t>(payload).subspan(9));
+    const auto id = reader.uuid();
+    if (tag == 12) {
+        if (fileDragActive() || lease_ || controllerCapturing_ || controllerRequesting_ ||
+            !roleMachine_.shouldAllowIncomingControl(mainActive_, (mainCapabilities_ & capInputEnvironment) != 0)) {
+            sendDragEnd(id, 1);
+            return true;
+        }
+        try {
+            FileDrag drag;
+            drag.role = FileDrag::Role::target;
+            drag.id = id;
+            drag.activity = nowMs();
+            const auto count = reader.byte();
+            if (!count || count > 16) throw WireError("invalid drag count");
+            for (unsigned i = 0; i < count; ++i) {
+                const auto kind = reader.byte();
+                reader.u64(); // Advisory size. Only the authenticated manifest is authoritative.
+                const auto name = reader.text(reader.byte());
+                if (kind > 1 || name.empty() || !drag.roots.emplace(name, kind != 0).second)
+                    throw WireError("invalid drag item");
+            }
+            reader.end();
+            fileDrag_ = std::move(drag);
+        } catch (const WireError&) { sendDragEnd(id, 3); }
+    } else if (fileDrag_ && fileDrag_->id == id) {
+        if (tag == 14) {
+            if (reader.remaining() == 1) endFileDrag(1, false);
+        } else if (fileDrag_->role == FileDrag::Role::target && !fileDrag_->offered) {
+            // A manifest may race the lease grant. Keep it inert until the
+            // authenticated Enter for this main peer carries the held button.
+            auto offer = payload;
+            offer.erase(offer.begin() + 9, offer.begin() + 25);
+            offer[8] = 1;
+            dragFiles_.onControl(std::move(offer), false, &fileDrag_->roots);
+            if (dragFiles_.phase() != FileTransferPhase::offered) endFileDrag(3);
+            else fileDrag_->offered = true;
+        }
+    }
+    return true;
+}
+
+void Engine::tickFileDrag(std::uint64_t now) {
+    if (!fileDrag_) return;
+    auto& drag = *fileDrag_;
+    auto& job = *drag.job;
+    if (!fileDragAllowed()) return endFileDrag(1);
+    if (drag.role == FileDrag::Role::probe) {
+        if (now - drag.activity > 600 || !config_.shareLocalMouse || !screenCrossingEnabled_ || !config_.peerIncludedInLayout ||
+            controllerRequesting_ || controllerCapturing_ || lease_ || !platform_.leftButtonHeld() ||
+            roleMachine_.peerReceiverPaused()) return endFileDrag(1);
+        if (!job.done) return;
+        // A window move or text selection must never take the desk away from a peer.
+        if (job.paths.empty() || job.summary.empty() || !claimForCrossing() || !fileDrag_) return endFileDrag(1);
+        drag.id = randomUuid();
+        Bytes begin;
+        append(begin, std::string_view{"DF2XFER1"});
+        begin.push_back(12);
+        append(begin, drag.id);
+        append(begin, job.summary);
+        if (!transferCallbacks_.sendControl(begin)) return endFileDrag(3);
+        drag.role = FileDrag::Role::source;
+        startControlMac(drag.edge.targetDisplayId, std::make_pair(drag.edge.entryX, drag.edge.entryY));
+        if (!controllerRequesting_) endFileDrag(1);
+        return;
+    }
+    if (!drag.entered) {
+        if (now - drag.activity > fileDragEntryTimeoutMs ||
+            (drag.role == FileDrag::Role::source && (!controllerRequesting_ || !platform_.leftButtonHeld())))
+            endFileDrag(1);
+        return;
+    }
+    if (drag.role == FileDrag::Role::target && drag.offered && drag.stage.empty()) {
+        try {
+            const auto cache = toPath(directory_) / "FileDrags";
+            std::filesystem::create_directories(cache);
+            // Shell applications can read paths asynchronously after returning
+            // from Drop. Keep successful copies briefly, separate from the shelf.
+            const auto expired = std::filesystem::file_time_type::clock::now() - std::chrono::hours(24);
+            for (const auto& entry : std::filesystem::directory_iterator(cache)) {
+                if (!entry.is_symlink() && entry.is_directory() && parseUuid(pathUtf8(entry.path().filename())) &&
+                    entry.last_write_time() < expired) {
+                    std::error_code ignored;
+                    std::filesystem::remove_all(entry.path(), ignored);
+                }
+            }
+            const auto directory = cache / uuidString(randomUuid());
+            if (!std::filesystem::create_directory(directory)) return endFileDrag(3);
+            drag.stage = directory;
+            if (!dragFiles_.acceptToDownloads(directory)) return endFileDrag(3);
+        } catch (const std::exception&) { return endFileDrag(3); }
+    }
+    dragFiles_.tick(now);
+    const auto state = dragFiles_.snapshot();
+    if (state.phase == FileTransferPhase::failed || state.phase == FileTransferPhase::declined) {
+        if (drag.offered || drag.role == FileDrag::Role::source) return endFileDrag(3);
+    }
+    if (state.transferredBytes != drag.progress) {
+        drag.progress = state.transferredBytes;
+        drag.activity = now;
+    }
+    if (now - drag.activity > 60000) return endFileDrag(4);
+    if (drag.role != FileDrag::Role::target) return;
+    if (!drag.stage.empty() && state.phase == FileTransferPhase::completed && !job.ready) {
+        try {
+            for (const auto& item : std::filesystem::directory_iterator(drag.stage))
+                job.paths.push_back(item.path());
+            if (job.paths.size() != drag.roots.size()) return endFileDrag(3);
+            job.ready = true;
+            platform_.wakeFileDrag();
+        } catch (const std::exception&) { return endFileDrag(3); }
+    }
+    if (job.done) endFileDrag(job.dropped && job.ready ? 2 : 1);
 }
 
 bool Engine::handleClipboardFiles(const Bytes& payload) {
@@ -4271,7 +5211,7 @@ bool Engine::handleClipboardFiles(const Bytes& payload) {
         return true;
     }
     if (tag != 4) return false;
-    if (!clipboardFilesAllowed()) return true;
+    if (!clipboardFilesAllowed() || !canReceiveClipboard(config_.peer)) return true;
     // Do not let a previous, unrequested copy block the other direction for five minutes.
     if (clipboardFiles_.snapshot().phase == FileTransferPhase::waitingForPeer) cancelClipboardFiles();
     // Reuse the transfer manifest validator, never publish remote paths directly.
@@ -4327,7 +5267,7 @@ void Engine::tickClipboardFiles(std::uint64_t now) {
     if (state.phase == FileTransferPhase::receiving) return;
     auto directory = std::move(clipboardFilesPending_);
     clipboardFilesPending_.clear();
-    if (clipboardFilesAllowed() && state.phase == FileTransferPhase::completed) {
+    if (clipboardFilesAllowed() && canReceiveClipboard(config_.peer) && state.phase == FileTransferPhase::completed) {
         std::vector<std::filesystem::path> roots;
         std::error_code error;
         for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error))
@@ -4367,7 +5307,7 @@ void Engine::clipboardTick(std::uint64_t now) {
             clipboardSerialSeen_ = serial;
             resetClipboardRetry();
         } else {
-            auto readResult = clipboardFilesAllowed() ? platform_.readClipboardWithFiles() : platform_.readClipboard();
+            auto readResult = clipboardFilesAllowed() && canSendClipboard(config_.peer) ? platform_.readClipboardWithFiles() : platform_.readClipboard();
             if (readResult.status == ClipboardReadStatus::openFailed) {
                 clipboardRetrySerial_ = serial;
                 ++clipboardRetryAttempts_;
@@ -4395,7 +5335,7 @@ void Engine::clipboardTick(std::uint64_t now) {
                 clipboardSerialSeen_ = effectiveSerial;
                 resetClipboardRetry();
                 if (!readResult.snapshot.files.empty()) {
-                    if (!readResult.snapshot.isOwnPublication && clipboardFilesAllowed()) {
+                    if (!readResult.snapshot.isOwnPublication && clipboardFilesAllowed() && canSendClipboard(config_.peer)) {
                         cancelClipboardFiles();
                         if (!clipboardFiles_.sendMany(readResult.snapshot.files, true))
                             clipboardNotice("无法共享复制的文件，请检查文件位置和大小");
@@ -4503,11 +5443,11 @@ void Engine::sendLocalClipboard(const std::map<std::string, Bytes>& formats,
         return;
     }
     const bool primaryReady =
-        mainActive_ && mainLink_ && (mainCapabilities_ & capClipboard) != 0 &&
+        mainActive_ && mainLink_ && (mainCapabilities_ & capClipboard) != 0 && canSendClipboard(config_.peer) &&
         (!concealed || (mainCapabilities_ & capClipboardConcealed) != 0);
     bool meshReady = false;
     for (const auto& [_, s] : meshSessions_) {
-        if (s.active && s.link && (s.capabilities & capClipboard) != 0 &&
+        if (s.active && s.link && (s.capabilities & capClipboard) != 0 && canSendClipboard(s.peerId) &&
             (!concealed || (s.capabilities & capClipboardConcealed) != 0)) {
             meshReady = true;
             break;
@@ -4641,7 +5581,7 @@ void Engine::receiveClipboardBulk(std::span<const std::uint8_t> payload) {
         const auto offset = reader.u64();
         reader.end();
         if (bulk_->blobQueue.size() >= 32) throw WireError("剪贴板分块队列已满");
-        if (!outgoingClip_ || outgoingClip_->offer.entryId != offer || !outgoingClip_->blobs.contains(blob) ||
+        if (!canSendClipboard(config_.peer) || !outgoingClip_ || outgoingClip_->offer.entryId != offer || !outgoingClip_->blobs.contains(blob) ||
             nowMs() >= outgoingClip_->deadline) {
             auto rejected = blobMessage(5, request);
             rejected.push_back(static_cast<std::uint8_t>(ClipboardStatus::unavailable));
@@ -4669,7 +5609,7 @@ void Engine::receiveClipboardBulk(std::span<const std::uint8_t> payload) {
         bulk_->reads.erase(request);
         return;
     }
-    if (!incomingClip_ || !incomingClip_->bulk || request != incomingClip_->requestId) return;
+    if (!canReceiveClipboard(config_.peer) || !incomingClip_ || !incomingClip_->bulk || request != incomingClip_->requestId) return;
     auto& job = *incomingClip_;
     if (kind == 5 || nowMs() >= job.deadline) {
         incomingClip_.reset();
@@ -4708,7 +5648,7 @@ void Engine::receiveClipboard(const ClipboardMessage& message) {
                 appendLog("剪贴板来源身份不匹配");
                 return;
             }
-            if (!config_.clipboardEnabled) {
+            if (!canReceiveClipboard(config_.peer)) {
                 ClipboardMessage receipt;
                 receipt.kind = ClipboardKind::receipt;
                 receipt.offerId = offer.entryId;
@@ -4757,7 +5697,7 @@ void Engine::receiveClipboard(const ClipboardMessage& message) {
             break;
         }
         case ClipboardKind::pull: {
-            if (!outgoingClip_ || message.offerId != outgoingClip_->offer.entryId) {
+            if (!canSendClipboard(config_.peer) || !outgoingClip_ || message.offerId != outgoingClip_->offer.entryId) {
                 ClipboardMessage unavailable;
                 unavailable.kind = ClipboardKind::unavailable;
                 unavailable.requestId = message.requestId;
@@ -4791,7 +5731,7 @@ void Engine::receiveClipboard(const ClipboardMessage& message) {
             break;
         }
         case ClipboardKind::chunk: {
-            if (!incomingClip_ || incomingClip_->bulk || message.requestId != incomingClip_->requestId) return;
+            if (!canReceiveClipboard(config_.peer) || !incomingClip_ || incomingClip_->bulk || message.requestId != incomingClip_->requestId) return;
             if (message.offset != incomingClip_->currentBytes.size()) {
                 appendLog("剪贴板分块偏移不连续");
                 incomingClip_.reset();
@@ -5018,6 +5958,12 @@ void Engine::recoverMainTransport() {
 }
 
 void Engine::tick(std::uint64_t now) {
+    if (meshOffer_ && !pendingOfferLink()) {
+        meshOffer_.reset();
+        snapshotDirty_ = true;
+    }
+    tickSystemAudio(now);
+    tickFileDrag(now);
     if (now >= nextLogPrune_ && !log_.empty()) {
         nextLogPrune_ = now + 60000;
         // UTC headers have fixed width, so even an idle client's in-memory
@@ -5127,7 +6073,7 @@ void Engine::tick(std::uint64_t now) {
             appendLog("Mac 键鼠租约已到期", "WARN", "input");
             stopControlMac(false, "lease-expired");
         } else {
-            if (now - controllerLastMotionAt_ >= 16) {
+            if (now - controllerLastMotionAt_ >= motionInterval()) {
                 controllerLastMotionAt_ = now;
                 sendControllerMotion();
             }
@@ -5159,6 +6105,8 @@ void Engine::tick(std::uint64_t now) {
     if (now - lastPresenceSent_ >= 2000) {
         broadcastControllerPresence(false);
     }
+    tickLayoutProjection(now);
+    syncLayout(now);
     if ((controllerCapturing_ || controllerRequesting_) &&
         roleMachine_.roleState(mainActive_, lease_.has_value()) !=
             InputRoleState::activeController) {
@@ -5177,6 +6125,7 @@ void Engine::toggleControlMac() {
 
 void Engine::startControlMac(const std::string& displayId,
                              std::optional<std::pair<double, double>> entryPoint) {
+    if (sessionLocked_ || config_.inputEmergencyPaused || (!config_.shareLocalMouse && (!config_.shareLocalKeyboard || entryPoint))) return;
     if (!mainActive_ || !mainLink_ || (mainCapabilities_ & capInput) == 0) {
         appendLog("主会话尚未支持键鼠输入", "WARN", "input");
         return;
@@ -5213,6 +6162,13 @@ void Engine::startControlMac(const std::string& displayId,
     request.displayId = target->id;
     request.topologyGeneration = peerTopology_;
     request.ttl = controllerTtl_;
+    // Entry is a wake hint, not an input grant. Keep the lease path independent.
+    if (entryPoint && !fileDragActive() && !sessionLocked_ &&
+        mainLink_->screenLinkAvailable && screenLinkPeers_.contains(config_.peer) &&
+        !mainLink_->screenRequest && nowMs() >= mainLink_->nextEntryWakeAt) {
+        mainLink_->nextEntryWakeAt = nowMs() + 8000;
+        sendScreenAction(config_.peer, false);
+    }
     sendLease(request);
     appendLog("请求控制 Mac 显示器 role=source topology=" + std::to_string(peerTopology_) +
               " crossing=" + std::to_string(entryPoint.has_value()) + " ttlMs=" +
@@ -5220,14 +6176,21 @@ void Engine::startControlMac(const std::string& displayId,
 }
 
 void Engine::beginControllerGrant(const InputLeaseMessage& grant) {
-    controllerRequesting_ = false;
-    if (grant.topologyGeneration != peerTopology_) {
-        pendingCrossEntry_.reset();
-        appendLog("Mac 的显示器布局已变化，请重新跨屏", "WARN", "input");
+    // Before Enter there is no input epoch for a Leave, even if capture has started.
+    const auto releaseGrant = [&] {
         InputLeaseMessage release;
         release.kind = LeaseKind::release;
         release.leaseId = grant.leaseId;
         sendLease(release);
+    };
+    if (!controllerRequesting_) return releaseGrant();  // cancelled while the grant was in flight
+    controllerRequesting_ = false;
+    const bool carrying = fileDrag_ && fileDrag_->role == FileDrag::Role::source;
+    const bool dragChanged = pendingCrossEntry_ && platform_.leftButtonHeld() != carrying;
+    if (grant.topologyGeneration != peerTopology_ || dragChanged) {
+        pendingCrossEntry_.reset();
+        appendLog(dragChanged ? "本机拖动状态已变化，已取消跨屏" : "Mac 的显示器布局已变化，请重新跨屏", "WARN", "input");
+        releaseGrant();
         syncEdgeMonitor();
         return;
     }
@@ -5238,6 +6201,7 @@ void Engine::beginControllerGrant(const InputLeaseMessage& grant) {
     if (display == peerTargets_.end()) {
         pendingCrossEntry_.reset();
         appendLog("Mac 授予了未知显示器的控制权", "WARN", "input");
+        releaseGrant();
         syncEdgeMonitor();
         return;
     }
@@ -5270,6 +6234,7 @@ void Engine::beginControllerGrant(const InputLeaseMessage& grant) {
     controllerLastSentScrollX_ = controllerLastSentScrollY_ = 0;
     controllerHeld_.clear();
     controllerLastMotionAt_ = nowMs();
+    platform_.setSharedDevices(config_.shareLocalKeyboard, config_.shareLocalMouse);
     if (!platform_.startCapture([this](const CaptureEvent& event) {
             EngineCommand command;
             command.kind = EngineCommand::Kind::capture;
@@ -5277,15 +6242,20 @@ void Engine::beginControllerGrant(const InputLeaseMessage& grant) {
             post(std::move(command));
         })) {
         appendLog("本机键鼠捕获不可用", "WARN", "input");
-        InputLeaseMessage release;
-        release.kind = LeaseKind::release;
-        release.leaseId = grant.leaseId;
-        sendLease(release);
+        releaseGrant();
         controllerLeaseId_ = Uuid{};
         syncEdgeMonitor();
         return;
     }
     controllerCapturing_ = true;
+    if (fileDrag_ && fileDrag_->role == FileDrag::Role::source && !fileDrag_->entered) {
+        if (!fileDragAllowed() || !platform_.cancelLocalFileDrag() || !dragFiles_.sendMany(fileDrag_->job->paths)) {
+            stopControlMac(false, "drag-cancelled");
+            releaseGrant();
+            return;
+        }
+        fileDrag_->entered = true;
+    }
     syncEdgeMonitor();
     sendControllerEnter();
     appendLog("已进入 Mac 屏幕（边缘移回或 Ctrl+Alt+Esc 返回本机） role=source ttlMs=" +
@@ -5310,6 +6280,10 @@ void Engine::sendControllerEnter() {
     packet.epoch = controllerEpoch_;
     packet.anchorX = controllerAnchorX_;
     packet.anchorY = controllerAnchorY_;
+    if (fileDrag_ && fileDrag_->role == FileDrag::Role::source && fileDrag_->entered && !fileDrag_->released) {
+        packet.held.push_back(InputControl::mouseButton(0));
+        controllerHeld_.insert(packet.held.front());
+    }
     sendInputPacket(packet);
 }
 
@@ -5382,7 +6356,12 @@ void Engine::sendControllerTransition(std::optional<SemanticInput> semantic, boo
 
 void Engine::stopControlMac(bool notifyPeer, const char* reason) {
     if (!controllerCapturing_ && !controllerRequesting_) return;
+    if (fileDrag_ && fileDrag_->role == FileDrag::Role::source && !fileDrag_->released) {
+        controllerRequesting_ = false;
+        endFileDrag(1);
+    }
     const bool wasCapturing = controllerCapturing_;
+    consumedKeys_.clear();
     const auto heldCount = controllerHeld_.size();
     if (wasCapturing && notifyPeer) sendControllerTransition(std::nullopt, true);
     controllerCapturing_ = false;
@@ -5403,8 +6382,100 @@ void Engine::stopControlMac(bool notifyPeer, const char* reason) {
               "INFO", "input");
 }
 
-void Engine::handleCapture(const CaptureEvent& event) {
+bool Engine::permitCrossing(const CrossingDecision& edge) {
+    if (edge.sourceDevice == edge.targetDevice) return true;
+    const auto now = nowMs();
+    if (now < pointerPassUntil_) return true;
+    if (pointerLocked_) return false;
+    if (config_.pointer.fullScreenGuard && !controllerCapturing_ && platform_.foregroundFullscreen()) return false;
+    const auto& opts = config_.pointer;
+    if (opts.corners && edge.cornerFraction < std::min(opts.corners / 100.0, edge.seamFraction * .35)) {
+        lastEdgeKey_.clear();
+        return false;
+    }
+    if (!opts.resistance) return true;
+    const auto key = edge.sourceDevice + "/" + edge.sourceDisplayId + "/" +
+        edge.targetDevice + "/" + edge.targetDisplayId + "/" + std::to_string(static_cast<int>(edge.sourceEdge));
+    if (lastEdgeKey_ != key || now - lastEdgeTime_ > 400) {
+        edgePressure_ = 0;
+    } else if (now - lastEdgeTime_ >= 85) {
+        lastEdgeKey_.clear();
+        return true;
+    }
+    lastEdgeKey_ = key;
+    lastEdgeTime_ = now;
+    edgePressure_ += std::min(8., edge.outward);
+    if (edgePressure_ < (opts.resistance == 1 ? 16 : 36)) return false;
+    lastEdgeKey_.clear();
+    return true;
+}
+
+void Engine::pointerAction(int action) {
+    if (sessionLocked_ || config_.inputEmergencyPaused || !config_.pointer.shortcuts || !screenCrossingEnabled_ || !mainActive_ ||
+        roleMachine_.roleState(mainActive_, lease_.has_value()) != InputRoleState::activeController) return;
+    if (action == 0) {
+        pointerLocked_ = !pointerLocked_;
+        pointerPassUntil_ = 0;
+    } else if (action == 1) {
+        pointerPassUntil_ = nowMs() + 5000;
+    } else if (!fileDragActive() && std::none_of(controllerHeld_.begin(), controllerHeld_.end(),
+                   [](const InputControl& c) { return !c.modifier(); })) {
+        if (action == 3 && !localDisplays_.empty()) {
+            pointerLocked_ = false;
+            boundaryCooldownUntil_ = nowMs() + 250;
+            stopControlMac(true, "home");
+            const auto& local = localDisplays_.front();
+            platform_.setCursorPosition(local.x + local.width / 2, local.y + local.height / 2);
+        } else if (action == 2 && config_.peerIncludedInLayout && !roleMachine_.peerReceiverPaused()) {
+            toggleControlMac();
+        } else if (action >= 4 && action <= 12) {
+            auto peers = trustStore_.trustedPeersSorted();
+            std::sort(peers.begin(), peers.end(), [](const auto& a, const auto& b) {
+                return deviceIdFingerprint(a.deviceId) < deviceIdFingerprint(b.deviceId);
+            });
+            const auto index = static_cast<std::size_t>(action - 4);
+            if (index >= peers.size()) return;
+            const auto& target = peers[index];
+            if (target.deviceId != config_.peer) {
+                auto* link = findActiveLinkForPeer(target.deviceId);
+                if (!link || !target.peerIncludedInLayout || link->remoteDisplays.empty() ||
+                    transferBusy() || clipboardFiles_.isActiveTransfer() ||
+                    remoteViewerActive_ || bulk_ || controllerRequesting_) return;
+#ifdef _WIN32
+                if (remoteHost_ && remoteHost_->active()) return;
+#endif
+                stopControlMac(true, "shortcut");
+                if (!switchPrimaryPeer(target.deviceId)) return;
+            }
+            if (config_.peerIncludedInLayout && !roleMachine_.peerReceiverPaused() &&
+                roleMachine_.roleState(mainActive_, lease_.has_value()) == InputRoleState::activeController) startControlMac();
+        }
+    }
+}
+
+void Engine::handleCapture(const CaptureEvent& raw) {
+    auto event = raw;
     if (!controllerCapturing_ || !mainLink_) return;
+    if (event.control.type == InputControl::Type::key && event.control.page == 7 &&
+        (event.kind == CaptureEvent::Kind::keyDown || event.kind == CaptureEvent::Kind::keyUp)) {
+        auto& usage = event.control.usage;
+        if (consumedKeys_.contains(usage)) {
+            if (event.kind == CaptureEvent::Kind::keyUp) consumedKeys_.erase(usage);
+            return;
+        }
+        auto held = [&](std::uint16_t u) {
+            return controllerHeld_.contains(InputControl::key(7, u)) || controllerHeld_.contains(InputControl::key(7, u + 4));
+        };
+        if (config_.pointer.shortcuts && event.kind == CaptureEvent::Kind::keyDown &&
+            (usage == 11 || usage == 15 || usage == 19 || (usage >= 30 && usage <= 39)) && held(225) && held(226) &&
+            held(config_.pointer.swapModifiers ? 227 : 224) && !controllerHeld_.contains(event.control)) {
+            consumedKeys_.insert(usage);
+            pointerAction(usage == 15 ? 0 : usage == 19 ? 1 : usage == 39 ? 2 : usage == 11 ? 3 : usage - 26);
+            return;
+        }
+        if (config_.pointer.swapModifiers && (usage == 224 || usage == 227 || usage == 228 || usage == 231))
+            usage ^= 3;
+    }
     if (event.kind == CaptureEvent::Kind::emergency) {
         boundaryCooldownUntil_ = nowMs() + 250;
         stopControlMac(true, "emergency");
@@ -5427,11 +6498,13 @@ void Engine::handleCapture(const CaptureEvent& event) {
             if (!event.control.valid()) return;
             if (!controllerHeld_.contains(event.control)) return;
             controllerHeld_.erase(event.control);
+            if (fileDrag_ && fileDrag_->role == FileDrag::Role::source && event.control == InputControl::mouseButton(0))
+                fileDrag_->released = true;
             sendControllerTransition(SemanticInput{SemanticKind::release, event.control, 0, 0}, false);
             break;
         }
         case CaptureEvent::Kind::move: {
-            const double scale = std::max(1.0, localDisplayScale_);
+            const double scale = std::max(1.0, localDisplayScale_) * 100.0 / config_.pointer.gain;
             const double dx = static_cast<double>(event.dx) / scale;
             const double dy = static_cast<double>(event.dy) / scale;
             const double prevX = controllerAnchorX_;
@@ -5447,7 +6520,7 @@ void Engine::handleCapture(const CaptureEvent& event) {
                                                      controllerDisplayId_, prevX, prevY, rawNextX,
                                                      rawNextY, false);
             }
-            if (cross.crossed) {
+            if (cross.crossed && ((fileDrag_ && !fileDrag_->released) || permitCrossing(cross))) {
                 if (cross.targetIsLocal) {
                     boundaryCooldownUntil_ = nowMs() + 100;
                     stopControlMac(true, "crossed-back");
@@ -5455,7 +6528,7 @@ void Engine::handleCapture(const CaptureEvent& event) {
                     syncEdgeMonitor();
                     return;
                 }
-                if (cross.targetDisplayId != controllerDisplayId_) {
+                if ((!fileDrag_ || fileDrag_->released) && cross.targetDisplayId != controllerDisplayId_) {
                     boundaryCooldownUntil_ = nowMs() + 100;
                     stopControlMac(true, "display-switch");
                     startControlMac(cross.targetDisplayId,
@@ -5475,7 +6548,7 @@ void Engine::handleCapture(const CaptureEvent& event) {
             controllerDx_ += controllerAnchorX_ - prevX;
             controllerDy_ += controllerAnchorY_ - prevY;
             controllerMotionDirty_ = true;
-            if (nowMs() - controllerLastMotionAt_ >= 16) {
+            if (nowMs() - controllerLastMotionAt_ >= motionInterval()) {
                 controllerLastMotionAt_ = nowMs();
                 sendControllerMotion();
             }
@@ -5494,13 +6567,45 @@ void Engine::handleCapture(const CaptureEvent& event) {
     }
 }
 
+bool Engine::acceptsFreeHandoff() const {
+    return !config_.inputEmergencyPaused && !sessionLocked_ && config_.freeHandoff && (config_.shareLocalKeyboard || config_.shareLocalMouse) && mainActive_ && mainLink_ && identity_ &&
+           (mainCapabilities_ & capInput) && (mainCapabilities_ & capInputEnvironment) &&
+           screenCrossingEnabled_ && config_.peerIncludedInLayout && !peerTargets_.empty() &&
+           !controllerCapturing_ && !controllerRequesting_ &&
+           roleMachine_.peerLocality() != PeerLinkLocality::remoteTunnel && roleMachine_.peerIsSameDesk() &&
+           !roleMachine_.receiverPausedByUser() && !roleMachine_.peerReceiverPaused() &&
+           roleMachine_.roleState(mainActive_, lease_.has_value()) != InputRoleState::activeController;
+}
+
+// Claim only after a physical seam crossing, a validated OLE drag or an explicit
+// keyboard switch. The normal lease request still authorizes all outgoing input.
+bool Engine::claimForCrossing() {
+    if (config_.freeHandoff && (sessionLocked_ || config_.inputEmergencyPaused ||
+        !roleMachine_.peerIsSameDesk() || roleMachine_.peerLocality() == PeerLinkLocality::remoteTunnel ||
+        roleMachine_.receiverPausedByUser() || roleMachine_.peerReceiverPaused())) return false;
+    if (roleMachine_.roleState(mainActive_, lease_.has_value()) == InputRoleState::activeController) return true;
+    if (!acceptsFreeHandoff() || !held_.empty()) return false;
+    handleCommand(EngineCommand{.kind = EngineCommand::Kind::takeOverController});
+    return roleMachine_.roleState(mainActive_, lease_.has_value()) == InputRoleState::activeController;
+}
+
 void Engine::handleEdgeSample(const EdgeSample& sample) {
-    if (!mainActive_ || !mainLink_ || !identity_ || !screenCrossingEnabled_ ||
-        !config_.peerIncludedInLayout || peerTargets_.empty() || controllerCapturing_ ||
-        controllerRequesting_ || lease_.has_value()) {
+    if (config_.inputEmergencyPaused || sessionLocked_) return;
+    if (sample.localActivation) {
+        if (!acceptsFreeHandoff() || !held_.empty() || fileDragActive() ||
+            !(sample.keyboardActivation ? config_.shareLocalKeyboard : config_.shareLocalMouse)) return;
+        // All role changes, including revocation, stay serialized on the engine
+        // thread. Do not retain or resend the click/key that selected this PC.
+        handleCommand(EngineCommand{.kind = EngineCommand::Kind::takeOverController});
         return;
     }
-    if (roleMachine_.roleState(mainActive_, false) != InputRoleState::activeController) return;
+    if (!config_.shareLocalMouse || !mainActive_ || !mainLink_ || !identity_ || !screenCrossingEnabled_ ||
+        !config_.peerIncludedInLayout || peerTargets_.empty() || controllerCapturing_ ||
+        controllerRequesting_ || roleMachine_.peerReceiverPaused()) {
+        return;
+    }
+    if (roleMachine_.roleState(mainActive_, lease_.has_value()) != InputRoleState::activeController &&
+        (!acceptsFreeHandoff() || !held_.empty() || fileDragActive())) return;
     if (nowMs() < boundaryCooldownUntil_) return;
 
     CrossingDecision decision;
@@ -5513,8 +6618,21 @@ void Engine::handleEdgeSample(const EdgeSample& sample) {
                                                 localDisp->displayId, sample.prevX, sample.prevY,
                                                 sample.curX, sample.curY, true);
     }
-    if (decision.crossed && !decision.targetIsLocal) {
+    if (decision.crossed && !decision.targetIsLocal && (sample.leftButtonHeld || permitCrossing(decision))) {
         boundaryCooldownUntil_ = nowMs() + 100;
+        if (sample.leftButtonHeld) {
+            // An active file drag, a text selection and a moved window all
+            // arrive with the left button held. Require an actual OLE object.
+            if (!lease_ && !fileDragActive() && fileDragAllowed()) {
+                FileDrag drag;
+                drag.edge = decision;
+                drag.activity = nowMs();
+                if (platform_.startFileDrag(drag.job, true)) fileDrag_ = std::move(drag);
+            }
+            return;
+        }
+        if (fileDrag_ && fileDrag_->role == FileDrag::Role::probe) endFileDrag(1);
+        if (fileDragActive() || !claimForCrossing()) return;
         startControlMac(decision.targetDisplayId, std::make_pair(decision.entryX, decision.entryY));
     }
 }
@@ -5528,10 +6646,21 @@ void Engine::syncEdgeMonitor() {
                   std::to_string(peerTargets_.size()), "INFO", "input");
         loggedInputRole_ = role;
     }
-    const bool shouldRun =
+    const bool monitorEscape = config_.groupPauseEnabled && !config_.inputEmergencyPaused && !sessionLocked_ &&
+        (mainActive_ || lease_) && (role != InputRoleState::waitingForController || lease_);
+    platform_.setGroupPauseMonitor(monitorEscape);
+    if (monitorEscape && platform_.consumeGroupPauseHold()) {
+        pauseInputGroup(nullptr);
+        return;
+    }
+    const bool handoffOnly = acceptsFreeHandoff();
+    platform_.setSharedDevices(config_.shareLocalKeyboard, config_.shareLocalMouse);
+    platform_.setHandoffOnly(handoffOnly);
+    const bool shouldRun = handoffOnly || (monitorEscape && !controllerCapturing_) ||
+        (!config_.inputEmergencyPaused && !sessionLocked_ && config_.shareLocalMouse &&
         mainActive_ && (mainCapabilities_ & capInput) != 0 && role == InputRoleState::activeController &&
         screenCrossingEnabled_ && config_.peerIncludedInLayout && !peerTargets_.empty() &&
-        !controllerCapturing_ && !controllerRequesting_ && !lease_.has_value();
+        !controllerCapturing_ && !controllerRequesting_ && !lease_.has_value());
     if (shouldRun && !edgeMonitorRunning_) {
         edgeMonitorRunning_ = platform_.startEdgeMonitor([this](const EdgeSample& s) {
             EngineCommand cmd;
@@ -5551,7 +6680,365 @@ void Engine::syncEdgeMonitor() {
     }
 }
 
+Engine::SavedOffset Engine::currentLayoutOffset() const {
+    SavedOffset saved;
+    if (config_.hasPeerLayoutOffset)
+        saved.offset = std::make_pair(config_.peerLayoutOffsetX, config_.peerLayoutOffsetY);
+    if (const auto* peer = trustStore_.findTrusted(config_.peer)) saved.layout = peer->layout.payload;
+    return saved;
+}
+
+void Engine::restoreLayoutOffset(bool redo) {
+    if (!config_.trusted || layoutHistoryPeer_ != config_.peer || !config_.peerIncludedInLayout ||
+        controllerCapturing_ || controllerRequesting_ || fileDragActive() ||
+        (!config_.freeHandoff && roleMachine_.roleState(mainActive_, lease_.has_value()) != InputRoleState::activeController)) return;
+    auto& source = redo ? layoutRedo_ : layoutUndo_;
+    auto& destination = redo ? layoutUndo_ : layoutRedo_;
+    if (source.empty()) return;
+    destination.push_back(currentLayoutOffset());
+    auto saved = std::move(source.back());
+    source.pop_back();
+    config_.hasPeerLayoutOffset = saved.offset.has_value();
+    config_.peerLayoutOffsetX = saved.offset ? saved.offset->first : 0;
+    config_.peerLayoutOffsetY = saved.offset ? saved.offset->second : 0;
+    if (auto* peer = trustStore_.findTrustedMutable(config_.peer))
+        peer->layout.payload = std::move(saved.layout);
+    rebuildScreenLayout();
+    saveLayoutEdit();
+    syncEdgeMonitor();
+}
+
+void Engine::saveLayoutEdit() {
+    // Only deliberate edits, undo and redo advance the shared version. The
+    // UI's layoutRevision_ also changes on display and role changes.
+    if (auto* peer = trustStore_.findTrustedMutable(config_.peer)) {
+        peer->layout.revision = std::max(epochMs(), peer->layout.revision + 1);
+        std::lock_guard lock(layoutMutex_);
+        peer->layout.payload = screenLayout_.encodeLayoutSync(peer->layout.revision).value_or(Bytes{});
+    }
+    saveConfig();
+}
+
+void Engine::refreshLayoutScene() {
+    if (!identity_ || !config_.trusted) return;
+    const bool primary = mainActive_ && mainLink_ && !mainLink_->failed && mainLink_->peerId == config_.peer &&
+                         roleMachine_.peerLocality() != PeerLinkLocality::remoteTunnel;
+    // On a wired desk, wait for the paired peer's presence before selecting
+    // its Wi-Fi scene or a direct-link fallback. Do not switch on disconnect.
+    if (!localSsid_ && (!primary || ((mainCapabilities_ & capInputEnvironment) &&
+        (!mainLink_->lastInputPresenceAt || nowMs() - mainLink_->lastInputPresenceAt > 12000)))) return;
+    const auto& ssid = localSsid_ ? localSsid_ : mainLink_->sharedDeskSsid;
+    const std::string source = ssid ? "wifi:" + *ssid :
+        roleMachine_.peerLocality() == PeerLinkLocality::thunderboltDirect ? "thunderbolt" : "default";
+    if (source != layoutSceneSource_) {
+        Bytes seed;
+        append(seed, identity_->deviceId);
+        append(seed, source);
+        layoutSceneKey_ = hex(sha256(seed));
+        layoutSceneSource_ = source;
+        if (mainLink_) mainLink_->resetLayoutSession(true);
+        layoutHistoryPeer_.reset();
+        layoutUndo_.clear();
+        layoutRedo_.clear();
+        lastEdgeKey_.clear();
+    }
+    auto* peer = trustStore_.findTrustedMutable(config_.peer);
+    if (!peer || peer->layout.scene == layoutSceneKey_) return;
+    if (peer->layout.scene.empty()) {
+        // Migrate the old, unscoped offset exactly once.
+        peer->layout.scene = layoutSceneKey_;
+        if (peer->layout.hasOffset || peer->layout.revision > 1) saveConfig();
+        return;
+    }
+    if (controllerRequesting_ || controllerCapturing_ || fileDragActive() || platform_.leftButtonHeld() ||
+        (lease_ && (!canSyncLayout() || !mainLink_->receiverAllowsLayout(*this)))) return;
+    auto& scenes = peer->otherLayouts;
+    auto found = std::find_if(scenes.begin(), scenes.end(), [&](const auto& item) {
+        return item.scene == layoutSceneKey_;
+    });
+    PeerLayoutRecord next;
+    if (found != scenes.end()) {
+        next = std::move(*found);
+        scenes.erase(found);
+    } else next.scene = layoutSceneKey_;
+    if (peer->layout.hasOffset || peer->layout.revision > 1) scenes.push_back(std::move(peer->layout));
+    if (scenes.size() > previousLayoutScenes) scenes.erase(scenes.begin());
+    peer->layout = std::move(next);
+    config_.hasPeerLayoutOffset = peer->layout.hasOffset;
+    config_.peerLayoutOffsetX = peer->layout.x;
+    config_.peerLayoutOffsetY = peer->layout.y;
+    rebuildScreenLayout();
+    saveConfig();
+}
+
+bool Engine::layoutPeerReady() const {
+    return !config_.inputEmergencyPaused && !sessionLocked_ &&
+           config_.trusted && config_.peerIncludedInLayout && identity_ && mainActive_ &&
+           mainLink_ && !mainLink_->failed && !mainLink_->isMesh && mainLink_->peerId == config_.peer &&
+           mainLink_->inputBinding == mainBinding_ && (mainCapabilities_ & capInput) &&
+           (mainCapabilities_ & capScreenLayoutSync) && roleMachine_.peerIsSameDesk() &&
+           !roleMachine_.receiverPausedByUser() && !roleMachine_.peerReceiverPaused() &&
+           (!(mainCapabilities_ & capInputEnvironment) ||
+            (mainLink_->lastInputPresenceAt && nowMs() - mainLink_->lastInputPresenceAt <= 12000)) &&
+           roleMachine_.peerLocality() != PeerLinkLocality::remoteTunnel;
+}
+
+bool Engine::canSyncLayout() const {
+    return config_.freeHandoff && layoutPeerReady();
+}
+
+bool Engine::canProjectLayout(bool receiving) const {
+    if (!layoutPeerReady() || !mainLink_->localTopology || !mainLink_->remoteTopology ||
+        peerTargets_.empty() || localDisplays_.empty() || (receiving && !mainLink_->layoutPreviewAvailable))
+        return false;
+    if (config_.freeHandoff) return true;
+    const auto role = roleMachine_.roleState(mainActive_, lease_.has_value());
+    if (!receiving) return role == InputRoleState::activeController;
+    return role == InputRoleState::controlled && roleMachine_.peerIsController() &&
+           roleMachine_.electedMeshController().empty() && (!lease_ || lease_->peer == mainLink_->peerId);
+}
+
+void Engine::publishLayoutProjection(const ScreenLayoutEngine* preview) {
+    // Use only this machine's native monitor bounds. Each directed seam is
+    // normalized against its own scaled frame, including negative desktops.
+    Json::Array segments;
+    if (preview) {
+        for (const auto& seam : preview->seams()) {
+            if (!seam.crossDevice) continue;
+            const auto* display = preview->findDisplay(seam.sourceDevice, seam.sourceDisplayId);
+            if (!display || !display->isLocal) continue;
+            const auto& frame = display->frame;
+            const auto& bounds = display->nativeBounds;
+            const bool vertical = isVerticalEdge(seam.sourceEdge);
+            const double origin = vertical ? frame.y : frame.x;
+            const double length = vertical ? frame.height : frame.width;
+            if (length <= 0) continue;
+            const double from = std::clamp((seam.overlapLow - origin) / length, 0.0, 1.0);
+            const double to = std::clamp((seam.overlapHigh - origin) / length, 0.0, 1.0);
+            if (to <= from) continue;
+            segments.emplace_back(Json::Object{
+                {"edge", edgeName(seam.sourceEdge)}, {"x", bounds.x}, {"y", bounds.y},
+                {"width", bounds.width}, {"height", bounds.height}, {"from", from}, {"to", to}});
+        }
+    }
+    std::string json = "{}";
+    if (!segments.empty())
+        json = Json(Json::Object{{"name", config_.peerName}, {"segments", std::move(segments)}}).dump();
+    std::lock_guard lock(layoutMutex_);
+    if (projectionJson_ == json) return;
+    projectionJson_ = std::move(json);
+    projectionRevision_.fetch_add(1, std::memory_order_release);
+}
+
+void Engine::projectLayout(const EngineCommand& command) {
+    if (!mainLink_) return;
+    auto& link = *mainLink_;
+    auto& projection = link.projection;
+    const auto now = nowMs();
+    if (command.projectionKind == 3) {
+        if (projection.localUntil) {
+            projection.lingering = true;
+            projection.localUntil = now + projectionLingerMs;
+        }
+        return;
+    }
+    std::optional<ScreenLayoutEngine> preview;
+    if (command.projectionKind && command.layoutRevision == layoutRevision_ && canProjectLayout(false) &&
+        !controllerRequesting_ && !controllerCapturing_ && link.receiverAllowsLayout(*this) && !fileDragActive()) {
+        if (command.projectionKind == 1) {
+            preview = screenLayout_.scaled(command.layoutScale);
+        } else if (command.projectionKind == 2 && std::isfinite(command.dx) && std::isfinite(command.dy)) {
+            preview = screenLayout_;
+            if (!preview->commitMovePeer(command.dx, command.dy)) preview.reset();
+        }
+    }
+    // Never turn a preview into a saved edit, even when the pointer stops.
+    auto payload = preview ? preview->encodeLayoutSync(std::max<std::uint64_t>(1, layoutRevision_)) : std::nullopt;
+    if (!payload) {
+        if (projection.localUntil) {
+            projection.localUntil = 0;
+            if (link.layoutPreviewAvailable) projection.outbound = Bytes{};
+            publishLayoutProjection(nullptr);
+        }
+        return;
+    }
+    projection.lingering = false;
+    projection.localUntil = now + projectionTimeoutMs;
+    projection.remoteUntil = 0;
+    projection.inbound.reset();
+    publishLayoutProjection(&*preview);
+    if (link.layoutPreviewAvailable) projection.outbound = std::move(payload);
+}
+
+void Engine::tickLayoutProjection(std::uint64_t now) {
+    if (!mainLink_) {
+        if (projectionJson_ != "{}") publishLayoutProjection(nullptr);
+        return;
+    }
+    auto& link = *mainLink_;
+    auto& projection = link.projection;
+    if (projectionJson_ == "{}" && !projection.inbound && !projection.outbound) return;
+    const bool receiving = !projection.localUntil && !projection.outbound;
+    if (!canProjectLayout(receiving)) {
+        projection = {};
+        publishLayoutProjection(nullptr);
+        return;
+    }
+    if (projection.localUntil && now >= projection.localUntil) {
+        projection.localUntil = 0;
+        if (link.layoutPreviewAvailable) projection.outbound = Bytes{};
+    }
+    if (projection.inbound && (projection.inbound->empty() || now >= projection.nextRead)) {
+        auto payload = std::move(*projection.inbound);
+        projection.inbound.reset();
+        if (payload.empty()) {
+            projection.remoteUntil = 0;
+        } else {
+            projection.nextRead = now + projectionIntervalMs;
+            // Validate the peer identity, display IDs, bounds and seam geometry
+            // on a scratch copy. Never update the active layout or its sync state.
+            auto preview = screenLayout_;
+            if (canProjectLayout(true) && preview.applyLayoutSync(payload)) {
+                if (projection.localUntil) {
+                    projection.localUntil = 0;
+                    projection.outbound = Bytes{};
+                }
+                projection.remoteUntil = now + projectionTimeoutMs;
+                publishLayoutProjection(&preview);
+            }
+        }
+    }
+    if (!projection.localUntil && now >= projection.remoteUntil && projectionJson_ != "{}")
+        publishLayoutProjection(nullptr);
+
+    if (!projection.outbound || (!projection.outbound->empty() && now < projection.nextSend)) return;
+    InputLeaseMessage message;
+    message.kind = LeaseKind::layoutPreview;
+    message.generation = link.remoteTopology;
+    message.payload = std::move(*projection.outbound);
+    projection.outbound.reset();
+    projection.nextSend = now + projectionIntervalMs;
+    try {
+        auto body = encodeControlInputLease(mainBinding_, encodeInputLease(message));
+        if (body.size() > mainPeerReceiveMaximum_) return;
+        // Keep just the latest intermediate frame while reliable input is backed up.
+        if (!message.payload.empty() && (link.outOffset < link.out.size() ||
+            !link.mux.canSendImmediately(link.controlId, 4 + body.size()))) {
+            projection.outbound = std::move(message.payload);
+            return;
+        }
+        sendControl(body);
+    } catch (const std::exception&) {
+        // A later frame refreshes the projection. Expiry covers a lost end.
+    }
+}
+
+void Engine::syncLayout(std::uint64_t now) {
+    if (!mainLink_) return;
+    auto& link = *mainLink_;
+    if (!canSyncLayout()) {
+        link.resetLayoutSync();
+        return;
+    }
+    // A wired peer may still be debouncing its borrowed Wi-Fi scene when
+    // the first announcement arrives. Retry once, without creating an edit.
+    if (link.repeatInitialLayoutAt && now >= link.repeatInitialLayoutAt) {
+        link.repeatInitialLayoutAt = 0;
+        link.sentLayoutRevision = 0;
+    }
+    auto* peer = trustStore_.findTrustedMutable(config_.peer);
+    if (!peer || peer->layout.scene != layoutSceneKey_ ||
+        (!link.pendingLayout && link.sentLayoutRevision == peer->layout.revision)) return;
+    // Keep an update queued through outbound control, held inputs and drags.
+    if (peerTargets_.empty() || localDisplays_.empty() || controllerRequesting_ || controllerCapturing_ ||
+        !link.receiverAllowsLayout(*this) || fileDragActive() || platform_.leftButtonHeld()) return;
+
+    if (link.pendingLayout) {
+        auto incoming = std::move(*link.pendingLayout);
+        link.pendingLayout.reset();
+        const auto revision = incoming.generation;
+        bool reply = revision < peer->layout.revision;
+        if (!reply) {
+            ScreenLayoutEngine candidate;
+            {
+                std::lock_guard lock(layoutMutex_);
+                candidate = screenLayout_;
+            }
+            if (candidate.applyLayoutSync(incoming.payload) && candidate.peerOffset()) {
+                const auto& displays = candidate.displays();
+                const bool same = std::all_of(displays.begin(), displays.end(), [&](const LayoutDisplay& d) {
+                    const auto* current = screenLayout_.findDisplay(d.deviceFingerprint, d.displayId);
+                    return current && std::abs(current->frame.x - d.frame.x) < 0.001 &&
+                        std::abs(current->frame.y - d.frame.y) < 0.001 &&
+                        std::abs(current->frame.width - d.frame.width) < 0.001 &&
+                        std::abs(current->frame.height - d.frame.height) < 0.001;
+                });
+                const bool newer = revision > peer->layout.revision;
+                // Device IDs sort in the same order as their uppercase hex fingerprints.
+                reply = !newer && !same && identity_->deviceId > config_.peer;
+                if (!reply && (newer || !same)) {
+                    // Persist only this pair, retargeted to the local coordinate system.
+                    auto local = candidate.encodeLayoutSync(revision);
+                    if (!local) return;
+                    peer->layout.revision = revision;
+                    peer->layout.payload = std::move(*local);
+                    config_.hasPeerLayoutOffset = true;
+                    config_.peerLayoutOffsetX = candidate.peerOffset()->first;
+                    config_.peerLayoutOffsetY = candidate.peerOffset()->second;
+                    if (!same) {
+                        layoutUndo_.clear();
+                        layoutRedo_.clear();
+                        lastEdgeKey_.clear();
+                        std::lock_guard lock(layoutMutex_);
+                        screenLayout_ = std::move(candidate);
+                        ++layoutRevision_;
+                    }
+                    saveConfig();
+                }
+                if (!reply) {
+                    link.sentLayoutRevision = revision;
+                    link.layoutOffered = true;
+                    link.repeatInitialLayoutAt = 0;
+                }
+            }
+        }
+        // A peer may have just re-enabled sharing. Answer a stale announcement
+        // once per version, never echo a version we accepted.
+        if (reply && link.answeredLayoutRevision != peer->layout.revision) {
+            link.answeredLayoutRevision = peer->layout.revision;
+            if (!link.repeatInitialLayoutAt) link.sentLayoutRevision = 0;
+        }
+    }
+    if (link.sentLayoutRevision == peer->layout.revision || now < link.nextLayoutAttempt) return;
+    link.nextLayoutAttempt = now + 1000;
+    try {
+        InputLeaseMessage message;
+        message.kind = LeaseKind::layoutSync;
+        message.generation = peer->layout.revision;
+        {
+            std::lock_guard lock(layoutMutex_);
+            auto layout = screenLayout_.encodeLayoutSync(message.generation);
+            if (!layout) return;
+            message.payload = std::move(*layout);
+        }
+        auto body = encodeControlInputLease(mainBinding_, encodeInputLease(message));
+        if (body.size() > mainPeerReceiveMaximum_) return;
+        sendControl(body);
+        if (!link.layoutOffered) link.repeatInitialLayoutAt = now + 5000;
+        link.layoutOffered = true;
+        link.sentLayoutRevision = message.generation;
+        link.nextLayoutAttempt = 0;
+    } catch (const std::exception&) {
+        appendLog("屏幕排布暂未同步，将自动重试", "WARN", "input");
+    }
+}
+
 void Engine::rebuildScreenLayout() {
+    if (!config_.trusted || layoutHistoryPeer_ != config_.peer || !config_.peerIncludedInLayout) {
+        layoutUndo_.clear();
+        layoutRedo_.clear();
+        layoutHistoryPeer_.reset();
+    }
     const std::string localFp = identity_ ? deviceIdFingerprint(identity_->deviceId) : "local";
     const std::string peerFp = config_.trusted ? deviceIdFingerprint(config_.peer) : "";
     const auto& peerDisplays = !peerTargets_.empty() ? peerTargets_ : config_.cachedPeerDisplays;
@@ -5562,6 +7049,10 @@ void Engine::rebuildScreenLayout() {
     std::lock_guard lock(layoutMutex_);
     screenLayout_.rebuild(localFp, localDisplays_, localDisplayScale_, peerFp, peerDisplays,
                           config_.peerIncludedInLayout && !peerDisplays.empty(), savedOffset);
+    if (config_.trusted && config_.peerIncludedInLayout) {
+        const auto* peer = trustStore_.findTrusted(config_.peer);
+        if (peer && !peer->layout.payload.empty()) screenLayout_.applyLayoutSync(peer->layout.payload, true);
+    }
     ++layoutRevision_;
 }
 
@@ -5605,6 +7096,7 @@ void Engine::syncPeerLinkContext() {
         locality = classifyPeerLinkLocality(remoteAddr, localAddresses_);
     }
     roleMachine_.setPeerLinkContext(locality, config_.peerIncludedInLayout);
+    refreshLayoutScene();
 }
 
 void Engine::broadcastControllerPresence(bool force) {
@@ -5619,7 +7111,9 @@ void Engine::broadcastControllerPresence(bool force) {
 
 // Every Mac elects the controller from all peers' presence. A mesh link that advertises
 // capInputEnvironment but stays silent splits the election: one Mac elects us, another never sees us.
-void Engine::sendEnvironmentLease(const InputLeaseMessage& message) {
+void Engine::sendEnvironmentLease(const InputLeaseMessage& requested) {
+    auto message = requested;
+    if (message.kind == LeaseKind::controllerPresence && config_.inputEmergencyPaused) message.receiverPaused = true;
     const bool isSelection = (message.kind == LeaseKind::controllerSelection);
     if (mainActive_ && (mainCapabilities_ & capInputEnvironment) != 0) {
         if (!isSelection || roleMachine_.peerIsSameDesk()) {
@@ -5713,10 +7207,21 @@ void Engine::setPhase(EnginePhase phase, const std::string& status) {
 
 void Engine::refreshLocalDisplays() {
     try {
-        localDisplays_ = platform_.displays();
+        auto displays = platform_.displays();
         const double scale = platform_.displayScale();
-        if (std::isfinite(scale) && scale >= 0.5 && scale <= 6.0) localDisplayScale_ = scale;
+        const bool validScale = std::isfinite(scale) && scale >= 0.5 && scale <= 6.0;
+        const bool changed = (validScale && localDisplayScale_ != scale) ||
+            !std::is_permutation(localDisplays_.begin(), localDisplays_.end(), displays.begin(), displays.end(),
+            [](const DisplayDescriptor& a, const DisplayDescriptor& b) {
+                return a.id == b.id && a.name == b.name && a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height &&
+                       a.scale == b.scale;
+            });
+        // Polling an unchanged desktop must not invalidate a live resize gesture.
+        if (!changed) return;
+        localDisplays_ = std::move(displays);
+        if (validScale) localDisplayScale_ = scale;
         rebuildScreenLayout();
+        if (mainActive_ && mainLink_ && (mainCapabilities_ & capInput)) announceTargets(*mainLink_);
     } catch (...) {
     }
 }
@@ -5784,7 +7289,7 @@ bool Engine::hasSnapshotChanges() {
         std::lock_guard lock(historyMutex_);
         histRev = history_.revision();
     }
-    const auto xfer = transfer_.snapshot();
+    const auto xfer = displayedTransfer();
     const auto roleState = roleMachine_.roleState(mainActive_, lease_.has_value());
     const bool pairingOpen =
         pairingListener_.isOpen() ||
@@ -5794,6 +7299,7 @@ bool Engine::hasSnapshotChanges() {
     const std::int64_t currentPing = mainActive_ ? pingRttMs_ : -1;
     std::lock_guard lock(snapshotMutex_);
     if (snapshot_.phase != phase_ || snapshot_.connected != mainActive_ ||
+        snapshot_.newPairingPaused != config_.newPairingPaused ||
         snapshot_.fileShelfEnabled != config_.fileShelfEnabled ||
         snapshot_.clipboardFilesEnabled != config_.clipboardFilesEnabled ||
         snapshot_.shelfRevision != shelf_.revision() ||
@@ -5806,10 +7312,19 @@ bool Engine::hasSnapshotChanges() {
         snapshot_.controlling != (controllerCapturing_ || controllerRequesting_) ||
         snapshot_.controlledByMac != lease_.has_value() ||
         snapshot_.inputRoleState != roleState ||
+        snapshot_.pointer != config_.pointer || snapshot_.pointerLocked != pointerLocked_ ||
+        snapshot_.groupPauseEnabled != config_.groupPauseEnabled ||
+        snapshot_.inputEmergencyPaused != config_.inputEmergencyPaused ||
+        snapshot_.freeHandoff != config_.freeHandoff ||
+        snapshot_.handoffReady != acceptsFreeHandoff() ||
+        snapshot_.fileDragAvailable != fileDragAllowed() ||
+        snapshot_.shareLocalKeyboard != config_.shareLocalKeyboard ||
+        snapshot_.shareLocalMouse != config_.shareLocalMouse ||
         snapshotMeshController_ != roleMachine_.electedMeshController() ||
         snapshot_.remoteViewAvailable != supportsRemoteView() ||
         snapshot_.transferAvailable != supportsTransfer() ||
         snapshot_.transfer.phase != xfer.phase ||
+        snapshot_.transfer.offerId != xfer.offerId ||
         snapshot_.transfer.transferredBytes != xfer.transferredBytes ||
         snapshot_.transfer.totalBytes != xfer.totalBytes ||
         snapshot_.transferHistory.size() != transferHistory_.size() ||
@@ -5856,6 +7371,27 @@ void Engine::updateSnapshot() {
         PeerStateSnapshot ps;
         ps.deviceKey = deviceIdFingerprint(rec.deviceId);
         ps.name = rec.name();
+        ps.screenLinkEnabled = screenLinkPeers_.contains(rec.deviceId);
+        if (auto* link = findActiveLinkForPeer(rec.deviceId)) {
+            ps.transferAvailable = link->transferAvailable;
+            ps.systemAudioAvailable = link->systemAudioAvailable;
+            ps.systemAudioMode = link->systemAudioMode;
+            ps.playbackVolume = link->playbackVolume;
+            ps.systemAudioStatus = link->systemAudioStatus;
+            ps.trendAvailable = link->trendAvailable && !sessionLocked_;
+            ps.shareTrend = link->shareTrend;
+            const auto now = nowMs();
+            auto describe = [&](std::uint64_t window) {
+                const auto local = link->localTrend.summary(now, window);
+                const auto remote = link->peerTrend.summary(now, window);
+                return (local.empty() ? std::string("本机 · 暂无样本") : "本机 " + local)
+                    + (remote.empty() ? std::string{} : "\n对方 " + remote);
+            };
+            ps.shortTrend = describe(60000);
+            ps.longTrend = describe(300000);
+            ps.screenLinkAvailable = link->screenLinkAvailable;
+            ps.screenLinkStatus = link->screenLinkStatus;
+        }
         ps.trustedAtEpochSeconds = rec.trustedAtEpochSeconds;
         ps.isNetworkIntroduced = rec.isNetworkIntroduced();
         if (rec.introducedBy.has_value()) {
@@ -5864,6 +7400,8 @@ void Engine::updateSnapshot() {
                 ps.introducedByName = nit->second;
             }
         }
+        ps.clipboardSend = rec.clipboardSend;
+        ps.clipboardReceive = rec.clipboardReceive;
         ps.isPrimary = config_.trusted && rec.deviceId == config_.peer;
         if (ps.isPrimary) {
             ps.connected = mainActive_;
@@ -5875,7 +7413,7 @@ void Engine::updateSnapshot() {
             ps.mainPort = config_.mainPort;
             ps.listenPort = mainListener_.isOpen() ? mainListener_.port() : 0;
             ps.clipboardEnabled = config_.clipboardEnabled;
-            ps.inputAllowed = roleMachine_.shouldAllowIncomingControl(
+            ps.inputAllowed = !config_.inputEmergencyPaused && roleMachine_.shouldAllowIncomingControl(
                 mainActive_, (mainCapabilities_ & capInputEnvironment) != 0);
             ps.status = status_;
         } else if (auto it = meshSessions_.find(rec.deviceId); it != meshSessions_.end()) {
@@ -5889,7 +7427,7 @@ void Engine::updateSnapshot() {
             ps.mainPort = rec.mainPort;
             ps.listenPort = s.listener.isOpen() ? s.listener.port() : 0;
             ps.clipboardEnabled = config_.clipboardEnabled;
-            ps.inputAllowed = s.active && roleMachine_.allowsMeshController(ps.deviceKey);
+            ps.inputAllowed = !config_.inputEmergencyPaused && s.active && roleMachine_.allowsMeshController(ps.deviceKey);
             if (s.active) {
                 ps.status = "已连接 " + ps.name;
             } else if (s.link) {
@@ -5939,17 +7477,18 @@ void Engine::updateSnapshot() {
     snapshot_.toggledFavoriteId = std::move(toggledFavoriteId);
     snapshot_.localDisplays = localDisplays_;
     snapshot_.peerDisplays = !peerTargets_.empty() ? peerTargets_ : config_.cachedPeerDisplays;
+    snapshot_.newPairingPaused = config_.newPairingPaused;
     snapshot_.fileShelfEnabled = config_.fileShelfEnabled;
     snapshot_.clipboardFilesEnabled = config_.clipboardFilesEnabled;
     snapshot_.shelf = shelf_.snapshot(); snapshot_.shelfRevision = shelf_.revision();
-    snapshot_.transfer = transfer_.snapshot();
+    snapshot_.transfer = displayedTransfer();
     snapshot_.transferHistory.assign(transferHistory_.begin(), transferHistory_.end());
     snapshot_.peerName = config_.peerName;
     snapshot_.peerFingerprint = config_.trusted ? deviceIdFingerprint(config_.peer) : "";
     snapshot_.clipboardEnabled = config_.clipboardEnabled;
-    snapshot_.inputAllowed = roleMachine_.shouldAllowIncomingControl(
+    snapshot_.inputAllowed = !config_.inputEmergencyPaused && roleMachine_.shouldAllowIncomingControl(
         mainActive_, (mainCapabilities_ & capInputEnvironment) != 0);
-    snapshot_.canControl = mainActive_ && (mainCapabilities_ & capInput) != 0 &&
+    snapshot_.canControl = !config_.inputEmergencyPaused && mainActive_ && (mainCapabilities_ & capInput) != 0 &&
                            !peerTargets_.empty() && !lease_.has_value() &&
                            roleState == InputRoleState::activeController;
     snapshot_.controlling = controllerCapturing_ || controllerRequesting_;
@@ -5961,7 +7500,18 @@ void Engine::updateSnapshot() {
     });
     snapshot_.inputControllerName = controller != peerSnapshots.end() ? controller->name : config_.peerName;
     snapshot_.inputRoleState = roleState;
+    snapshot_.groupPauseEnabled = config_.groupPauseEnabled;
+    snapshot_.inputEmergencyPaused = config_.inputEmergencyPaused;
+    snapshot_.freeHandoff = config_.freeHandoff;
+    snapshot_.handoffReady = acceptsFreeHandoff();
+    snapshot_.fileDragAvailable = fileDragAllowed();
+    snapshot_.shareLocalKeyboard = config_.shareLocalKeyboard;
+    snapshot_.shareLocalMouse = config_.shareLocalMouse;
     snapshot_.localControllerEnabled = roleMachine_.localControllerEnabled();
+    snapshot_.pointer = config_.pointer;
+    snapshot_.pointerLocked = pointerLocked_;
+    snapshot_.canUndoLayout = !layoutUndo_.empty() && layoutHistoryPeer_ == config_.peer;
+    snapshot_.canRedoLayout = !layoutRedo_.empty() && layoutHistoryPeer_ == config_.peer;
     snapshot_.screenCrossingEnabled = screenCrossingEnabled_;
     snapshot_.peerIncludedInLayout = config_.peerIncludedInLayout;
     snapshot_.peerReceiverPaused = roleMachine_.peerReceiverPaused();
@@ -5984,6 +7534,262 @@ void Engine::updateSnapshot() {
     snapshotRevision_.fetch_add(1, std::memory_order_release);
 }
 
+void Engine::setSystemAudio(Link& link, int mode) {
+    if (!link.systemAudioAvailable || mode < audioOff || mode > audioPlay) return;
+    snapshotDirty_ = true;
+    if (mode != audioOff) {
+        if (sessionLocked_ || !platform_.inputDesktopAvailable()) return;
+        const auto conflicts = [&](const Link* other) {
+            return other && other != &link && !other->failed &&
+                other->systemAudioMode != audioOff && other->systemAudioMode != mode;
+        };
+        if ((mainActive_ && conflicts(mainLink_.get())) ||
+            std::any_of(meshSessions_.begin(), meshSessions_.end(), [&](const auto& entry) {
+                return entry.second.active && conflicts(entry.second.link.get());
+            })) {
+            link.systemAudioStatus = "请先关闭其他设备上相反方向的声音共享，以免回音";
+            return;
+        }
+    }
+    const auto previous = link.systemAudioMode;
+    link.systemAudioMode = mode;
+    link.audioPort.reset();
+    link.lastAudioFrame = 0;
+    link.systemAudioStatus.clear();
+    if ((previous == audioPlay) != (mode == audioPlay)) {
+        try {
+            sendControlOnLink(link, systemAudioFrame(link.inputBinding, mode == audioPlay ? 1 : 0));
+        } catch (const std::exception&) {
+            link.systemAudioMode = audioOff;
+            link.systemAudioStatus = "声音订阅未送达，请重新连接";
+        }
+    }
+}
+
+void Engine::receiveSystemAudio(Link& link, const ControlEnvelope& envelope) {
+    if (!link.systemAudioAvailable || sessionLocked_ || envelope.binding != link.inputBinding ||
+        findActiveLinkForPeer(link.peerId) != &link || !trustStore_.findTrusted(link.peerId)) return;
+    const auto& data = envelope.payload;
+    if (data.size() == 1 && data.front() <= 1) {
+        link.systemAudioSubscribed = data.front() == 1;
+        if (!link.systemAudioSubscribed && link.systemAudioMode == audioShare) link.audioPort.reset();
+    } else if (data.size() == 1 + SystemAudioPort::frameBytes && data.front() == 2 &&
+               link.systemAudioMode == audioPlay && link.audioPort) {
+        link.lastAudioFrame = nowMs();
+        noteRealtime();
+        Bytes samples(data.begin() + 1, data.end());
+        for (std::size_t i = 0; i < samples.size(); i += 2) {
+            const auto value = static_cast<std::int16_t>(samples[i] | (samples[i + 1] << 8));
+            const auto scaled = static_cast<std::uint16_t>(value * link.playbackVolume / 100);
+            samples[i] = static_cast<std::uint8_t>(scaled);
+            samples[i + 1] = static_cast<std::uint8_t>(scaled >> 8);
+        }
+        link.audioPort->push(std::move(samples));
+    }
+}
+
+void Engine::tickSystemAudio(std::uint64_t now) {
+    const auto advance = [&](Link& link, bool active) {
+        if (link.screenRequest && now >= link.screenRequestDeadline) {
+            link.screenRequest.reset();
+            link.screenLinkStatus = "未收到回执，请在对方设备确认状态";
+            snapshotDirty_ = true;
+        }
+        if (!link.systemAudioAvailable) return;
+        if (sessionLocked_ || !active || link.failed) link.systemAudioSubscribed = false;
+        if (link.systemAudioMode == audioOff) return;
+        if (sessionLocked_ || !active || link.failed || !trustStore_.findTrusted(link.peerId) ||
+            !platform_.inputDesktopAvailable()) {
+            setSystemAudio(link, audioOff);
+            return;
+        }
+        auto status = [&](const char* message) {
+            if (link.systemAudioStatus == message) return;
+            link.systemAudioStatus = message;
+            snapshotDirty_ = true;
+        };
+        const bool sharing = link.systemAudioMode == audioShare;
+        if (sharing && !link.systemAudioSubscribed) {
+            link.audioPort.reset();
+            status("等待对方选择播放本机声音");
+            return;
+        }
+        if (!link.audioPort) {
+            try { link.audioPort = systemAudio_.attach(sharing); }
+            catch (const std::exception&) {
+                setSystemAudio(link, audioOff);
+                status("无法启动音频线程，请重试");
+                return;
+            }
+        }
+        if (link.audioPort->failed) {
+            setSystemAudio(link, audioOff);
+            status("系统音频设备不可用，请检查默认输出设备后重试");
+            return;
+        }
+        if (!link.audioPort->ready) {
+            status("正在启动音频设备…");
+            return;
+        }
+        if (!sharing) {
+            status(link.lastAudioFrame && now - link.lastAudioFrame < 1500
+                ? "正在接收对方的系统声音" : "已订阅，等待对方分享并播放声音");
+            return;
+        }
+        status("正在共享本机系统声音");
+        for (const auto& frame : link.audioPort->drain()) {
+            noteRealtime();
+            if (link.outOffset < link.out.size() ||
+                !link.mux.canSendImmediately(link.controlId, 4 + 26 + frame.size())) break;
+            try { sendControlOnLink(link, systemAudioFrame(link.inputBinding, 2, frame)); }
+            catch (const std::exception&) { break; }
+        }
+    };
+    if (mainLink_) advance(*mainLink_, mainActive_);
+    for (auto& [_, session] : meshSessions_) {
+        if (session.link) advance(*session.link, session.active);
+    }
+}
+
+bool Engine::isSharingInput(Link& link) {
+    auto* rec = trustStore_.findTrusted(link.peerId);
+    if (!rec || !link.inputBinding.generation || findActiveLinkForPeer(link.peerId) != &link ||
+        !link.lastInputPresenceAt || nowMs() - link.lastInputPresenceAt > 12000) return false;
+    const bool included = link.isMesh ? rec->peerIncludedInLayout : config_.peerIncludedInLayout;
+    const auto locality = classifyPeerLinkLocality(peerRemoteAddress(link.tls, link.host), localAddresses_);
+    if (locality == PeerLinkLocality::remoteTunnel ||
+        !isPeerOnSameDesk(roleMachine_.localSsid(), link.sharedDeskSsid, locality, included)) return false;
+    if (lease_ && lease_->peer == link.peerId && lease_->binding == link.inputBinding) return true;
+    const auto role = roleMachine_.roleState(mainActive_, lease_.has_value());
+    return included && role != InputRoleState::waitingForController && role != InputRoleState::controlledPaused;
+}
+
+void Engine::pauseInputGroup(Link* sender) {
+    if (!config_.groupPauseEnabled || config_.inputEmergencyPaused || sessionLocked_) return;
+    if (sender) {
+        if (!sender->groupPauseAvailable || !isSharingInput(*sender)) return;
+    } else {
+        // Only a physical Escape hold may originate a broadcast. Received commands are never forwarded.
+        bool participating = false;
+        for (const auto& [peer, _] : trustStore_.peers()) {
+            auto* link = findActiveLinkForPeer(peer);
+            if (!link || !isSharingInput(*link)) continue;
+            participating = true;
+            if (!link->groupPauseAvailable) continue;
+            Bytes body{groupPauseTag};
+            append(body, link->inputBinding.session);
+            storeLE64(body, link->inputBinding.generation);
+            body.push_back(1);
+            try { sendControlOnLink(*link, body); } catch (...) { }
+        }
+        if (!participating) return;
+    }
+    config_.inputEmergencyPaused = true;
+    platform_.setGroupPauseMonitor(false);
+    endFileDrag(1);
+    stopControlMac(true, "group-pause");
+    if (lease_) revokeLease(3);
+    saveConfig();
+    broadcastControllerPresence(true);
+    syncEdgeMonitor();
+    appendLog("键鼠共享已紧急暂停，只能在本机恢复", "WARN", "input");
+}
+
+void Engine::sendScreenAction(const DeviceId& peer, bool lock) {
+    auto* link = findActiveLinkForPeer(peer);
+    if (!link || !link->screenLinkAvailable || !screenLinkPeers_.contains(peer) ||
+        !trustStore_.findTrusted(peer) || !link->inputBinding.generation) return;
+    try {
+        snapshotDirty_ = true;
+        link->screenRequest = randomUuid();
+        link->waitingForUnlock = false;
+        link->requestedLock = lock;
+        link->screenRequestDeadline = nowMs() + 4000;
+        link->screenLinkStatus = "正在等待对方回应…";
+        sendControlOnLink(*link, screenActionFrame(link->inputBinding,
+            lock ? ScreenAction::lock : ScreenAction::wakeForAuthentication, *link->screenRequest));
+    } catch (const std::exception&) {
+        link->screenRequest.reset();
+        link->screenLinkStatus = "发送失败，请检查连接";
+    }
+}
+
+void Engine::recordTrend(Link& link, std::int64_t ms, bool remote) {
+    const auto value = static_cast<std::uint16_t>(std::clamp<std::int64_t>(ms, 0, 65535));
+    auto& series = remote ? link.peerTrend : link.localTrend;
+    if (sessionLocked_ || !series.record(nowMs(), value)) return;
+    snapshotDirty_ = true;
+    if (remote || !link.trendAvailable || !link.shareTrend || link.outOffset < link.out.size()) return;
+    Bytes body{trendTag};
+    append(body, link.inputBinding.session);
+    storeLE64(body, link.inputBinding.generation);
+    storeLE16(body, value);
+    try { sendControlOnLink(link, body); } catch (...) { }
+}
+
+void Engine::receiveScreenAction(Link& link, const ControlEnvelope& envelope) {
+    if (!link.screenLinkAvailable || envelope.payload.size() != 17 || envelope.binding != link.inputBinding ||
+        !trustStore_.findTrusted(link.peerId) || findActiveLinkForPeer(link.peerId) != &link) return;
+    const auto kind = static_cast<ScreenAction>(envelope.payload.front());
+    Uuid request{};
+    std::copy_n(envelope.payload.begin() + 1, request.size(), request.begin());
+    const auto now = nowMs();
+    if (kind == ScreenAction::lock || kind == ScreenAction::wakeForAuthentication) {
+        auto response = ScreenAction::unavailable;
+        if (!screenLinkPeers_.contains(link.peerId)) {
+            response = ScreenAction::denied;
+        } else if (now >= link.nextScreenActionAt) {
+            link.nextScreenActionAt = now + 1000;
+#ifdef _WIN32
+            if (kind == ScreenAction::lock) {
+                if (!sessionLocked_ && platform_.inputDesktopAvailable() && LockWorkStation()) {
+                    suppressScreenLockUntil_ = now + 5000;
+                    response = ScreenAction::lockRequested;
+                }
+            } else if (sessionLocked_) {
+                if (SetThreadExecutionState(ES_DISPLAY_REQUIRED)) {
+                    link.unlockReceipt = request;
+                    link.unlockReceiptDeadline = now + 30000;
+                    suppressNextWake_ = true;
+                    response = ScreenAction::wakeRequested;
+                }
+            } else if (platform_.inputDesktopAvailable()) {
+                response = ScreenAction::alreadyActive;
+            }
+#endif
+        }
+        try { sendControlOnLink(link, screenActionFrame(envelope.binding, response, request)); }
+        catch (const std::exception&) { appendLog("锁屏联动回执未送达", "WARN", "network"); }
+        return;
+    }
+    if (!link.screenRequest || request != *link.screenRequest || now >= link.screenRequestDeadline) return;
+    switch (kind) {
+        case ScreenAction::lockRequested:
+            if (!link.requestedLock) return;
+            link.screenLinkStatus = "对方已请求系统锁屏，结果以设备为准"; break;
+        case ScreenAction::wakeRequested:
+            if (link.requestedLock) return;
+            if (link.waitingForUnlock) return;
+            link.screenLinkStatus = "已请求唤醒，等待对方系统验证身份";
+            link.waitingForUnlock = true;
+            link.screenRequestDeadline = now + 30000;
+            snapshotDirty_ = true;
+            return;
+        case ScreenAction::unlocked:
+            if (!link.waitingForUnlock || link.requestedLock) return;
+            link.screenLinkStatus = "对方系统已确认会话解锁";
+            break;
+        case ScreenAction::alreadyActive:
+            if (link.requestedLock) return;
+            link.screenLinkStatus = "对方已处于活动会话"; break;
+        case ScreenAction::denied: link.screenLinkStatus = "对方未允许联动，请在对方设备页开启"; break;
+        case ScreenAction::unavailable: link.screenLinkStatus = "对方系统不可用或请求过于频繁"; break;
+        default: return;
+    }
+    link.screenRequest.reset();
+    snapshotDirty_ = true;
+}
+
 void Engine::sendControlOnLink(Link& link, const Bytes& body) {
     if (link.controlId == 0 || link.failed) return;
     Bytes framed;
@@ -5998,7 +7804,7 @@ bool Engine::sendMeshClipboardOffer(MeshPeerSession& session,
                                     const std::map<std::string, Bytes>& /*usable*/,
                                     const ClipboardOffer& baseOffer,
                                     const std::map<Uuid, Bytes>& blobs, bool force) {
-    if (!session.active || !session.link || (session.capabilities & capClipboard) == 0) return false;
+    if (!session.active || !session.link || (session.capabilities & capClipboard) == 0 || !canSendClipboard(session.peerId)) return false;
     if (baseOffer.concealed && (session.capabilities & capClipboardConcealed) == 0) return false;
     if (!force && !session.lastOfferedHash.empty() &&
         baseOffer.contentHash == session.lastOfferedHash) {
@@ -6039,7 +7845,7 @@ void Engine::receiveMeshClipboard(MeshPeerSession& session, const ClipboardMessa
         case ClipboardKind::offer: {
             const auto& offer = message.offer;
             if (offer.source != session.peerId) return;
-            if (!config_.clipboardEnabled) {
+            if (!canReceiveClipboard(session.peerId)) {
                 ClipboardMessage receipt;
                 receipt.kind = ClipboardKind::receipt;
                 receipt.offerId = offer.entryId;
@@ -6086,7 +7892,7 @@ void Engine::receiveMeshClipboard(MeshPeerSession& session, const ClipboardMessa
             break;
         }
         case ClipboardKind::pull: {
-            if (!session.outgoingClip || message.offerId != session.outgoingClip->offer.entryId) {
+            if (!canSendClipboard(session.peerId) || !session.outgoingClip || message.offerId != session.outgoingClip->offer.entryId) {
                 ClipboardMessage unavail;
                 unavail.kind = ClipboardKind::unavailable;
                 unavail.requestId = message.requestId;
@@ -6121,7 +7927,7 @@ void Engine::receiveMeshClipboard(MeshPeerSession& session, const ClipboardMessa
             break;
         }
         case ClipboardKind::chunk: {
-            if (!session.incomingClip || message.requestId != session.incomingClip->requestId) return;
+            if (!canReceiveClipboard(session.peerId) || !session.incomingClip || message.requestId != session.incomingClip->requestId) return;
             if (message.offset != session.incomingClip->currentBytes.size()) {
                 session.incomingClip.reset();
                 return;
@@ -6551,7 +8357,7 @@ void Engine::pollCollectionSyncPeer(Link& link, const Binding& binding,
 
 void Engine::pollAllCollectionSync(std::uint64_t now) {
     if (!config_.clipboardEnabled) return;
-    if (mainActive_ && mainLink_ && !mainLink_->failed &&
+    if (mainActive_ && mainLink_ && !mainLink_->failed && canSyncCollections(config_.peer) &&
         (mainCapabilities_ & capClipboardCollections) != 0) {
         pollCollectionSyncPeer(*mainLink_, mainBinding_, mainPeerReceiveMaximum_,
                                primaryCollectionSync_, now, false);
@@ -6560,7 +8366,7 @@ void Engine::pollAllCollectionSync(std::uint64_t now) {
         if (!session.active || !session.link || session.link->failed) continue;
         if ((session.capabilities & capClipboardCollections) == 0) continue;
         const auto* rec = trustStore_.findTrusted(peerId);
-        if (rec && !rec->clipboardEnabled) continue;
+        if (!canSyncCollections(peerId) || !rec || !rec->clipboardEnabled) continue;
         pollCollectionSyncPeer(*session.link, session.binding, session.peerReceiveMaximum,
                                session.collectionSync, now, false);
     }
@@ -6569,7 +8375,7 @@ void Engine::pollAllCollectionSync(std::uint64_t now) {
 void Engine::triggerCollectionSyncNow(std::optional<DeviceId> excludePeer) {
     if (!config_.clipboardEnabled) return;
     const auto now = nowMs();
-    if (mainActive_ && mainLink_ && !mainLink_->failed &&
+    if (mainActive_ && mainLink_ && !mainLink_->failed && canSyncCollections(config_.peer) &&
         (mainCapabilities_ & capClipboardCollections) != 0 &&
         (!excludePeer || !config_.trusted || *excludePeer != config_.peer)) {
         pollCollectionSyncPeer(*mainLink_, mainBinding_, mainPeerReceiveMaximum_,
@@ -6580,7 +8386,7 @@ void Engine::triggerCollectionSyncNow(std::optional<DeviceId> excludePeer) {
         if (!session.active || !session.link || session.link->failed) continue;
         if ((session.capabilities & capClipboardCollections) == 0) continue;
         const auto* rec = trustStore_.findTrusted(peerId);
-        if (rec && !rec->clipboardEnabled) continue;
+        if (!canSyncCollections(peerId) || !rec || !rec->clipboardEnabled) continue;
         pollCollectionSyncPeer(*session.link, session.binding, session.peerReceiveMaximum,
                                session.collectionSync, now, true);
     }
@@ -6737,7 +8543,11 @@ void Engine::handleNetworkMembershipMessage(const DeviceId& sender,
     }
 
     const auto nowSec = static_cast<std::int64_t>(epochMs() / 1000);
-    const auto candidates = planMeshTrustRecords(msg, identity_->deviceId, sender, nowSec, directPairingPeer());
+    auto candidates = planMeshTrustRecords(msg, identity_->deviceId, sender, nowSec, directPairingPeer());
+    if (config_.newPairingPaused) {
+        if (auto* link = findActiveLinkForPeer(sender)) link->deferredNetworkMembership = payload;
+        candidates.clear();
+    }
     const auto added = trustStore_.trustNetworkMembers(candidates);
 
     // Record hint addresses for any currently trusted peer mentioned in roster.
@@ -6912,7 +8722,7 @@ void Engine::beginMeshDial(MeshPeerSession& session, const std::string& host,
     hello.capabilities = localCapabilities;
     hello.required = capHeartbeat;
     hello.receiveMaximum = 2 * 1024 * 1024;
-    appendWindowsRdpPort(hello, platform_);
+    appendPlatformExtensions(hello, platform_);
     sendControlOnLink(*session.link, encodeControlHello(hello));
     if (auto* rec = trustStore_.findTrustedMutable(session.peerId)) {
         rec->host = host;
@@ -6938,6 +8748,10 @@ void Engine::beginMeshListen(MeshPeerSession& session) {
 }
 
 void Engine::closeMeshLink(MeshPeerSession& session, const std::string& reason) {
+    if (meshOffer_ && meshOffer_->peer == session.peerId && meshOffer_->binding == session.binding) {
+        meshOffer_.reset();
+        snapshotDirty_ = true;
+    }
     roleMachine_.removeMeshController(deviceIdFingerprint(session.peerId));
     if (lease_ && lease_->peer == session.peerId) revokeLease(2);
 #ifdef _WIN32
@@ -6981,16 +8795,31 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
             return;
         }
         const auto& hello = *envelope.hello;
+#ifdef _WIN32
+        link.systemAudioAvailable = (hello.capabilities & capInput) && hello.receiveMaximum >= 1946 &&
+            std::find(hello.extensions.begin(), hello.extensions.end(), systemAudioHello) != hello.extensions.end();
+#endif
+        link.trendAvailable = (hello.capabilities & capInput) &&
+            std::find(hello.extensions.begin(), hello.extensions.end(), trendHello) != hello.extensions.end();
+        const auto capabilities = negotiatedCapabilities(hello);
+        link.fileDragNegotiated = supportsFileDrag(hello);
+        link.negotiateTransfer(hello, capabilities);
+        link.layoutPreviewAvailable =
+            std::find(hello.extensions.begin(), hello.extensions.end(), layoutPreviewHello) != hello.extensions.end();
+        link.groupPauseAvailable = (hello.capabilities & capInput) && (hello.capabilities & capInputEnvironment) &&
+            std::find(hello.extensions.begin(), hello.extensions.end(), groupPauseHello) != hello.extensions.end();
+        link.screenLinkAvailable = (hello.capabilities & capInput) &&
+            std::find(hello.extensions.begin(), hello.extensions.end(), screenLinkHello) != hello.extensions.end();
         if (link.mux.isInitiator()) {
             if (hello.initiator || hello.device != session.peerId || hello.version != 2 ||
                 hello.binding != session.binding || (hello.required & ~hello.capabilities) != 0 ||
-                (hello.required & capHeartbeat) == 0 || (hello.required & ~localCapabilities) != 0) {
+                (hello.required & capHeartbeat) == 0 || (hello.required & ~capabilities) != 0) {
                 link.failed = true;
                 onLinkFailure(link);
                 return;
             }
             session.helloReceived = true;
-            session.capabilities = localCapabilities & hello.capabilities;
+            session.capabilities = capabilities;
             session.peerReceiveMaximum = hello.receiveMaximum;
             if (!session.readySent) {
                 sendControlOnLink(link, encodeControlReady(session.binding, true));
@@ -6999,14 +8828,14 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
         } else {
             if (!hello.initiator || hello.device != session.peerId || hello.version != 2 ||
                 (hello.required & ~hello.capabilities) != 0 ||
-                (hello.required & capHeartbeat) == 0 || (hello.required & ~localCapabilities) != 0) {
+                (hello.required & capHeartbeat) == 0 || (hello.required & ~capabilities) != 0) {
                 link.failed = true;
                 onLinkFailure(link);
                 return;
             }
             session.binding = hello.binding;
             session.helloReceived = true;
-            session.capabilities = localCapabilities & hello.capabilities;
+            session.capabilities = capabilities;
             session.peerReceiveMaximum = hello.receiveMaximum;
             ControlHello reply;
             reply.device = identity_->deviceId;
@@ -7016,7 +8845,7 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
             reply.capabilities = localCapabilities;
             reply.required = capHeartbeat;
             reply.receiveMaximum = 2 * 1024 * 1024;
-            appendWindowsRdpPort(reply, platform_);
+            appendPlatformExtensions(reply, platform_);
             sendControlOnLink(link, encodeControlHello(reply));
             if (!session.readySent) {
                 sendControlOnLink(link, encodeControlReady(session.binding, true));
@@ -7050,6 +8879,7 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
         case 4:
             if (session.pendingHeartbeat != 0 && envelope.nonce == session.pendingHeartbeat) {
                 session.pingRttMs = static_cast<std::int64_t>(nowMs() - session.pendingHeartbeatAt);
+                recordTrend(link, session.pingRttMs, false);
                 session.pendingHeartbeat = 0;
             }
             break;
@@ -7084,6 +8914,9 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
             if (session.active && (session.capabilities & capClipboardFiles) && envelope.payload.size() == 10 &&
                 std::memcmp(envelope.payload.data(), "DF2XFER1", 8) == 0 && envelope.payload[8] == 5 && envelope.payload[9] <= 1)
                 session.peerClipboardFiles = envelope.payload[9] != 0;
+            if (envelope.payload.size() >= 9 &&
+                (FileTransfer::isOfferTag(envelope.payload[8], link.revealNegotiated) || envelope.payload[8] == 3))
+                receiveMeshOffer(session, link, std::move(envelope.payload));
             break;
         case 16: {
             if (!session.active || (session.capabilities & capNetworkMembership) == 0) {
@@ -7095,9 +8928,24 @@ void Engine::handleMeshControlBody(MeshPeerSession& session, Link& link, const B
                 session.peerId, rec ? rec->name() : std::string("Mac"), envelope.payload);
             break;
         }
+        case systemAudioTag:
+            if (session.active) receiveSystemAudio(link, envelope);
+            break;
+        case trendTag:
+            if (session.active && link.trendAvailable && envelope.binding == link.inputBinding && envelope.payload.size() == 2) {
+                recordTrend(link, envelope.payload[0] | (envelope.payload[1] << 8), true);
+            }
+            break;
+        case groupPauseTag:
+            if (session.active && link.groupPauseAvailable && envelope.binding == link.inputBinding &&
+                envelope.payload.size() == 1 && envelope.payload.front() == 1) pauseInputGroup(&link);
+            break;
+        case screenActionTag:
+            if (session.active) receiveScreenAction(link, envelope);
+            break;
         case 17: {
             if (!session.active || (session.capabilities & capClipboardCollections) == 0 ||
-                !config_.clipboardEnabled) {
+                !canSyncCollections(session.peerId)) {
                 break;
             }
             const auto* rec = trustStore_.findTrusted(session.peerId);
@@ -7148,7 +8996,7 @@ void Engine::activateMeshSession(MeshPeerSession& session) {
     broadcastNetworkMembership();
     broadcastControllerPresence(true);
     session.collectionSync.reset();
-    if (config_.clipboardEnabled && (!rec || rec->clipboardEnabled) &&
+    if (canSyncCollections(session.peerId) && rec && rec->clipboardEnabled &&
         (session.capabilities & capClipboardCollections) != 0 && session.link) {
         pollCollectionSyncPeer(*session.link, session.binding, session.peerReceiveMaximum,
                                session.collectionSync, nowMs(), true);
@@ -7283,9 +9131,9 @@ void Engine::syncPrimaryToTrustStore() {
         rec->clipboardFilesEnabled = config_.clipboardFilesEnabled;
         rec->inputAllowed = config_.inputAllowed;
         rec->peerIncludedInLayout = config_.peerIncludedInLayout;
-        rec->hasPeerLayoutOffset = config_.hasPeerLayoutOffset;
-        rec->peerLayoutOffsetX = config_.peerLayoutOffsetX;
-        rec->peerLayoutOffsetY = config_.peerLayoutOffsetY;
+        rec->layout.hasOffset = config_.hasPeerLayoutOffset;
+        rec->layout.x = config_.peerLayoutOffsetX;
+        rec->layout.y = config_.peerLayoutOffsetY;
         rec->cachedPeerDisplays = config_.cachedPeerDisplays;
     }
 }
@@ -7313,9 +9161,9 @@ void Engine::loadPrimaryFromTrustStore(const DeviceId& peerId) {
     config_.clipboardFilesEnabled = rec->clipboardFilesEnabled;
     config_.inputAllowed = rec->inputAllowed;
     config_.peerIncludedInLayout = rec->peerIncludedInLayout;
-    config_.hasPeerLayoutOffset = rec->hasPeerLayoutOffset;
-    config_.peerLayoutOffsetX = rec->peerLayoutOffsetX;
-    config_.peerLayoutOffsetY = rec->peerLayoutOffsetY;
+    config_.hasPeerLayoutOffset = rec->layout.hasOffset;
+    config_.peerLayoutOffsetX = rec->layout.x;
+    config_.peerLayoutOffsetY = rec->layout.y;
     config_.cachedPeerDisplays = rec->cachedPeerDisplays;
 }
 
@@ -7339,6 +9187,7 @@ void Engine::demotePrimaryPeer() {
     demoted.peerShelfParticipant = shelfParticipant;
     demoted.peerClipboardFiles = clipboardParticipant;
     if (mainLink_) {
+        mainLink_->resetLayoutSession(true);
         demoted.link = std::move(mainLink_);
         demoted.link->label = "mesh";
         demoted.link->peerId = oldPrimary;
@@ -7421,8 +9270,9 @@ bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
         meshSessions_.erase(it);
         if (mainActive_) {
             if (supportsTransfer()) {
-                transfer_.connect(mainBinding_);
+                transfer_.connect(mainBinding_, mainLink_->revealNegotiated);
                 clipboardFiles_.connect(mainBinding_);
+                dragFiles_.connect(mainBinding_);
                 announceClipboardFiles();
             }
             setPhase(EnginePhase::active,
@@ -7463,6 +9313,7 @@ bool Engine::switchPrimaryPeer(const DeviceId& targetPeer) {
 }
 
 void Engine::forgetSinglePeer(const DeviceId& targetPeer) {
+    screenLinkPeers_.erase(targetPeer);
     if (!identity_) return;
     const bool wasPrimary = config_.trusted && config_.peer == targetPeer;
 
@@ -7520,6 +9371,7 @@ void Engine::forgetSinglePeer(const DeviceId& targetPeer) {
 }
 
 void Engine::forgetAllTrustedPeers() {
+    screenLinkPeers_.clear();
     if (!identity_) return;
     disconnect(false);
 #ifdef _WIN32

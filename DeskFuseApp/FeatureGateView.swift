@@ -43,7 +43,7 @@ extension NativeFeature {
     var bullets: [String] {
         switch self {
         case .input:
-            ["在接着键鼠的电脑上设为主控，按桌面位置排列屏幕。", "开启后，已配对的主控可以操作这台 Mac。"]
+            ["按实际位置排好屏幕，用任一台电脑的键鼠跨屏操作，也能直接拖动文件。", "开启后，已配对且获准的电脑可以操作这台 Mac。"]
         case .clipboard:
             ["与已配对的电脑同步文本、图片和文件，还能搜索本机历史。", "带敏感标记的内容也可能同步，但不会写入历史。"]
         case .remoteControl:

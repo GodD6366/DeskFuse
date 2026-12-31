@@ -32,6 +32,8 @@ public interface IAppShell
 
     void Navigate(NavPage page);
     void SetFileShelfEnabled(bool enabled);
+    bool PasteAsFileEnabled { get; }
+    void SetPasteAsFileEnabled(bool enabled);
     void NavigateSettings(SettingsTab tab);
     void ShowSupportLinks(FrameworkElement anchor);
     void ShowToast(string message);
@@ -48,6 +50,9 @@ public interface IAppShell
     string ThemePreference { get; }
     int KeepAwakeMode { get; }
     bool SetKeepAwakeMode(int mode);
+    int PointerTrailMode { get; }
+    int PointerTrailDurationMs { get; }
+    bool SetPointerTrail(int mode, int durationMs);
     bool HistoryHotkeyEnabled { get; }
     bool HistoryHotkeyRegistered { get; }
     bool HistoryHotkeyIsDefault { get; }

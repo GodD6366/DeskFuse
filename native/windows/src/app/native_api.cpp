@@ -276,6 +276,7 @@ DFW_API char* dfw_get_state_json(DfwHandle* handle) {
         root["clipboardFilesEnabled"] = Json(s.clipboardFilesEnabled);
         root["clipboardNoticeRevision"] = Json(static_cast<std::int64_t>(s.clipboardNoticeRevision));
         root["clipboardNotice"] = Json(s.clipboardNotice);
+        root["newPairingPaused"] = Json(s.newPairingPaused);
         root["fileShelfEnabled"] = Json(s.fileShelfEnabled);
         root["clipboardEnabled"] = Json(s.clipboardEnabled);
         root["inputAllowed"] = Json(s.inputAllowed);
@@ -284,7 +285,24 @@ DFW_API char* dfw_get_state_json(DfwHandle* handle) {
         root["controlledByMac"] = Json(s.controlledByMac);
         root["inputRoleState"] = Json(roleStateName(s.inputRoleState));
         root["inputControllerName"] = Json(s.inputControllerName);
+        root["freeHandoff"] = Json(s.freeHandoff);
+        root["handoffReady"] = Json(s.handoffReady);
+        root["fileDragAvailable"] = Json(s.fileDragAvailable);
+        root["groupPauseEnabled"] = Json(s.groupPauseEnabled);
+        root["inputEmergencyPaused"] = Json(s.inputEmergencyPaused);
+        root["shareLocalKeyboard"] = Json(s.shareLocalKeyboard);
+        root["shareLocalMouse"] = Json(s.shareLocalMouse);
         root["localControllerEnabled"] = Json(s.localControllerEnabled);
+        root["pointerResistance"] = Json(s.pointer.resistance);
+        root["pointerCorners"] = Json(s.pointer.corners);
+        root["pointerGain"] = Json(s.pointer.gain);
+        root["pointerPollLimit"] = Json(s.pointer.pollLimit);
+        root["pointerFullScreenGuard"] = Json(s.pointer.fullScreenGuard);
+        root["pointerShortcuts"] = Json(s.pointer.shortcuts);
+        root["pointerSwapModifiers"] = Json(s.pointer.swapModifiers);
+        root["canUndoLayout"] = Json(s.canUndoLayout);
+        root["canRedoLayout"] = Json(s.canRedoLayout);
+        root["pointerLocked"] = Json(s.pointerLocked);
         root["screenCrossingEnabled"] = Json(s.screenCrossingEnabled);
         root["peerIncludedInLayout"] = Json(s.peerIncludedInLayout);
         root["peerReceiverPaused"] = Json(s.peerReceiverPaused);
@@ -332,6 +350,7 @@ DFW_API char* dfw_get_state_json(DfwHandle* handle) {
         transfer["phase"] = Json(transferPhaseName(s.transfer.phase));
         transfer["offerId"] = Json(uuidString(s.transfer.offerId));
         transfer["outgoing"] = Json(s.transfer.outgoing);
+        transfer["senderName"] = Json(s.transfer.senderName);
         transfer["filename"] = Json(s.transfer.filename);
         transfer["totalBytes"] = Json(static_cast<std::int64_t>(s.transfer.totalBytes));
         transfer["transferredBytes"] = Json(static_cast<std::int64_t>(s.transfer.transferredBytes));
@@ -360,6 +379,18 @@ DFW_API char* dfw_get_state_json(DfwHandle* handle) {
             for (const auto& p : s.peers) {
                 Json::Object item;
                 item["deviceKey"] = Json(p.deviceKey);
+                item["transferAvailable"] = Json(p.transferAvailable);
+                item["systemAudioAvailable"] = Json(p.systemAudioAvailable);
+                item["playbackVolume"] = Json(static_cast<std::int64_t>(p.playbackVolume));
+                item["systemAudioMode"] = Json(static_cast<std::int64_t>(p.systemAudioMode));
+                item["systemAudioStatus"] = Json(p.systemAudioStatus);
+                item["screenLinkAvailable"] = Json(p.screenLinkAvailable);
+                item["trendAvailable"] = Json(p.trendAvailable);
+                item["shareTrend"] = Json(p.shareTrend);
+                item["shortTrend"] = Json(p.shortTrend);
+                item["longTrend"] = Json(p.longTrend);
+                item["screenLinkEnabled"] = Json(p.screenLinkEnabled);
+                item["screenLinkStatus"] = Json(p.screenLinkStatus);
                 item["name"] = Json(p.name);
                 item["connected"] = Json(p.connected);
                 item["connecting"] = Json(p.connecting);
@@ -375,6 +406,8 @@ DFW_API char* dfw_get_state_json(DfwHandle* handle) {
                 item["mainPort"] = Json(static_cast<std::int64_t>(p.mainPort));
                 item["listenPort"] = Json(static_cast<std::int64_t>(p.listenPort));
                 item["clipboardEnabled"] = Json(p.clipboardEnabled);
+                item["clipboardSend"] = Json(p.clipboardSend);
+                item["clipboardReceive"] = Json(p.clipboardReceive);
                 item["inputAllowed"] = Json(p.inputAllowed);
                 item["status"] = Json(p.status);
                 peersArr.emplace_back(std::move(item));
@@ -519,6 +552,42 @@ DFW_API void dfw_disconnect_peer(DfwHandle* handle, const char* device_key_utf8)
     });
 }
 
+DFW_API void dfw_set_share_trend(DfwHandle* handle, const char* device_key_utf8, int enabled) {
+    if (!handle || !handle->engine || !device_key_utf8 || !*device_key_utf8) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::setShareTrend,
+        .enabled = enabled != 0, .itemId = device_key_utf8});
+}
+
+DFW_API void dfw_set_playback_volume(DfwHandle* handle, const char* device_key_utf8, int volume) {
+    if (!handle || !handle->engine || !device_key_utf8 || !*device_key_utf8 || volume < 0 || volume > 100) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::setPlaybackVolume,
+        .playbackVolume = volume, .itemId = device_key_utf8});
+}
+
+DFW_API void dfw_set_system_audio(DfwHandle* handle, const char* device_key_utf8, int mode) {
+    if (!handle || !handle->engine || !device_key_utf8 || !*device_key_utf8 || mode < 0 || mode > 2) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::setSystemAudio,
+        .systemAudioMode = mode, .itemId = device_key_utf8});
+}
+
+DFW_API void dfw_set_screen_link(DfwHandle* handle, const char* device_key_utf8, int enabled) {
+    if (!handle || !handle->engine || !device_key_utf8 || !*device_key_utf8) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::setScreenLink,
+        .enabled = enabled != 0, .itemId = device_key_utf8});
+}
+
+DFW_API void dfw_request_screen_action(DfwHandle* handle, const char* device_key_utf8, int lock) {
+    if (!handle || !handle->engine || !device_key_utf8 || !*device_key_utf8) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::requestScreenAction,
+        .enabled = lock != 0, .itemId = device_key_utf8});
+}
+
+DFW_API void dfw_screen_session_changed(DfwHandle* handle, int locked) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::screenSessionChanged,
+        .enabled = locked != 0});
+}
+
 DFW_API void dfw_forget_peer(DfwHandle* handle, const char* device_key_utf8) {
     if (!handle || !handle->engine) return;
     handle->engine->post(EngineCommand{
@@ -540,6 +609,11 @@ DFW_API void dfw_wait_for_peer_connection(DfwHandle* handle, const char* device_
     });
 }
 
+DFW_API void dfw_set_new_pairing_paused(DfwHandle* handle, int paused) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::setNewPairingPaused, .enabled = paused != 0});
+}
+
 DFW_API void dfw_set_file_shelf_enabled(DfwHandle* handle, int enabled) {
     if (handle && handle->engine)
         handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::setFileShelf, .enabled = enabled != 0});
@@ -557,6 +631,15 @@ DFW_API void dfw_log_event(DfwHandle* handle, const char* category, const char* 
     catch (...) { /* Logging must not interrupt the UI action. */ }
 }
 
+DFW_API void dfw_set_clipboard_direction(DfwHandle* handle, const char* peer, int sending, int receiving) {
+    if (!handle || !handle->engine || !peer || !*peer) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::setClipboardDirection,
+        .clipboardSend = sending != 0,
+        .clipboardReceive = receiving != 0,
+        .itemId = peer,
+    });
+}
 DFW_API void dfw_set_clipboard_sync(DfwHandle* handle, int enabled) {
     if (!handle || !handle->engine) return;
     handle->engine->post(EngineCommand{
@@ -578,6 +661,28 @@ DFW_API void dfw_toggle_control_mac(DfwHandle* handle) {
     handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::controlMac});
 }
 
+DFW_API void dfw_set_local_input_sharing(DfwHandle* handle, int keyboard, int enabled) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{
+        .kind = keyboard ? EngineCommand::Kind::setShareLocalKeyboard : EngineCommand::Kind::setShareLocalMouse,
+        .enabled = enabled != 0,
+    });
+}
+DFW_API void dfw_set_group_pause_enabled(DfwHandle* handle, int enabled) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::setGroupPauseEnabled, .enabled = enabled != 0});
+}
+
+DFW_API void dfw_resume_input_locally(DfwHandle* handle) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::resumeInputLocally});
+}
+
+DFW_API void dfw_set_free_handoff(DfwHandle* handle, int enabled) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::setFreeHandoff, .enabled = enabled != 0});
+}
+
 DFW_API void dfw_enable_local_controller(DfwHandle* handle) {
     if (!handle || !handle->engine) return;
     handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::enableLocalController});
@@ -596,6 +701,12 @@ DFW_API void dfw_close_incoming_control(DfwHandle* handle) {
 DFW_API void dfw_resume_incoming_control(DfwHandle* handle) {
     if (!handle || !handle->engine) return;
     handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::resumeIncomingControl});
+}
+
+DFW_API void dfw_set_pointer_option(DfwHandle* handle, int option, int value) {
+    if (!handle || !handle->engine || option < 0 || option > 9 || value < 0 || value > 500) return;
+    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::setPointerOption,
+        .pointerOption = option, .pointerValue = value});
 }
 
 DFW_API void dfw_set_screen_crossing(DfwHandle* handle, int enabled) {
@@ -649,6 +760,49 @@ DFW_API void dfw_move_peer_layout(DfwHandle* handle, double dx, double dy) {
         .dx = dx,
         .dy = dy,
     });
+}
+
+DFW_API char* dfw_preview_scale_layout(DfwHandle* handle, int is_local, double scale, int corner) {
+    if (!handle || !handle->engine) return dupString("{}");
+    try {
+        return dupString(handle->engine->previewScaleLayout({is_local != 0, scale, corner}).dump());
+    } catch (...) {
+        return dupString("{}");
+    }
+}
+
+DFW_API void dfw_scale_layout(DfwHandle* handle, int is_local, double scale, int corner, std::uint64_t revision) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::scaleLayout,
+        .layoutScale = {is_local != 0, scale, corner},
+        .layoutRevision = revision,
+    });
+}
+
+DFW_API void dfw_project_layout(DfwHandle* handle, int kind, int is_local, double x, double y, int corner, std::uint64_t revision) {
+    if (!handle || !handle->engine || kind < 0 || kind > 3) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::projectLayout,
+        .dx = x,
+        .dy = y,
+        .layoutScale = {is_local != 0, x, corner},
+        .layoutRevision = revision,
+        .projectionKind = kind,
+    });
+}
+
+DFW_API char* dfw_layout_projection_json(DfwHandle* handle) {
+    if (!handle || !handle->engine) return dupString("{}");
+    try {
+        return dupString(handle->engine->layoutProjectionJson());
+    } catch (...) {
+        return dupString("{}");
+    }
+}
+
+DFW_API std::uint64_t dfw_layout_projection_revision(DfwHandle* handle) {
+    return handle && handle->engine ? handle->engine->layoutProjectionRevision() : 0;
 }
 
 DFW_API void dfw_request_wallpapers(DfwHandle* handle) {
@@ -814,7 +968,8 @@ static void fileCommand(DfwHandle* handle, EngineCommand::Kind kind, const char*
     if (peer) command.itemId = peer;
     if (array) {
         auto json = Json::parse(array);
-        if (!json || !json->isArray() || json->asArray().size() > (kind == EngineCommand::Kind::sendFile ? 4096u : 128u)) return;
+        const bool sending = kind == EngineCommand::Kind::sendFile || kind == EngineCommand::Kind::sendExplorerFiles;
+        if (!json || !json->isArray() || json->asArray().size() > (sending ? 4096u : 128u)) return;
         for (const auto& value : json->asArray()) {
             if (!value.isString() || value.asString().empty()) return;
             command.itemIds.push_back(value.asString());
@@ -845,6 +1000,23 @@ DFW_API void dfw_send_files_to(DfwHandle* handle, const char* paths_json, const 
     if (paths_json && peer_key && *peer_key)
         fileCommand(handle, EngineCommand::Kind::sendFile, paths_json, peer_key);
 }
+DFW_API void dfw_send_explorer_files(DfwHandle* handle, const char* paths_json, const char* peer_key) {
+    if (paths_json && peer_key && *peer_key)
+        fileCommand(handle, EngineCommand::Kind::sendExplorerFiles, paths_json, peer_key);
+}
+DFW_API char* dfw_take_download_reveal(DfwHandle* handle) {
+    if (!handle || !handle->engine) return nullptr;
+    try {
+        const auto paths = handle->engine->takeDownloadReveal();
+        if (paths.empty()) return nullptr;
+        Json::Array roots;
+        roots.reserve(paths.size());
+        for (const auto& path : paths) roots.emplace_back(pathToUtf8(path));
+        return dupString(Json(std::move(roots)).dump());
+    } catch (...) {
+        return nullptr;
+    }
+}
 DFW_API void dfw_set_clipboard_files_enabled(DfwHandle* handle, const char* peer, int enabled) {
     if (handle && handle->engine && peer && *peer)
         handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::setClipboardFiles, .enabled = enabled != 0, .itemId = peer});
@@ -874,6 +1046,15 @@ DFW_API void dfw_cancel_transfer(DfwHandle* handle, const char* offer_id) {
         handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::cancelTransfer, .offerId = *id});
 }
 
+DFW_API void dfw_respond_to_file_offer(DfwHandle* handle, const char* offer_id, int accept) {
+    if (!handle || !handle->engine || !offer_id) return;
+    if (const auto id = parseUuid(offer_id); id && *id != Uuid{}) {
+        handle->engine->post(EngineCommand{
+            .kind = accept ? EngineCommand::Kind::acceptToDownloads : EngineCommand::Kind::declineFile,
+            .offerId = *id});
+    }
+}
+
 DFW_API void dfw_accept_file_to_downloads(DfwHandle* handle) {
     if (!handle || !handle->engine) return;
     std::lock_guard lock(handle->offerMutex);
@@ -892,7 +1073,9 @@ DFW_API void dfw_accept_file(DfwHandle* handle, const char* dest_path_utf8) {
 
 DFW_API void dfw_decline_file(DfwHandle* handle) {
     if (!handle || !handle->engine) return;
-    handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::declineFile});
+    std::lock_guard lock(handle->offerMutex);
+    if (handle->displayedOffer != Uuid{})
+        handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::declineFile, .offerId = handle->displayedOffer});
 }
 
 DFW_API void dfw_copy_history_item(DfwHandle* handle, const char* item_id) {

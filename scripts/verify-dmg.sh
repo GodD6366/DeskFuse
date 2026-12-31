@@ -114,6 +114,7 @@ HELPER_BINARIES=(
   "$CONTENTS_DIR/Helpers/DeskFuseUpdateHelper"
   "$CONTENTS_DIR/Helpers/DeskFuseRemoteAppDock"
   "$CONTENTS_DIR/Helpers/deskfuse"
+  "$CONTENTS_DIR/PlugIns/DeskFuseFinder.appex/Contents/MacOS/DeskFuseFinder"
 )
 ALL_BINARIES=("$BINARY_PATH" "${HELPER_BINARIES[@]}")
 for bin in "${ALL_BINARIES[@]}"; do

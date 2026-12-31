@@ -1036,6 +1036,10 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
     // MARK: - 保存、编辑、在预览中打开、发送到设备与工作流（与 v1 ClipboardItemActions 对齐）
 
     private func loadMaterializedForAction(_ entry: HistoryEntry) async throws -> MaterializedClipboard {
+        try await Self.loadMaterializedForAction(entry, runtime: runtime)
+    }
+
+    private static func loadMaterializedForAction(_ entry: HistoryEntry, runtime: AppRuntime) async throws -> MaterializedClipboard {
         guard let session = runtime.session else { throw AppActionError.sessionUnavailable }
         do {
             return try await session.publication(entry.id)
@@ -1048,42 +1052,49 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
     }
 
     private func saveEntry(_ entry: HistoryEntry) {
-        let hasImage = HistoryMasonryLayout.hasImage(entry)
+        guard !entry.formats.contains(FinderHistoryReference.format) else { return }
         closePanel()
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                let materialized = try await self.loadMaterializedForAction(entry)
-                if hasImage {
-                    let png = materialized.bytes["public.png"]
-                    let tiff = materialized.bytes["public.tiff"]
-                    guard let data = png ?? tiff else { throw HistoryError.missingBlob }
-                    let type: UTType = png != nil ? .png : .tiff
-                    let name = png != nil ? "剪贴板图片.png" : "剪贴板图片.tiff"
-                    await Self.presentSavePanel(data: data, name: name, types: [type])
-                } else {
-                    let data = materialized.bytes["public.utf8-plain-text"] ?? Data(entry.preview.utf8)
-                    await Self.presentSavePanel(data: data, name: "剪贴板文本.txt", types: [.plainText])
-                }
-            } catch {
-                self.runtime.recordFailure(error)
-            }
-        }
+        Self.saveFile(entry, runtime: runtime)
     }
 
-    private static func presentSavePanel(data: Data, name: String, types: [UTType]) async {
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = types
-        panel.canCreateDirectories = true
-        panel.nameFieldStringValue = name
-        NSApp.activate(ignoringOtherApps: true)
-        let url: URL? = await withCheckedContinuation { continuation in
-            panel.begin { response in
-                continuation.resume(returning: response == .OK ? panel.url : nil)
+    /// Popup and main history cards export the same full payload. A preview may
+    /// be truncated and must never be substituted for the original content.
+    static func saveFile(_ entry: HistoryEntry, runtime: AppRuntime) {
+        Task { @MainActor in
+            do {
+                let materialized = try await loadMaterializedForAction(entry, runtime: runtime)
+                let choices: [(String, String, UTType)]
+                if HistoryMasonryLayout.hasImage(entry) {
+                    choices = [("public.png", "剪贴板图片.png", .png), ("public.tiff", "剪贴板图片.tiff", .tiff)]
+                } else {
+                    choices = [("public.utf8-plain-text", "剪贴板文本.txt", .plainText),
+                               ("public.rtf", "剪贴板文本.rtf", .rtf), ("public.html", "剪贴板文本.html", .html)]
+                }
+                guard let (key, name, type) = choices.first(where: { materialized.bytes[$0.0]?.isEmpty == false }),
+                      let data = materialized.bytes[key] else { throw HistoryError.missingBlob }
+                let panel = NSSavePanel()
+                panel.allowedContentTypes = [type]
+                panel.canCreateDirectories = true
+                panel.nameFieldStringValue = name
+                NSApp.activate(ignoringOtherApps: true)
+                let url: URL? = await withCheckedContinuation { continuation in
+                    panel.begin { response in
+                        continuation.resume(returning: response == .OK ? panel.url : nil)
+                    }
+                }
+                guard let url else { return }
+                try await Task.detached(priority: .utility) { try data.write(to: url, options: .atomic) }.value
+            } catch {
+                runtime.recordFailure(error)
+                let alert = NSAlert()
+                alert.messageText = "无法保存剪贴板内容"
+                alert.informativeText = error is HistoryError
+                    ? "没有取得完整内容，请连接来源设备后重试。"
+                    : "请检查目标文件夹的写入权限和可用空间后重试。"
+                NSApp.activate(ignoringOtherApps: true)
+                alert.runModal()
             }
         }
-        guard let url else { return }
-        try? data.write(to: url, options: .atomic)
     }
 
     private func openInPreview(_ entry: HistoryEntry) {
@@ -1170,6 +1181,10 @@ final class HistoryPanelController: NSWindowController, NSWindowDelegate {
     private func sendEntry(_ entry: HistoryEntry, to peerID: DeviceID) {
         guard let peerSession = runtime.peerSession(forFingerprint: peerID.fingerprint) else {
             model.showStatus("目标设备未连接。", error: true)
+            return
+        }
+        guard peerSession.canSendClipboard else {
+            model.showStatus("此设备未开启剪贴板发送，请在设备页调整同步方向。", error: true)
             return
         }
         Task { @MainActor [weak self] in

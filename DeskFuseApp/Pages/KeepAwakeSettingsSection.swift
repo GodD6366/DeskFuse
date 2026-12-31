@@ -14,7 +14,7 @@ struct KeepAwakeSettingsRow: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            DFSettingRow(title: "保持唤醒", detail: "“控制时”包括控制和被控。仅阻止自动休眠。") {
+            DFSettingRow(title: "保持唤醒", detail: "“控制时”包括发送和接收键鼠。仅阻止自动休眠。") {
                 DFMenuPicker(
                     accessibilityLabel: "保持唤醒",
                     options: KeepAwakeMenu.options,

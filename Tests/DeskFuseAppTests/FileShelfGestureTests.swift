@@ -70,6 +70,13 @@ struct FileShelfGestureTests {
         #expect(controller.preparingCount == 0)
     }
 
+    private func enableShelf(_ runtime: AppRuntime) async throws {
+        runtime.start()
+        for _ in 0..<200 where !runtime.isReady { try await Task.sleep(for: .milliseconds(20)) }
+        try #require(runtime.isReady)
+        runtime.updatePreferences { $0.fileShelfEnabled = true }
+    }
+
     @Test func pendingDownloadsDoNotBlockReadyNativeDragTargets() async throws {
         _ = NSApplication.shared
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -80,6 +87,7 @@ struct FileShelfGestureTests {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         let runtime = AppRuntime(directory: directory, board: board, ephemeral: true)
+        try await enableShelf(runtime)
         let controller = runtime.fileShelf
         controller.add([files[0]])
         controller.addRemote([files[1]])
@@ -103,6 +111,7 @@ struct FileShelfGestureTests {
         controller.toggleExpanded()
         for _ in 0..<50 where !files.allSatisfy({ hits([$0]) }) { try await Task.sleep(for: .milliseconds(20)) }
         #expect(files.allSatisfy { hits([$0]) })
+        try await runtime.close()
     }
 
     @Test func thumbnailAndSpaceFollowTheStackAndClickedTile() async throws {
@@ -113,6 +122,7 @@ struct FileShelfGestureTests {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         let runtime = AppRuntime(directory: directory, board: board, ephemeral: true)
+        try await enableShelf(runtime)
         let controller = runtime.fileShelf
         defer { controller.stop() }
         let document = directory.appendingPathComponent("one.txt")
@@ -166,13 +176,15 @@ struct FileShelfGestureTests {
         controller.hideRemote()
         #expect(!controller.preview.isVisible)
         #expect(controller.shelf.urls == [picture])
+        try await runtime.close()
     }
 
-    @Test func remoteShowIsIdempotentAndNeverEchoesAReveal() throws {
+    @Test func remoteShowIsIdempotentAndNeverEchoesAReveal() async throws {
         _ = NSApplication.shared
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         let runtime = AppRuntime(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString), board: board, ephemeral: true)
+        try await enableShelf(runtime)
         _ = runtime.devicesModel()
         let controller = runtime.fileShelf
         defer { controller.stop() }
@@ -193,13 +205,15 @@ struct FileShelfGestureTests {
         #expect(!panel.isVisible)
         controller.toggle(runtime: runtime)
         #expect(reveals == 1)
+        try await runtime.close()
     }
 
-    @Test func glassShellUsesCutoutOuterShadowAndPassThroughMargin() throws {
+    @Test func glassShellUsesCutoutOuterShadowAndPassThroughMargin() async throws {
         _ = NSApplication.shared
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         let runtime = AppRuntime(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString), board: board, ephemeral: true)
+        try await enableShelf(runtime)
         let controller = runtime.fileShelf
         controller.show(runtime: runtime)
         defer { controller.stop() }
@@ -232,6 +246,7 @@ struct FileShelfGestureTests {
                 }
             }
         }
+        try await runtime.close()
     }
 
     @Test func normalizedAnchorMapsConsistentlyAcrossDifferentScreens() {
@@ -261,7 +276,7 @@ struct FileShelfGestureTests {
         #expect(abs(roundTripped.x - mid.x) < 0.01 && abs(roundTripped.y - mid.y) < 0.01)
     }
 
-    @Test func repositionBroadcastsNewAnchorAndClearEmptiesShelf() throws {
+    @Test func repositionBroadcastsNewAnchorAndClearEmptiesShelf() async throws {
         _ = NSApplication.shared
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -274,6 +289,7 @@ struct FileShelfGestureTests {
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         let runtime = AppRuntime(directory: directory, board: board, ephemeral: true)
+        try await enableShelf(runtime)
         _ = runtime.devicesModel()
         let controller = runtime.fileShelf
         defer { controller.stop() }
@@ -299,13 +315,15 @@ struct FileShelfGestureTests {
         #expect(controller.shelf.urls.isEmpty)
         #expect(removedBatches.flatMap { $0 } == [fileA, fileB])
         #expect(FileManager.default.fileExists(atPath: fileA.path) && FileManager.default.fileExists(atPath: fileB.path))
+        try await runtime.close()
     }
 
-    @Test func hideRemoteDoesNotEchoLocalClose() {
+    @Test func hideRemoteDoesNotEchoLocalClose() async throws {
         _ = NSApplication.shared
         let board = NSPasteboard.withUniqueName()
         defer { board.releaseGlobally() }
         let runtime = AppRuntime(directory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString), board: board, ephemeral: true)
+        try await enableShelf(runtime)
         _ = runtime.devicesModel()
         let controller = runtime.fileShelf
         defer { controller.stop() }
@@ -318,6 +336,7 @@ struct FileShelfGestureTests {
         controller.show(runtime: runtime)
         controller.close()
         #expect(!controller.isVisible && localCloses == 1)
+        try await runtime.close()
     }
 
     @Test func disabledFileShelfRejectsEveryPresentationEntryPoint() async throws {

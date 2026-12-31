@@ -259,11 +259,12 @@ public actor TransferReceiveStore {
         let roots = job.manifest.entries.filter { !$0.path.contains("/") }.map { url.appendingPathComponent($0.path, isDirectory: $0.kind == .directory) }
         return TransferMaterialization(transferID: transferID, protection: token, roots: roots)
     }
-    public func deliver(transferID: UUID, source: DeviceID, manifestHash: Data, to destination: TransferDeliveryTarget) throws {
+    @discardableResult
+    public func deliver(transferID: UUID, source: DeviceID, manifestHash: Data, to destination: TransferDeliveryTarget) throws -> [URL] {
         let job = try authorized(transferID, source: source, hash: manifestHash)
         guard job.status.phase == .verified else { throw TransferError.integrityFailure }
         let tree = job.materialized ? try job.directory.child("files") : nil
-        try TransferDelivery.write(job.manifest, to: destination) { index, components in
+        return try TransferDelivery.write(job.manifest, to: destination) { index, components in
             if let tree, let name = components.last {
                 return try Self.directory(in: tree, components: Array(components.dropLast())).openFile(name)
             }
@@ -272,14 +273,19 @@ public actor TransferReceiveStore {
     }
 
     public func saveToDownloads(transferID: UUID, source: DeviceID, manifestHash: Data, directory: URL) throws -> TransferReceiveStatus {
+        try saveDownloadBatch(transferID: transferID, source: source, manifestHash: manifestHash, directory: directory).status
+    }
+
+    /// A retried or repeated receipt must not reselect a previous download.
+    public func saveDownloadBatch(transferID: UUID, source: DeviceID, manifestHash: Data, directory: URL) throws
+        -> (status: TransferReceiveStatus, newRoots: [URL]) {
         let job = try authorized(transferID, source: source, hash: manifestHash)
-        if !job.savedToDownloads {
-            let target = try TransferDeliveryTarget(directory, for: job.manifest)
-            try deliver(transferID: transferID, source: source, manifestHash: manifestHash, to: target)
-            try job.directory.atomicWrite("downloads.saved", data: Data())
-            job.savedToDownloads = true
-        }
-        return job.status
+        guard !job.savedToDownloads else { return (job.status, []) }
+        let target = try TransferDeliveryTarget(directory, for: job.manifest)
+        let roots = try deliver(transferID: transferID, source: source, manifestHash: manifestHash, to: target)
+        try job.directory.atomicWrite("downloads.saved", data: Data())
+        job.savedToDownloads = true
+        return (job.status, roots)
     }
 
     /// Startup-only reconciliation after reading this app's current file marker.

@@ -69,6 +69,13 @@ struct File {
     std::vector<Entry> entries;
     std::uint64_t size = 0, chunk = transferChunkSmall;
     std::size_t roots = 0;
+    bool reveal = false;
+
+    FileTransferSnapshot offered() const {
+        return {.phase = FileTransferPhase::offered, .offerId = id,
+                .filename = roots == 1 ? entries.front().name : std::to_string(roots) + " 个项目",
+                .totalBytes = size};
+    }
 
     void validate() {
         if (entries.empty() || entries.size() > 4096) throw WireError("文件项目数超限");
@@ -104,7 +111,7 @@ struct File {
             if (!entry.directory) dto["sha256"] = base64Encode(entry.hash);
             list.emplace_back(std::move(dto));
         }
-        auto data = packet(controlMagic, 1);
+        auto data = packet(controlMagic, reveal ? FileTransfer::revealOfferTag : 1);
         append(data, Json(Json::Object{{"version", chunk == transferChunkSmall ? 1 : 2}, {"transferID", uuidString(id)},
             {"chunkBytes", static_cast<int>(chunk)}, {"entries", std::move(list)}, {"sha256", base64Encode(hash)}}).dump());
         return data;
@@ -149,6 +156,7 @@ std::optional<File> readOffer(const Bytes& data, File& identity) {
     if (!((version == 1 && chunkBytes == transferChunkSmall) || (version == 2 && chunkBytes == transferChunkLarge)) ||
         !entries || !entries->isArray() || entries->asArray().empty() || entries->asArray().size() > 4096) return {};
     File file; file.id = *id; file.hash = *hash; file.chunk = static_cast<std::uint64_t>(chunkBytes);
+    file.reveal = data[8] == FileTransfer::revealOfferTag;
     for (const auto& entry : entries->asArray()) {
         auto name = field(entry, "path"); const auto size = number(entry, "byteCount"), kind = number(entry, "kind");
         auto content = base64Decode(field(entry, "sha256"));
@@ -211,6 +219,7 @@ struct FileTransfer::Impl {
     ~Impl() { clear(); }
     FileTransferCallbacks callbacks;
     std::optional<Binding> binding;
+    bool revealNegotiated = false;
     FileTransferSnapshot state;
     std::optional<File> file;
     std::optional<Uuid> shelfItem;
@@ -271,10 +280,12 @@ struct FileTransfer::Impl {
             if (GetFileAttributesW(path.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) throw WireError("不支持链接文件");
 #endif
             const bool directory = is_directory(type);
-            if ((!is_regular_file(type) && !directory) || file->entries.size() >= 4096)
-                throw WireError("只支持普通文件和最多 4096 项的文件夹");
-            const auto relative = path.lexically_relative(scan->parent).generic_u8string();
-            file->entries.push_back({{relative.begin(), relative.end()}, directory, directory ? 0 : std::filesystem::file_size(path)});
+            if (root || !is_regular_file(type) || path.filename() != ".DS_Store") {
+                if ((!is_regular_file(type) && !directory) || file->entries.size() >= 4096)
+                    throw WireError("只支持普通文件和最多 4096 项的文件夹");
+                const auto relative = path.lexically_relative(scan->parent).generic_u8string();
+                file->entries.push_back({{relative.begin(), relative.end()}, directory, directory ? 0 : std::filesystem::file_size(path)});
+            }
             if (root) {
                 if (!sourceParents.emplace(file->entries.back().name, scan->parent).second)
                     throw WireError("所选项目重名，请分开发送");
@@ -438,8 +449,10 @@ struct FileTransfer::Impl {
     void nextFile() {
         while (fileIndex < file->entries.size() && file->entries[fileIndex].directory) ++fileIndex;
         if (fileIndex == file->entries.size()) {
+            std::vector<std::filesystem::path> published;
             if (downloads) {
                 state.savedPath = destination;
+                if (file->reveal) published.reserve(file->roots);
                 for (const auto& entry : file->entries) if (entry.name.find('/') == std::string::npos) {
                     const auto name = portablePath(entry.name);
                     auto target = destination / name;
@@ -452,13 +465,19 @@ struct FileTransfer::Impl {
                         target = destination / disambiguated;
                     }
                     if (file->roots == 1) state.savedPath = target;
+                    if (file->reveal) published.push_back(std::move(target));
                 }
             } else {
                 if (!publish(temporary, destination)) throw WireError("无法保存文件，目标位置可能已有同名文件");
                 state.savedPath = destination;
             }
             callbacks.sendControl(file->control(2, 4));
-            end(FileTransferPhase::completed); return;
+            end(FileTransferPhase::completed);
+            if (!published.empty() && binding && callbacks.revealDownloads) {
+                try { callbacks.revealDownloads(*binding, std::move(published)); }
+                catch (const std::exception&) { report("reveal-unavailable", "WARN"); }
+            }
+            return;
         }
         output.clear(); output.open(stagingPath(fileIndex), std::ios::binary | std::ios::trunc);
         if (!output) throw WireError("无法写入接收文件");
@@ -592,9 +611,15 @@ struct FileTransfer::Impl {
 FileTransfer::FileTransfer(FileTransferCallbacks callbacks) : impl_(std::make_unique<Impl>(std::move(callbacks))) {}
 FileTransfer::~FileTransfer() = default;
 
-void FileTransfer::connect(Binding binding) { disconnect(); impl_->binding = binding; impl_->state.phase = FileTransferPhase::idle; }
+void FileTransfer::connect(Binding binding, bool revealNegotiated) {
+    disconnect();
+    impl_->binding = binding;
+    impl_->revealNegotiated = revealNegotiated;
+    impl_->state.phase = FileTransferPhase::idle;
+}
 void FileTransfer::disconnect() {
     if (impl_->file) impl_->report("disconnected", "WARN");
+    impl_->revealNegotiated = false;
     impl_->clear(); impl_->binding.reset(); impl_->state = {};
 }
 
@@ -603,7 +628,7 @@ bool FileTransfer::send(std::filesystem::path path, std::optional<Uuid> shelfIte
 }
 
 bool FileTransfer::sendMany(const std::vector<std::filesystem::path>& paths, bool clipboard,
-                            std::optional<Uuid> shelfItem) {
+                            std::optional<Uuid> shelfItem, bool fromExplorer) {
     auto& job = *impl_;
     if (!job.binding || job.file || paths.empty() || paths.size() > 4096) return false;
     try {
@@ -614,6 +639,7 @@ bool FileTransfer::sendMany(const std::vector<std::filesystem::path>& paths, boo
         job.state = {.phase = FileTransferPhase::preparing, .outgoing = true, .filename = name};
         job.linkMode = job.linkNegotiated();
         File manifest; manifest.id = randomUuid();
+        manifest.reveal = fromExplorer && job.revealNegotiated && !clipboard && !shelfItem;
         manifest.chunk = job.linkMode && job.callbacks.largeChunks && job.callbacks.largeChunks() ? transferChunkLarge : transferChunkSmall;
         job.file = std::move(manifest);
         job.scan = Impl::Scan{paths};
@@ -665,22 +691,37 @@ bool FileTransfer::decline() {
     job.end(FileTransferPhase::declined); return true;
 }
 
-void FileTransfer::onControl(Bytes data, bool singleRootOnly) {
+std::optional<PendingFileOffer> FileTransfer::inspectOffer(Bytes data, bool revealNegotiated) {
+    if (!matches(data, controlMagic) || data.size() > transferMaximumBody || !isOfferTag(data[8], revealNegotiated)) return {};
+    File identity;
+    const auto file = readOffer(data, identity);
+    if (!file) return {};
+    return PendingFileOffer{file->offered(), std::move(data), file->control(3), file->control(2, 2)};
+}
+
+void FileTransfer::onControl(Bytes data, bool singleRootOnly,
+                             const std::map<std::string, bool>* expectedRoots) {
     auto& job = *impl_;
-    if (!job.binding || !matches(data, controlMagic)) return;
+    if (!job.binding || !matches(data, controlMagic) || data.size() > transferMaximumBody) return;
     try {
         const auto tag = data[8];
-        if (tag == 1) {
+        if (isOfferTag(tag, job.revealNegotiated)) {
             File identity;
             auto file = readOffer(data, identity);
             if (file && singleRootOnly && file->roots != 1) file.reset();
+            if (file && expectedRoots) {
+                std::map<std::string, bool> roots;
+                for (const auto& entry : file->entries) {
+                    if (entry.name.find('/') == std::string::npos) roots.emplace(entry.name, entry.directory);
+                }
+                if (roots != *expectedRoots) file.reset();
+            }
             if (!file || job.file) {
                 if (identity.hash.size() == 32 && (!job.file || job.file->id != identity.id))
                     job.callbacks.sendControl(identity.control(2, file ? 3 : 2));
                 return;
             }
-            job.state = {.phase = FileTransferPhase::offered, .offerId = file->id,
-                         .filename = file->roots == 1 ? file->entries.front().name : std::to_string(file->roots) + " 个项目", .totalBytes = file->size};
+            job.state = file->offered();
             job.file = std::move(file); job.activity = nowMs();
             job.linkMode = job.linkNegotiated();
             job.report("offered");

@@ -502,6 +502,68 @@ def verify_signing_access(sign_identity: str, sign_cmd: list[str], signing_kind:
     )
 
 
+def bundle_finder_extension(
+    contents: Path, host: dict, arch: str, team: str | None, sign: list[str], dsym_dir: Path | None,
+) -> dict:
+    """Sign the Finder extension before its containing app, matching the host's architecture(s)."""
+    plugin = contents / "PlugIns/DeskFuseFinder.appex"
+    binary = plugin / "Contents/MacOS/DeskFuseFinder"
+    binary.parent.mkdir(parents=True)
+    bundle_id = host["CFBundleIdentifier"]
+    extension_info = {
+        "CFBundleIdentifier": bundle_id + ".finder",
+        "CFBundleName": "DeskFuse Finder",
+        "CFBundleDisplayName": host["CFBundleDisplayName"],
+        "CFBundleExecutable": binary.name,
+        "CFBundlePackageType": "XPC!",
+        "CFBundleVersion": host["CFBundleVersion"],
+        "CFBundleShortVersionString": host["CFBundleShortVersionString"],
+        "LSMinimumSystemVersion": host["LSMinimumSystemVersion"],
+        "NSExtension": {
+            "NSExtensionPointIdentifier": "com.apple.FinderSync",
+            "NSExtensionPrincipalClass": "DeskFuseFinderSync",
+        },
+    }
+    app_entitlements = plistlib.loads((ROOT / "resources/DeskFuse.entitlements").read_bytes())
+    plugin_entitlements = {"com.apple.security.app-sandbox": True}
+    # Keep the Unix socket path short and separate local development,
+    # production and any custom bundle IDs.
+    if team:
+        suffix = hashlib.sha256(bundle_id.encode()).hexdigest()[:12]
+        group = f"{team}.dfmenu.{suffix}"
+        host["DeskFuseFinderGroup"] = extension_info["DeskFuseFinderGroup"] = group
+        app_entitlements["com.apple.security.application-groups"] = [group]
+        plugin_entitlements["com.apple.security.application-groups"] = [group]
+    else:
+        # Without a signing team, use the extension's own app container.
+        host["DeskFuseFinderContainer"] = extension_info["CFBundleIdentifier"]
+    (plugin / "Contents/Info.plist").write_bytes(plistlib.dumps(extension_info))
+    with tempfile.TemporaryDirectory(prefix="deskfuse-finder-") as temporary:
+        tmp = Path(temporary)
+        slices = []
+        for cpu in (["arm64", "x86_64"] if arch == "universal" else [arch]):
+            output = tmp / cpu
+            subprocess.run([
+                "xcrun", "--sdk", "macosx", "swiftc", "-O", "-g", "-parse-as-library",
+                "-target", f"{cpu}-apple-macos{host['LSMinimumSystemVersion']}",
+                "-module-name", "DeskFuseFinder", "-D", "DESKFUSE_FINDER_SYNC", "-application-extension",
+                "-Xlinker", "-e", "-Xlinker", "_DeskFuseFinderMain", "-l", "extension",
+                str(ROOT / "DeskFuseApp/FinderMenuBridge.swift"), str(ROOT / "DeskFuseFinder/DeskFuseFinder.swift"),
+                "-o", str(output),
+            ], cwd=ROOT, check=True)
+            slices.append(str(output))
+        if len(slices) == 1:
+            shutil.copy2(slices[0], binary)
+        else:
+            subprocess.run(["lipo", "-create", *slices, "-output", str(binary)], check=True)
+        strip_executable(binary, dsym_dir)
+        subprocess.run(["python3", str(ROOT / "scripts/macos-rpaths.py"), "--fix", str(binary)], check=True)
+        entitlements = tmp / "Finder.entitlements"
+        entitlements.write_bytes(plistlib.dumps(plugin_entitlements))
+        subprocess.run([*sign, "--entitlements", str(entitlements), str(plugin)], check=True)
+    return app_entitlements
+
+
 def bundle_v2_audio_components(
     audio_tools: Path,
     arch: str | None,
@@ -1063,12 +1125,22 @@ def main() -> None:
             "CFBundlePackageType": "APPL", "CFBundleVersion": bundle_version, "CFBundleShortVersionString": short_version,
             "LSMinimumSystemVersion": "14.0", "LSUIElement": False,
             "NSHighResolutionCapable": True, "NSPrincipalClass": "NSApplication",
+            "NSDesktopFolderUsageDescription": "DeskFuse 需要访问桌面，以读取你选择拖动或发送的文件，并保存你接收的文件。",
+            "NSDocumentsFolderUsageDescription": "DeskFuse 需要访问文稿，以读取你选择拖动或发送的文件，并保存你接收的文件。",
+            "NSDownloadsFolderUsageDescription": "DeskFuse 需要访问下载，以读取你选择拖动或发送的文件，并保存你接收的文件。",
+            "NSRemovableVolumesUsageDescription": "DeskFuse 需要访问可移除宗卷，以读取你选择拖动或发送的文件，并保存你接收的文件。",
+            "NSNetworkVolumesUsageDescription": "DeskFuse 需要访问网络宗卷，以读取你选择拖动或发送的文件，并保存你接收的文件。",
             "NSLocalNetworkUsageDescription": "在局域网发现和连接你允许配对的设备，以共享键鼠、剪贴板和文件。",
             "NSLocationWhenInUseUsageDescription": "DeskFuse 需要读取当前 Wi-Fi 名称，以应用你保存的家里或公司主控规则与屏幕排布；不会收集地理位置。",
             "NSLocationUsageDescription": "读取当前 Wi-Fi 名称以记住键鼠主控与屏幕排布，不收集地理位置。",
+            "NSAudioCaptureUsageDescription": "仅在您开启共享且已配对设备请求播放时，将此 Mac 的系统声音发送给该设备。",
             "NSMicrophoneUsageDescription": "仅在你允许并启动音频会话后，采集所选麦克风发送到已配对设备的虚拟麦克风。",
             "NSBonjourServices": ["_deskfuse2._tcp"],
         }
+        finder_team = team_id or _read_codesign_team_id(contents / "Helpers/deskfuse")
+        if signing_kind != "ad-hoc" and not finder_team:
+            raise SystemExit("Cannot determine the signing team for the Finder extension.")
+        app_entitlements = bundle_finder_extension(contents, plist, arch_tag, finder_team, sign, dsym_dir)
         with (contents / "Info.plist").open("wb") as target:
             plistlib.dump(plist, target)
         subprocess.run(["plutil", "-lint", str(contents / "Info.plist")], check=True)
@@ -1080,7 +1152,10 @@ def main() -> None:
         )
         strip_executable(main_executable, dsym_dir)  # after App Intents extraction, which reads the unstripped binary
         subprocess.run(["python3", str(ROOT / "scripts/macos-rpaths.py"), "--fix", str(main_executable)], check=True)
-        subprocess.run([*sign, "--entitlements", str(ROOT / "resources/DeskFuse.entitlements"), str(staging)], check=True)
+        with tempfile.TemporaryDirectory(prefix="deskfuse-app-sign-") as signing_dir:
+            entitlements = Path(signing_dir) / "DeskFuse.entitlements"
+            entitlements.write_bytes(plistlib.dumps(app_entitlements))
+            subprocess.run([*sign, "--entitlements", str(entitlements), str(staging)], check=True)
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(staging)], check=True)
         if output.exists():
             if auto_replace:

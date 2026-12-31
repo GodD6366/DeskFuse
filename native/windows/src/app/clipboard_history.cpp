@@ -2067,6 +2067,8 @@ Json ClipboardHistoryStore::toJson() const {
         obj["imageWidth"] = Json(static_cast<std::int64_t>(item.imageWidth));
         obj["imageHeight"] = Json(static_cast<std::int64_t>(item.imageHeight));
         if (!item.textBlobFile.empty()) obj["textPath"] = Json(pathToUtf8(blobs / item.textBlobFile));
+        else if (!item.rtfBlobFile.empty()) obj["richPath"] = Json(pathToUtf8(blobs / item.rtfBlobFile));
+        else if (!item.htmlBlobFile.empty()) obj["richPath"] = Json(pathToUtf8(blobs / item.htmlBlobFile));
         if (!item.imageBlobFile.empty()) {
             obj["imagePath"] = Json(pathToUtf8(blobs / item.imageBlobFile));
         } else {

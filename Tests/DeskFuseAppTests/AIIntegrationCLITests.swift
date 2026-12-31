@@ -173,6 +173,7 @@ struct AIIntegrationCLITests {
         #expect(exportedText == "DeskFuse CLI P0 smoke text")
 
         // 3. shelf add / list / remove / clear
+        runtime.updatePreferences { $0.fileShelfEnabled = true }
         let sampleFile = tempDir.appendingPathComponent("sample.txt")
         try Data("hello shelf".utf8).write(to: sampleFile)
         let shelfAdd = await AppCLIRequestHandler.handle(

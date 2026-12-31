@@ -213,9 +213,9 @@ enum DeskFusePermission: String, CaseIterable, Identifiable, Hashable, Sendable 
         case .accessibility:
             "用于接收另一台 Mac 的键鼠控制，以及在剪贴板浮窗和工作流中自动粘贴。"
         case .inputMonitoring:
-            "用于作为主控跨屏发送本机键鼠，以及全局响应鼠标侧键改键。"
+            "用于跨屏发送本机键鼠输入，以及全局响应鼠标侧键改键。"
         case .location:
-            "仅用于读取当前 Wi-Fi 名称，按家里或公司网络记住主控与屏幕排布，绝不收集地理位置。"
+            "仅用于读取当前 Wi-Fi 名称，按家里或公司网络记住键鼠偏好与屏幕排布，绝不收集地理位置。"
         case .microphone:
             "仅在另一台 Mac 使用你的麦克风时采集声音，音频不会保存在本地。"
         case .screenRecording:
@@ -226,7 +226,7 @@ enum DeskFusePermission: String, CaseIterable, Identifiable, Hashable, Sendable 
     var featureTags: [String] {
         switch self {
         case .accessibility: ["键鼠接收", "自动粘贴", "鼠标改键"]
-        case .inputMonitoring: ["键鼠主控", "鼠标改键"]
+        case .inputMonitoring: ["键鼠共享", "鼠标改键"]
         case .location: ["Wi-Fi 场景记忆"]
         case .microphone: ["麦克风共享"]
         case .screenRecording: ["屏幕共享", "远程控制", "壁纸预览"]
@@ -516,8 +516,8 @@ struct PermissionPromptContext: Equatable, Sendable {
 
     static let inputController = PermissionPromptContext(
         id: "input-controller",
-        title: "启用键鼠主控需要系统权限",
-        subtitle: "作为主控把鼠标与键盘跨屏发送到另一台 Mac，需要授予「辅助功能」和「输入监控」权限。",
+        title: "共享本机键鼠需要系统权限",
+        subtitle: "使用本机键鼠操作另一台电脑，需要授予「辅助功能」和「输入监控」权限。",
         permissions: [.accessibility, .inputMonitoring]
     )
 
@@ -531,7 +531,7 @@ struct PermissionPromptContext: Equatable, Sendable {
     static let inputReceiver = PermissionPromptContext(
         id: "input-receiver",
         title: "接收远端键鼠需要辅助功能权限",
-        subtitle: "允许后，主控电脑的鼠标和键盘才能操作这台 Mac。",
+        subtitle: "允许后，已配对电脑的鼠标和键盘才能操作这台 Mac。",
         permissions: [.accessibility]
     )
 
@@ -568,7 +568,7 @@ struct PermissionPromptContext: Equatable, Sendable {
     static let wifiEnvironment = PermissionPromptContext(
         id: "wifi-environment",
         title: "识别 Wi-Fi 场景需要定位服务权限",
-        subtitle: "macOS 需要定位授权才能读取当前 Wi-Fi 名称，用于按网络记住主控与屏幕排布，绝不收集地理位置。",
+        subtitle: "macOS 需要定位授权才能读取当前 Wi-Fi 名称，用于按网络记住键鼠偏好与屏幕排布，绝不收集地理位置。",
         permissions: [.location]
     )
 

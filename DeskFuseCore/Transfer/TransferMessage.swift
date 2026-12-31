@@ -18,10 +18,21 @@ public enum TransferWireStatus: UInt8, Sendable { case accepted = 1, denied, una
 public enum TransferControlMessage: Equatable, Sendable {
     public static let maximumBodyBytes = TransferManifest.maximumEncodedBytes + 64
     case offer(TransferManifest)
+    /// A context-menu send. Only the receiving system chooses the local save paths.
+    case revealOffer(TransferManifest)
     case clipboardOffer(TransferManifest)
     case clipboardAvailability(Bool)
     case receipt(transferID: UUID, manifestHash: Data, status: TransferWireStatus)
     case withdraw(transferID: UUID, manifestHash: Data)
+    case dragBegin(FileDragSummary)
+    case dragOffer(dragID: UUID, manifest: TransferManifest)
+    case dragEnd(dragID: UUID, reason: FileDragEndReason)
+    var requiresFileDrag: Bool {
+        switch self {
+        case .dragBegin, .dragOffer, .dragEnd: true
+        default: false
+        }
+    }
     case shelfParticipation(Bool)
     case shelfShow(ShelfAnchor?)
     case shelfHide
@@ -68,6 +79,7 @@ public enum TransferControlMessage: Equatable, Sendable {
         case let .shelfConsumed(item): data.append(8); data.append(item.transferBytes)
         case let .shelfWithdraw(item): data.append(9); data.append(item.transferBytes)
         case let .offer(manifest): data.append(1); data.append(try manifest.encoded())
+        case let .revealOffer(manifest): data.append(16); data.append(try manifest.encoded())
         case let .clipboardOffer(manifest): data.append(4); data.append(try manifest.encoded())
         case let .clipboardAvailability(enabled): data.append(5); data.append(enabled ? 1 : 0)
         case let .receipt(id, hash, status):
@@ -76,6 +88,9 @@ public enum TransferControlMessage: Equatable, Sendable {
         case let .withdraw(id, hash):
             guard hash.count == 32 else { throw TransferError.bindingMismatch }
             data.append(3); data.append(id.transferBytes); data.append(hash)
+        case let .dragBegin(summary): data.append(12); data.append(try summary.encoded())
+        case let .dragOffer(dragID, manifest): data.append(13); data.append(dragID.transferBytes); data.append(try manifest.encoded())
+        case let .dragEnd(dragID, reason): data.append(14); data.append(dragID.transferBytes); data.append(reason.rawValue)
         }
         guard data.count <= Self.maximumBodyBytes else { throw TransferError.tooLarge }; return data
     }
@@ -100,6 +115,7 @@ public enum TransferControlMessage: Equatable, Sendable {
         case 8 where data.count == 25: return .shelfConsumed(data.transferUUID(9))
         case 9 where data.count == 25: return .shelfWithdraw(data.transferUUID(9))
         case 1: return .offer(try TransferManifest.decode(Data(data.dropFirst(9))))
+        case 16: return .revealOffer(try TransferManifest.decode(Data(data.dropFirst(9))))
         case 4: return .clipboardOffer(try TransferManifest.decode(Data(data.dropFirst(9))))
         case 5:
             guard data.count == 10, data[9] <= 1 else { throw TransferError.invalidManifest }
@@ -110,6 +126,13 @@ public enum TransferControlMessage: Equatable, Sendable {
         case 3:
             guard data.count == 57 else { throw TransferError.invalidManifest }
             return .withdraw(transferID: data.transferUUID(9), manifestHash: Data(data[25..<57]))
+        case 12: return .dragBegin(try FileDragSummary.decode(Data(data.dropFirst(9))))
+        case 13:
+            guard data.count > 25 else { throw TransferError.invalidManifest }
+            return .dragOffer(dragID: data.transferUUID(9), manifest: try TransferManifest.decode(Data(data.dropFirst(25))))
+        case 14:
+            guard data.count == 26, let reason = FileDragEndReason(rawValue: data[25]) else { throw TransferError.invalidManifest }
+            return .dragEnd(dragID: data.transferUUID(9), reason: reason)
         default: throw TransferError.invalidManifest
         }
     }

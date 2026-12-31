@@ -8,15 +8,16 @@ public struct ScreenBoundary: Sendable {
     public let remote: InputDisplayBounds
     public let side: ScreenSide
     public init(local: InputDisplayBounds, remote: InputDisplayBounds, side: ScreenSide) { self.local = local; self.remote = remote; self.side = side }
-    public func shouldEnter(previous: InputAnchor, current: InputAnchor, otherLocalDisplays: [InputDisplayBounds]) -> Bool {
+    public func shouldEnter(previous: InputAnchor, current: InputAnchor, otherLocalDisplays: [InputDisplayBounds],
+                            edgeInset: Double = 2) -> Bool {
         guard current.x >= local.x, current.x < local.x + local.width, current.y >= local.y, current.y < local.y + local.height else { return false }
         let outside: InputAnchor
         let reached: Bool
         switch side {
-        case .right: reached = current.x >= local.x + local.width - 2 && current.x > previous.x; outside = .init(x: local.x + local.width + 1, y: current.y)
-        case .left: reached = current.x <= local.x + 1 && current.x < previous.x; outside = .init(x: local.x - 1, y: current.y)
-        case .above: reached = current.y <= local.y + 1 && current.y < previous.y; outside = .init(x: current.x, y: local.y - 1)
-        case .below: reached = current.y >= local.y + local.height - 2 && current.y > previous.y; outside = .init(x: current.x, y: local.y + local.height + 1)
+        case .right: reached = current.x >= local.x + local.width - edgeInset && current.x > previous.x; outside = .init(x: local.x + local.width + 1, y: current.y)
+        case .left: reached = current.x <= local.x + edgeInset - 1 && current.x < previous.x; outside = .init(x: local.x - 1, y: current.y)
+        case .above: reached = current.y <= local.y + edgeInset - 1 && current.y < previous.y; outside = .init(x: current.x, y: local.y - 1)
+        case .below: reached = current.y >= local.y + local.height - edgeInset && current.y > previous.y; outside = .init(x: current.x, y: local.y + local.height + 1)
         }
         return reached && !otherLocalDisplays.contains { outside.x >= $0.x && outside.x < $0.x + $0.width && outside.y >= $0.y && outside.y < $0.y + $0.height }
     }

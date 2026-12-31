@@ -303,12 +303,16 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
     @objc private func showHistory() { presentMain(.clipboard) }
 
     /// 主窗口承载全部日常页面；菜单和快捷键只切换页面，不再各自开窗。
-    private func presentMain(_ page: NativePage? = nil) {
+    private func presentMain(_ page: NativePage? = nil, settingsTopic: SettingsTopic? = nil) {
         if controller == nil {
             let next = MainWindowController(runtime: runtime, permissionCoordinator: permissionCoordinator)
             next.state.audioComponents = audioComponents
             next.didClose = { [weak self] in self?.controller = nil }
             controller = next
+        }
+        if let settingsTopic {
+            controller?.state.settingsCategory = .general
+            controller?.state.settingsTopic = settingsTopic
         }
         controller?.present(page)
     }
@@ -323,7 +327,7 @@ final class ApplicationDelegate: NSObject, NSApplicationDelegate, NSMenuItemVali
             let next = HistoryPanelController(
                 runtime: runtime,
                 onOpenMainWindow: { [weak self] in self?.presentMain(nil) },
-                onOpenSettings: { [weak self] in self?.presentMain(.settings) },
+                onOpenSettings: { [weak self] in self?.presentMain(.settings, settingsTopic: .clipboard) },
                 onFeedback: { DeskFuseSupport.feedback() },
                 onQuit: { MainRunLoopTerminationScheduler.scheduleDefaultTerminate() }
             )

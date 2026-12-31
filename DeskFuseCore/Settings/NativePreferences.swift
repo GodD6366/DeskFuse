@@ -35,6 +35,13 @@ public enum NativeAppearanceMode: String, CaseIterable, Codable, Identifiable, H
     public var id: Self { self }
 }
 
+public enum ClipboardSyncDirection: String, Codable, Sendable {
+    case both, sendOnly, receiveOnly, paused
+
+    public var canSend: Bool { self == .both || self == .sendOnly }
+    public var canReceive: Bool { self == .both || self == .receiveOnly }
+}
+
 /// Clipboard sync choices are per trusted device. Other receive permissions
 /// and input leases are not persisted here.
 public struct NativePreferences: Codable, Equatable, Sendable {
@@ -43,7 +50,8 @@ public struct NativePreferences: Codable, Equatable, Sendable {
     public var automaticImageOCR = true
     public var historyPanelHotKeyEnabled = true
     public var historyPanelHotKey: WorkflowHotKey? = try? WorkflowHotKey(keyCode: 0x09, modifiers: [.control, .option])
-    public var fileShelfEnabled = true
+    public var fileShelfEnabled = false
+    public var pasteAsFileEnabled = true
     public var fileShelfAvailable: Bool { fileShelfEnabled && isFeatureEnabled(.files) }
     public var shelfHotKey: WorkflowHotKey?
     /// nil preserves the existing count/byte-only policy until explicitly set.
@@ -64,15 +72,22 @@ public struct NativePreferences: Codable, Equatable, Sendable {
     /// controller's screen sharing / KVM layout, keyed by scene storage key
     /// (Wi-Fi SSID or `tb:<16 hex>`).
     public var screenIncludedPeersByScene: [String: [String]] = [:]
+    /// Distinguish a local removal from a peer that has never joined this desk.
+    /// An empty key denotes the default scene, which has no SSID.
+    private var screenRemovalsByScene: [String: [String]] = [:]
+    /// Older explicit lists did not distinguish omission from removal.
+    private var legacyScreenSelections: [String] = []
     public var automaticPeerReconnect = true
     public var automaticPeerUpdate = false
     public var defaultMainTransport: MainTransportMode = .automatic
     public var peerConnections: [String: NativePeerConnectionPreference] = [:]
     public private(set) var clipboardPausedPeers: [String] = []
+    public private(set) var clipboardDirections: [String: ClipboardSyncDirection] = [:]
     public var networkInterfaceName: String?
     public var lanWebEnabled = false
     public var aiMcpEnabled = false
     public var aiMcpPort: UInt16 = 27182
+    public var newPairingPaused = false
     public var hideDockIcon = false
     public var appearance: NativeAppearanceMode = .system
     public var keepAwakeDuringInput = false
@@ -82,6 +97,12 @@ public struct NativePreferences: Codable, Equatable, Sendable {
     public var disabledFeatures: [NativeFeature] = []
     // Older profiles wrote an empty disabled list even when the user never chose workflows.
     private var hasWorkflowPreference = false
+    public var groupPauseEnabled = false
+    public var inputEmergencyPaused = false
+    /// Physical input may claim control only within the current shared desk.
+    public var inputFreeHandoff = true
+    public var shareLocalKeyboard = true
+    public var shareLocalMouse = true
     /// Local controller intent for keyboard/mouse sharing (independent of per-Wi-Fi overrides).
     public var inputControllerEnabled = false
     /// Unix millisecond timestamp when this Mac was last explicitly claimed as input controller.
@@ -114,12 +135,23 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         isFeatureEnabled(.clipboard) && !isClipboardSyncPaused(for: peer)
     }
 
+    public func clipboardDirection(for peer: DeviceID) -> ClipboardSyncDirection {
+        if isClipboardSyncPaused(for: peer) { return .paused }
+        return clipboardDirections[peer.fingerprint] ?? .both
+    }
+
+    public mutating func setClipboardDirection(_ direction: ClipboardSyncDirection, for peer: DeviceID) {
+        setClipboardSyncPaused(direction == .paused, for: peer)
+        clipboardDirections[peer.fingerprint] = direction == .both ? nil : direction
+    }
+
     public mutating func setClipboardSyncPaused(_ paused: Bool, for peer: DeviceID) {
         if paused, !isClipboardSyncPaused(for: peer) {
             clipboardPausedPeers.append(peer.fingerprint)
             clipboardPausedPeers.sort()
         } else if !paused {
             clipboardPausedPeers.removeAll { $0 == peer.fingerprint }
+            if clipboardDirections[peer.fingerprint] == .paused { clipboardDirections[peer.fingerprint] = nil }
         }
     }
 
@@ -168,7 +200,26 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         return isPeerIncludedInScreenLayout(fingerprint)
     }
 
+    public func needsActiveScreenShareForFirstJoin(sceneKey: String?) -> Bool {
+        let key = sceneKey.flatMap { screenIncludedPeersByScene[$0] == nil ? nil : $0 } ?? ""
+        return legacyScreenSelections.contains(key)
+    }
+
+    public func wasRemovedFromScreenLayout(_ fingerprint: String, sceneKey: String?) -> Bool {
+        if let key = sceneKey, screenIncludedPeersByScene[key]?.contains(fingerprint) == true { return false }
+        return screenRemovalsByScene[sceneKey ?? ""]?.contains(fingerprint) == true ||
+            screenRemovalsByScene[""]?.contains(fingerprint) == true
+    }
+
+    private mutating func recordScreenMembership(_ included: Bool, fingerprint: String, sceneKey: String?) {
+        let key = sceneKey ?? ""
+        var removed = Set(screenRemovalsByScene[key] ?? [])
+        if included { removed.remove(fingerprint) } else { removed.insert(fingerprint) }
+        screenRemovalsByScene[key] = removed.isEmpty ? nil : removed.sorted()
+    }
+
     public mutating func setPeerIncludedInScreenLayout(_ included: Bool, fingerprint: String) {
+        recordScreenMembership(included, fingerprint: fingerprint, sceneKey: nil)
         var next = screenIncludedPeers ?? Array(screenLayouts.keys)
         if included {
             if !next.contains(fingerprint) {
@@ -190,6 +241,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
             setPeerIncludedInScreenLayout(included, fingerprint: fingerprint)
             return
         }
+        recordScreenMembership(included, fingerprint: fingerprint, sceneKey: key)
         var next = screenIncludedPeersByScene[key] ?? seedPeers
         if included {
             if !next.contains(fingerprint) {
@@ -210,15 +262,22 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         for key in Array(screenIncludedPeersByScene.keys) {
             screenIncludedPeersByScene[key]?.removeAll { $0 == fingerprint }
         }
+        for key in Array(screenRemovalsByScene.keys) {
+            screenRemovalsByScene[key]?.removeAll { $0 == fingerprint }
+            if screenRemovalsByScene[key]?.isEmpty == true { screenRemovalsByScene[key] = nil }
+        }
     }
 
     private enum CodingKeys: String, CodingKey {
         case schema, automaticHistory, automaticImageOCR, historyPanelHotKeyEnabled, historyPanelHotKey, fileShelfEnabled, shelfHotKey
-        case clipboardPausedPeers
+        case pasteAsFileEnabled
+        case clipboardPausedPeers, clipboardDirections
+        case screenRemovalsByScene, legacyScreenSelections
         case historyRetentionDays, historyExcludedBundleIDs
         case keepAwakeDuringInput, keepAwakeAlways, keepAwakeManualDuration
-        case historyEntries, historyPayloadBytes, historyUnlimitedCapacity, clipboardSyncBufferBytes, clipboardSyncBufferUnlimited, transferPayloadBytes, screenLayouts, screenIncludedPeers, screenIncludedPeersByScene, networkInterfaceName, peerConnections, automaticPeerReconnect, automaticPeerUpdate, defaultMainTransport, lanWebEnabled, aiMcpEnabled, aiMcpPort, hideDockIcon, appearance, disabledFeatures
-        case inputControllerEnabled, inputControllerClaimedAtMs, inputWifiControllerRules
+        case historyEntries, historyPayloadBytes, historyUnlimitedCapacity, clipboardSyncBufferBytes, clipboardSyncBufferUnlimited, transferPayloadBytes, screenLayouts, screenIncludedPeers, screenIncludedPeersByScene, networkInterfaceName, peerConnections, automaticPeerReconnect, automaticPeerUpdate, defaultMainTransport, lanWebEnabled, aiMcpEnabled, aiMcpPort, newPairingPaused, hideDockIcon, appearance, disabledFeatures
+        case groupPauseEnabled, inputEmergencyPaused, shareLocalKeyboard, shareLocalMouse
+        case inputFreeHandoff, inputControllerEnabled, inputControllerClaimedAtMs, inputWifiControllerRules
         case permissionOnboardingCompleted, hasWorkflowPreference
     }
     private enum LegacyAICodingKeys: String, CodingKey {
@@ -231,7 +290,8 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         automaticImageOCR = try values.decodeIfPresent(Bool.self, forKey: .automaticImageOCR) ?? true
         historyPanelHotKeyEnabled = try values.decodeIfPresent(Bool.self, forKey: .historyPanelHotKeyEnabled) ?? false
         historyPanelHotKey = try values.decodeIfPresent(WorkflowHotKey.self, forKey: .historyPanelHotKey)
-        fileShelfEnabled = try values.decodeIfPresent(Bool.self, forKey: .fileShelfEnabled) ?? true
+        fileShelfEnabled = try values.decodeIfPresent(Bool.self, forKey: .fileShelfEnabled) ?? false
+        pasteAsFileEnabled = try values.decodeIfPresent(Bool.self, forKey: .pasteAsFileEnabled) ?? true
         shelfHotKey = try values.decodeIfPresent(WorkflowHotKey.self, forKey: .shelfHotKey)
         historyRetentionDays = try values.decodeIfPresent(UInt32.self, forKey: .historyRetentionDays)
         historyExcludedBundleIDs = try values.decodeIfPresent([String].self, forKey: .historyExcludedBundleIDs) ?? []
@@ -244,11 +304,19 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         screenLayouts = try values.decode([String: PeerScreenLayout].self, forKey: .screenLayouts)
         screenIncludedPeers = try values.decodeIfPresent([String].self, forKey: .screenIncludedPeers)
         screenIncludedPeersByScene = try values.decodeIfPresent([String: [String]].self, forKey: .screenIncludedPeersByScene) ?? [:]
+        screenRemovalsByScene = try values.decodeIfPresent([String: [String]].self, forKey: .screenRemovalsByScene) ?? [:]
+        if values.contains(.screenRemovalsByScene) {
+            legacyScreenSelections = try values.decodeIfPresent([String].self, forKey: .legacyScreenSelections) ?? []
+        } else {
+            legacyScreenSelections = screenIncludedPeersByScene.keys.sorted()
+            if screenIncludedPeers != nil { legacyScreenSelections.append("") }
+        }
         automaticPeerReconnect = try values.decodeIfPresent(Bool.self, forKey: .automaticPeerReconnect) ?? false
         automaticPeerUpdate = try values.decodeIfPresent(Bool.self, forKey: .automaticPeerUpdate) ?? false
         defaultMainTransport = try values.decodeIfPresent(MainTransportMode.self, forKey: .defaultMainTransport) ?? .automatic
         peerConnections = try values.decodeIfPresent([String: NativePeerConnectionPreference].self, forKey: .peerConnections) ?? [:]
         clipboardPausedPeers = try values.decodeIfPresent([String].self, forKey: .clipboardPausedPeers) ?? []
+        clipboardDirections = try values.decodeIfPresent([String: ClipboardSyncDirection].self, forKey: .clipboardDirections) ?? [:]
         networkInterfaceName = try values.decodeIfPresent(String.self, forKey: .networkInterfaceName)
         lanWebEnabled = try values.decodeIfPresent(Bool.self, forKey: .lanWebEnabled) ?? false
         let legacyAI = try? decoder.container(keyedBy: LegacyAICodingKeys.self)
@@ -256,6 +324,7 @@ public struct NativePreferences: Codable, Equatable, Sendable {
             ?? (try? legacyAI?.decodeIfPresent(Bool.self, forKey: .aiCliEnabled))
             ?? false
         aiMcpPort = try values.decodeIfPresent(UInt16.self, forKey: .aiMcpPort) ?? 27182
+        newPairingPaused = try values.decodeIfPresent(Bool.self, forKey: .newPairingPaused) ?? false
         hideDockIcon = try values.decodeIfPresent(Bool.self, forKey: .hideDockIcon) ?? false
         appearance = try values.decodeIfPresent(NativeAppearanceMode.self, forKey: .appearance) ?? .system
         keepAwakeDuringInput = try values.decodeIfPresent(Bool.self, forKey: .keepAwakeDuringInput) ?? false
@@ -263,6 +332,11 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         keepAwakeManualDuration = try values.decodeIfPresent(NativeKeepAwakeDuration.self, forKey: .keepAwakeManualDuration) ?? .thirtyMinutes
         disabledFeatures = try values.decodeIfPresent([NativeFeature].self, forKey: .disabledFeatures) ?? []
         hasWorkflowPreference = try values.decodeIfPresent(Bool.self, forKey: .hasWorkflowPreference) ?? false
+        groupPauseEnabled = try values.decodeIfPresent(Bool.self, forKey: .groupPauseEnabled) ?? false
+        inputEmergencyPaused = try values.decodeIfPresent(Bool.self, forKey: .inputEmergencyPaused) ?? false
+        shareLocalKeyboard = try values.decodeIfPresent(Bool.self, forKey: .shareLocalKeyboard) ?? true
+        shareLocalMouse = try values.decodeIfPresent(Bool.self, forKey: .shareLocalMouse) ?? true
+        inputFreeHandoff = try values.decodeIfPresent(Bool.self, forKey: .inputFreeHandoff) ?? true
         inputControllerEnabled = try values.decodeIfPresent(Bool.self, forKey: .inputControllerEnabled) ?? false
         inputControllerClaimedAtMs = try values.decodeIfPresent(UInt64.self, forKey: .inputControllerClaimedAtMs)
         inputWifiControllerRules = try values.decodeIfPresent([String: String].self, forKey: .inputWifiControllerRules) ?? [:]
@@ -293,6 +367,8 @@ public struct NativePreferences: Codable, Equatable, Sendable {
         guard peerConnections.count <= 256,
               peerConnections.values.filter(\.restoreOnLaunch).count <= 8 else { throw HistoryError.invalidData }
         guard clipboardPausedPeers.count <= 256, Set(clipboardPausedPeers).count == clipboardPausedPeers.count else { throw HistoryError.invalidData }
+        guard clipboardDirections.count <= 256 else { throw HistoryError.invalidData }
+        for id in clipboardDirections.keys { _ = try DeviceID(fullFingerprint: id) }
         for id in clipboardPausedPeers { _ = try DeviceID(fullFingerprint: id) }
         for (id, connection) in peerConnections {
             _ = try DeviceID(fullFingerprint: id)
@@ -314,6 +390,16 @@ public struct NativePreferences: Codable, Equatable, Sendable {
             for id in included {
                 _ = try DeviceID(fullFingerprint: id)
             }
+        }
+        guard legacyScreenSelections.count <= InputSharingEnvironmentRules.maximumRules + 1,
+              legacyScreenSelections.allSatisfy({ $0.isEmpty || InputSharingEnvironmentRules.isValidSceneStorageKey($0) }),
+              screenRemovalsByScene.count <= InputSharingEnvironmentRules.maximumRules + 1 else {
+            throw HistoryError.invalidData
+        }
+        for (sceneKey, removed) in screenRemovalsByScene {
+            guard sceneKey.isEmpty || InputSharingEnvironmentRules.isValidSceneStorageKey(sceneKey),
+                  removed.count <= 256, Set(removed).count == removed.count else { throw HistoryError.invalidData }
+            for id in removed { _ = try DeviceID(fullFingerprint: id) }
         }
         guard screenIncludedPeersByScene.count <= InputSharingEnvironmentRules.maximumRules else {
             throw HistoryError.invalidData

@@ -70,6 +70,7 @@ enum DeskFuseSupport {
     private enum LogRange: String, CaseIterable {
         case five = "最近 5 分钟"
         case thirty = "最近 30 分钟"
+        case fileDrag = "仅跨屏文件拖动（最近 30 分钟）"
         case hour = "最近 1 小时"
         case today = "今天（本地零点起）"
         case all = "近 7 天保留日志及崩溃报告"
@@ -77,22 +78,22 @@ enum DeskFuseSupport {
         func duration(at now: Date) -> TimeInterval {
             switch self {
             case .five: return 5 * 60
-            case .thirty, .all: return 30 * 60
+            case .thirty, .fileDrag, .all: return 30 * 60
             case .hour: return 3600
             case .today: return now.timeIntervalSince(Calendar.current.startOfDay(for: now))
             }
         }
     }
 
-    static func exportDiagnostics() {
+    static func exportDiagnostics(fileDragOnly: Bool = false) {
         guard !exportInFlight else { return }
         exportInFlight = true
         let panel = NSSavePanel()
         panel.title = "导出诊断日志"
-        panel.message = "按时间范围导出日志、连接与键鼠事件时间线及诊断摘要。"
+        panel.message = "按时间范围导出日志和诊断摘要。选择「仅跨屏文件拖动」可单独导出拖动记录和相关状态。"
         let range = NSPopUpButton(frame: .zero, pullsDown: false)
         range.addItems(withTitles: LogRange.allCases.map(\.rawValue))
-        range.selectItem(withTitle: LogRange.thirty.rawValue)
+        range.selectItem(withTitle: (fileDragOnly ? LogRange.fileDrag : .thirty).rawValue)
         range.setAccessibilityLabel("日志范围")
         let accessory = NSStackView(views: [NSTextField(labelWithString: "日志范围"), range])
         accessory.orientation = .horizontal
@@ -108,16 +109,32 @@ enum DeskFuseSupport {
             exportInFlight = false
             return
         }
+        if selection == .fileDrag {
+            let permissions = MacInputEnvironment.current()
+            let os = ProcessInfo.processInfo.operatingSystemVersion
+            let app = version.filter { "0123456789.".contains($0) || $0 == " " }.replacingOccurrences(of: " ", with: "-")
+            DFLog.fileDrag(.local, nil, "export",
+                           "app=\(app) macOS=\(os.majorVersion).\(os.minorVersion).\(os.patchVersion) " +
+                           "accessibility=\(permissions.accessibilityTrusted) listen=\(permissions.listenAccess) " +
+                           "post=\(permissions.postAccess) secureInput=\(permissions.secureInput) model=\(devices != nil)")
+            devices?.logFileDragSnapshot()
+        }
         let now = Date()
         Task { @MainActor in
             defer { exportInFlight = false }
             let summary: String
-            if selection == .all {
+            let kind: NativeDiagnosticBundle.Kind
+            if selection == .fileDrag {
+                kind = .fileDrag
+                summary = ""
+            } else if selection == .all {
+                kind = .export
                 summary = await diagnosticSummary(error: nil, includeDetails: true)
             } else {
+                kind = .interval
                 summary = devices?.diagnostics(includeDetails: false) ?? environment(includePID: false) + "\n" + permissionSummary
             }
-            let request = NativeDiagnosticBundle.Request(kind: selection == .all ? .export : .interval,
+            let request = NativeDiagnosticBundle.Request(kind: kind,
                                                          recentWindow: selection.duration(at: now), summary: summary)
             let logs = logsDirectory
             do {

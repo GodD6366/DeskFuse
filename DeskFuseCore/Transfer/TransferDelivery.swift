@@ -16,8 +16,9 @@ public struct TransferDeliveryTarget: Sendable {
 }
 
 enum TransferDelivery {
+    @discardableResult
     static func write(_ manifest: TransferManifest, to destination: TransferDeliveryTarget,
-                      open: (Int, [String]) throws -> FileHandle) throws {
+                      open: (Int, [String]) throws -> FileHandle) throws -> [URL] {
         try Task.checkCancellation()
         let target = try directory(at: destination.url)
         let current = try TransferFileSignature(target.descriptor)
@@ -26,7 +27,7 @@ enum TransferDelivery {
         let stagingName = ".deskfuse-paste-\(UUID())"
         let staging = try target.child(stagingName, create: true)
         let stagingInode = try TransferFileSignature(staging.descriptor).inode
-        var committed: [(original: String, destination: String, inode: ino_t)] = []
+        var committed: [(original: String, destination: String, inode: ino_t, isDirectory: Bool)] = []
         defer {
             if (try? identity(stagingName, in: target)) == stagingInode {
                 var remaining = TransferManifest.maximumEntries + 1
@@ -54,7 +55,7 @@ enum TransferDelivery {
                 try Task.checkCancellation()
                 let inode = try Self.identity(entry.path, in: staging)
                 let name = try publish(entry, from: staging, to: target)
-                committed.append((entry.path, name, inode))
+                committed.append((entry.path, name, inode, entry.kind == .directory))
             }
         } catch {
             for entry in committed.reversed() where (try? Self.identity(entry.destination, in: target)) == entry.inode {
@@ -62,6 +63,8 @@ enum TransferDelivery {
             }
             throw error
         }
+        // Only publish the final root names after the entire batch committed.
+        return committed.map { destination.url.appendingPathComponent($0.destination, isDirectory: $0.isDirectory) }
     }
 
     fileprivate static func directory(at url: URL) throws -> TransferDirectory {

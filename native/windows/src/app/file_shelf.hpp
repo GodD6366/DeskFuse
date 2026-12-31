@@ -13,6 +13,7 @@ class FileShelf {
     ~FileShelf();
     void configure(std::optional<Binding> binding, bool participant, bool supportsSync = false);
     bool peerParticipates() const { return peer_; }
+    bool hasActiveTransfers() const;
     void setPeerParticipation(bool enabled);
     void reveal(std::optional<std::pair<double, double>> anchor = {});
     void hide();

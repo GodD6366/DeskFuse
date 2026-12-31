@@ -56,6 +56,16 @@ struct NetworkMembershipMessage {
 Bytes encodeNetworkMembershipMessage(const NetworkMembershipMessage& message);
 NetworkMembershipMessage decodeNetworkMembershipMessage(std::span<const std::uint8_t> data);
 
+// Local-only layout state. Scene keys are digests, never network names.
+struct PeerLayoutRecord {
+    std::string scene;
+    bool hasOffset = false;
+    double x = 0;
+    double y = 0;
+    std::uint64_t revision = 1;
+    Bytes payload;
+};
+
 struct TrustedPeerRecord {
     DeviceId deviceId{};
     Bytes pairingContext;
@@ -68,12 +78,13 @@ struct TrustedPeerRecord {
     std::string host;
     std::uint16_t mainPort = 0;
     bool clipboardEnabled = true;
+    bool clipboardSend = true;
+    bool clipboardReceive = true;
     bool clipboardFilesEnabled = false;
     bool inputAllowed = false;
     bool peerIncludedInLayout = true;
-    bool hasPeerLayoutOffset = false;
-    double peerLayoutOffsetX = 0;
-    double peerLayoutOffsetY = 0;
+    PeerLayoutRecord layout;
+    std::vector<PeerLayoutRecord> otherLayouts;
     std::vector<DisplayDescriptor> cachedPeerDisplays;
 
     bool isNetworkIntroduced() const { return introducedBy.has_value(); }

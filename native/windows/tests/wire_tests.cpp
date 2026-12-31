@@ -3818,8 +3818,10 @@ static void testEngineFileShelfSetting() {
     };
     {
         Engine engine(platform, directory.string());
-        CHECK(engine.snapshot().fileShelfEnabled);
+        CHECK(!engine.snapshot().fileShelfEnabled);
         engine.start();
+        engine.post(EngineCommand{.kind = EngineCommand::Kind::setFileShelf, .enabled = true});
+        CHECK(wait([&] { return engine.snapshot().fileShelfEnabled; }));
         CHECK(wait([&] { return !engine.snapshot().localFingerprint.empty(); }));
         engine.post(EngineCommand{.kind = EngineCommand::Kind::shelfAdd, .itemIds = {source.string()}});
         CHECK(wait([&] { return engine.snapshot().shelf.find("entries")->asArray().size() == 1; }));

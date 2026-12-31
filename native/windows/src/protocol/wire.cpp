@@ -598,9 +598,11 @@ Bytes encodeInputLease(const InputLeaseMessage& message) {
             requireSequence(message.generation);
             storeLE64(out, message.generation);
             break;
+        case LeaseKind::layoutPreview:
         case LeaseKind::layoutSync:
             requireSequence(message.generation);
-            if (message.payload.empty() || message.payload.size() > inputLayoutPayloadMaximum)
+            if ((message.kind == LeaseKind::layoutSync && message.payload.empty()) ||
+                message.payload.size() > inputLayoutPayloadMaximum)
                 throw WireError("invalid layout payload");
             storeLE64(out, message.generation);
             storeLE32(out, static_cast<std::uint32_t>(message.payload.size()));
@@ -735,12 +737,13 @@ InputLeaseMessage decodeInputLease(std::span<const std::uint8_t> body) {
             if (message.generation == 0 || message.generation == UINT64_MAX)
                 throw WireError("invalid applied sequence");
             break;
+        case LeaseKind::layoutPreview:
         case LeaseKind::layoutSync: {
             message.generation = reader.u64();
             if (message.generation == 0 || message.generation == UINT64_MAX)
-                throw WireError("invalid layout revision");
+                throw WireError("invalid layout generation");
             const auto count = reader.u32();
-            if (count == 0 || count > inputLayoutPayloadMaximum)
+            if ((message.kind == LeaseKind::layoutSync && count == 0) || count > inputLayoutPayloadMaximum)
                 throw WireError("invalid layout payload size");
             auto span = reader.take(count);
             message.payload.assign(span.begin(), span.end());

@@ -788,6 +788,11 @@ struct ClipboardPageView: View {
         } else {
             Button("复制") { model.selection = entry.id; Task { await model.copy() } }
                 .disabled(entry.availability != .local)
+            if !entry.formats.contains(FinderHistoryReference.format) {
+                Button(HistoryMasonryLayout.hasImage(entry) ? "图片另存为…" : "文本另存为…") {
+                    HistoryPanelController.saveFile(entry, runtime: runtime)
+                }
+            }
             Button(entry.favorite ? "取消收藏" : "收藏") {
                 model.selection = entry.id
                 Task { await model.favorite(entry.favorite ? .none : .reference) }

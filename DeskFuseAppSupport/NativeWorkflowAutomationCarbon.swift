@@ -29,8 +29,6 @@ public struct NativeWorkflowHotKeyRegistrationFailure: Equatable, Sendable {
     }
 }
 
-private let nativeWorkflowHotKeySignature: OSType = 0x4446574B // "DFWK"
-
 /// Carbon global hot keys. Construction only allocates state; no OS hot key is
 /// registered until `start` or `add`. The center never installs a global event
 /// tap and never swallows ordinary key events.
@@ -58,7 +56,9 @@ public final class NativeWorkflowHotKeyCenter {
 
     public private(set) var isStarted = false
 
-    public init() {}
+    fileprivate nonisolated let signature: OSType
+
+    public init(signature: OSType = 0x4446574B) { self.signature = signature }
 
     /// Starts a fresh registration set. Calling this while already started
     /// stops the previous set first, so the live set has one owner.
@@ -134,7 +134,7 @@ public final class NativeWorkflowHotKeyCenter {
         if nextOSID == 0 { nextOSID = 1 }
 
         var ref: EventHotKeyRef?
-        let hotKeyID = EventHotKeyID(signature: nativeWorkflowHotKeySignature, id: osID)
+        let hotKeyID = EventHotKeyID(signature: signature, id: osID)
         let status = RegisterEventHotKey(
             binding.hotKey.keyCode,
             carbonModifiers(binding.hotKey.modifiers),
@@ -266,7 +266,7 @@ private func nativeWorkflowHotKeyEventHandler(
         nil,
         &hotKeyID
     )
-    guard status == noErr, hotKeyID.signature == nativeWorkflowHotKeySignature else {
+    guard status == noErr, hotKeyID.signature == center.signature else {
         return OSStatus(eventNotHandledErr)
     }
     let osID = hotKeyID.id

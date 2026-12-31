@@ -65,6 +65,8 @@ public struct ControlCapabilities: OptionSet, Equatable, Sendable {
     public static let sharedShelfSync = Self(rawValue: 1 << 30)
     /// Allows concealed/password-manager clipboard offers that sync to the peer's system clipboard without recording in history.
     public static let clipboardConcealed = Self(rawValue: 1 << 31)
+    /// File drag also requires its own Hello extension. No bit remains in the 32-bit mask.
+    public static let fileDragRequirements: Self = [.input, .transfer, .bulk, .transferLink]
 }
 
 public struct ControlBinding: Equatable, Sendable {

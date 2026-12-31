@@ -22,6 +22,7 @@
 #include "app/clipboard_history.hpp"
 #include "app/file_shelf.hpp"
 #include "app/screen_layout.hpp"
+#include "app/system_audio.hpp"
 #include "common/json.hpp"
 #include "common/tls.hpp"
 #include "platform/platform.hpp"
@@ -63,6 +64,18 @@ struct PendingPairRequest {
 };
 
 struct PeerStateSnapshot {
+    bool transferAvailable = false;
+    bool systemAudioAvailable = false;
+    int systemAudioMode = 0;
+    int playbackVolume = 75;
+    std::string systemAudioStatus;
+    bool trendAvailable = false;
+    bool shareTrend = false;
+    std::string shortTrend;
+    std::string longTrend;
+    bool screenLinkAvailable = false;
+    bool screenLinkEnabled = false;
+    std::string screenLinkStatus;
     std::string deviceKey;
     std::string name;
     bool connected = false;
@@ -79,11 +92,29 @@ struct PeerStateSnapshot {
     std::uint16_t mainPort = 0;
     std::uint16_t listenPort = 0;
     bool clipboardEnabled = true;
+    bool clipboardSend = true;
+    bool clipboardReceive = true;
     bool inputAllowed = false;
     std::string status;
 };
 
+struct PointerOptions {
+    int resistance = 0;
+    int corners = 0;
+    int gain = 100;
+    int pollLimit = 0;
+    bool shortcuts = false;
+    bool fullScreenGuard = false;
+    bool swapModifiers = false;
+
+    bool operator==(const PointerOptions&) const = default;
+};
+
 struct EngineSnapshot {
+    PointerOptions pointer;
+    bool pointerLocked = false;
+    bool canUndoLayout = false;
+    bool canRedoLayout = false;
     EnginePhase phase = EnginePhase::idle;
     std::string status;
     std::string localDeviceName;
@@ -102,16 +133,24 @@ struct EngineSnapshot {
     std::vector<DiscoveredDevice> nearbyDevices;
     std::vector<LocalIPv4Interface> localAddresses;
     bool clipboardEnabled = true;
-    bool fileShelfEnabled = true;
+    bool newPairingPaused = false;
+    bool fileShelfEnabled = false;
     bool clipboardFilesEnabled = false;
     std::uint64_t clipboardNoticeRevision = 0;
     std::string clipboardNotice;
     bool inputAllowed = false;
     bool canControl = false;
+    bool handoffReady = false;
+    bool fileDragAvailable = false;
     bool controlling = false;
     bool controlledByMac = false;
     InputRoleState inputRoleState = InputRoleState::waitingForController;
     std::string inputControllerName;
+    bool groupPauseEnabled = false;
+    bool inputEmergencyPaused = false;
+    bool freeHandoff = true;
+    bool shareLocalKeyboard = true;
+    bool shareLocalMouse = true;
     bool localControllerEnabled = false;
     bool screenCrossingEnabled = true;
     bool peerIncludedInLayout = true;
@@ -152,6 +191,7 @@ struct EngineCommand {
         disconnect,
         forgetPairing,
         setClipboard,
+        setClipboardDirection,
         setInput,
         setAddress,
         controlMac,
@@ -163,6 +203,7 @@ struct EngineCommand {
         closeRemote,
         setClipboardFiles, setFileShelf, shelfReveal, shelfHide, shelfAdd, shelfRemove, shelfSend,
         sendFile,
+        sendExplorerFiles,
         acceptFile,
         acceptToDownloads,
         cancelTransfer,
@@ -179,18 +220,28 @@ struct EngineCommand {
         renameList,
         deleteList,
         toggleItemInList,
+        setGroupPauseEnabled,
+        resumeInputLocally,
+        setFreeHandoff,
+        setShareLocalKeyboard,
+        setShareLocalMouse,
+        takeOverController,
         enableLocalController,
         stopLocalController,
         closeIncomingControl,
         resumeIncomingControl,
+        setPointerOption,
         setScreenCrossing,
         returnToLocal,
         setPeerInLayout,
         movePeerLayout,
+        scaleLayout,
+        projectLayout,
         requestWallpapers,
         edgeSample,
         refreshDiscovery,
         pairDiscovered,
+        setNewPairingPaused,
         startPairingWindow,
         stopPairingWindow,
         approvePairing,
@@ -201,6 +252,12 @@ struct EngineCommand {
         disconnectPeer,
         forgetPeer,
         forgetAllPeers,
+        setPlaybackVolume,
+        setSystemAudio,
+        setShareTrend,
+        setScreenLink,
+        requestScreenAction,
+        screenSessionChanged,
         waitForPeerConnection,
         createListWithItem,
         diagnostic,
@@ -209,12 +266,21 @@ struct EngineCommand {
     std::string host;
     std::uint16_t port = 0;
     bool enabled = false;
+    bool clipboardSend = true;
+    bool clipboardReceive = true;
     std::uint64_t historyCapacityBytes = 0;
     std::uint32_t days = 0;
+    int systemAudioMode = 0;
+    int playbackVolume = 75;
+    int pointerOption = 0;
+    int pointerValue = 0;
     CaptureEvent capture;
     EdgeSample edgeSample;
     double dx = 0;
     double dy = 0;
+    LayoutScaleEdit layoutScale;
+    std::uint64_t layoutRevision = 0;
+    int projectionKind = 0;
     Bytes data;
     std::filesystem::path path;
     Uuid offerId{};
@@ -231,6 +297,7 @@ struct EngineCommand {
 };
 
 struct StoredConfig {
+    PointerOptions pointer;
     bool trusted = false;
     DeviceId peer{};
     Bytes pairingContext;
@@ -238,9 +305,15 @@ struct StoredConfig {
     std::string host;
     std::uint16_t mainPort = 0;
     bool clipboardEnabled = true;
-    bool fileShelfEnabled = true;
+    bool newPairingPaused = false;
+    bool fileShelfEnabled = false;
     bool clipboardFilesEnabled = false;
     bool inputAllowed = false;
+    bool groupPauseEnabled = false;
+    bool inputEmergencyPaused = false;
+    bool freeHandoff = true;
+    bool shareLocalKeyboard = true;
+    bool shareLocalMouse = true;
     bool localControllerEnabled = false;
     std::uint64_t localClaimedAtMs = 0;
     bool screenCrossingEnabled = true;
@@ -269,8 +342,14 @@ class Engine {
         return snapshotRevision_.load(std::memory_order_acquire);
     }
     SnapResult previewMovePeer(double dx, double dy, std::optional<double> snapDistance) const;
+    Json previewScaleLayout(const LayoutScaleEdit& edit) const;
+    std::string layoutProjectionJson() const;
+    std::uint64_t layoutProjectionRevision() const {
+        return projectionRevision_.load(std::memory_order_acquire);
+    }
     std::string historyJson() const;
     std::string historyItemText(const std::string& itemId) const;
+    std::vector<std::filesystem::path> takeDownloadReveal();
     std::deque<Bytes> takeRemoteData(std::uint64_t& disconnects);
     // Deterministic single-step clipboard poll entry point for unit tests.
     void stepClipboardPollForTest(std::uint64_t now);
@@ -436,6 +515,12 @@ class Engine {
     void sendInputPacket(const InputPacket& packet);
     void activateMain();
     bool supportsTransfer() const;
+    bool transferBusy() const;
+    bool selectTransferPeer(const DeviceId& peer);
+    void receiveMeshOffer(MeshPeerSession& session, Link& link, Bytes payload);
+    Link* pendingOfferLink();
+    bool resolveMeshOffer(const Uuid& offerId, bool accept);
+    FileTransferSnapshot displayedTransfer() const;
     bool supportsRemoteView() const;
     void stopRemoteView(bool flush = false);
     void closeMainFeatures();
@@ -464,6 +549,10 @@ class Engine {
     void stopControlMac(bool notifyPeer, const char* reason);
     void beginControllerGrant(const InputLeaseMessage& grant);
     void handleCapture(const CaptureEvent& event);
+    bool permitCrossing(const CrossingDecision& edge);
+    void pointerAction(int action);
+    bool acceptsFreeHandoff() const;
+    bool claimForCrossing();
     void handleEdgeSample(const EdgeSample& sample);
     void syncEdgeMonitor();
     void rebuildScreenLayout();
@@ -494,6 +583,14 @@ class Engine {
     void startClipboardDownload(IncomingClip& job);
     void applyIncomingClipboard(IncomingClip& job);
     void sendControlOnLink(Link& link, const Bytes& body);
+    void setSystemAudio(Link& link, int mode);
+    void receiveSystemAudio(Link& link, const ControlEnvelope& envelope);
+    void tickSystemAudio(std::uint64_t now);
+    void recordTrend(Link& link, std::int64_t ms, bool remote);
+    bool isSharingInput(Link& link);
+    void pauseInputGroup(Link* sender);
+    void sendScreenAction(const DeviceId& peer, bool lock);
+    void receiveScreenAction(Link& link, const ControlEnvelope& envelope);
     bool sendMeshClipboardOffer(MeshPeerSession& session,
                                 const std::map<std::string, Bytes>& usable,
                                 const ClipboardOffer& baseOffer,
@@ -590,11 +687,43 @@ class Engine {
     void tickShelfDirect();
     FileTransferCallbacks transferCallbacks_;
     FileTransfer transfer_;
+    struct MeshOffer {
+        DeviceId peer;
+        Binding binding;
+        PendingFileOffer offer;
+        std::uint64_t expires;
+    };
+    std::optional<MeshOffer> meshOffer_;
+    std::mutex revealMutex_;
+    std::deque<std::pair<std::uint64_t, std::vector<std::filesystem::path>>> downloadReveals_;
     FileTransfer clipboardFiles_;
+    struct FileDrag {
+        enum class Role { probe, source, target } role = Role::probe;
+        std::shared_ptr<FileDragJob> job = std::make_shared<FileDragJob>();
+        Uuid id{};
+        CrossingDecision edge;
+        std::map<std::string, bool> roots;
+        std::filesystem::path stage;
+        std::uint64_t activity = 0, progress = 0;
+        bool entered = false, offered = false, released = false;
+    };
+    std::optional<FileDrag> fileDrag_;
+    FileTransfer dragFiles_;
+    FileTransferCallbacks dragCallbacks();
+    bool fileDragActive() const { return fileDrag_.has_value(); }
+    bool fileDragAllowed() const;
+    bool handleFileDrag(const Bytes& payload);
+    void tickFileDrag(std::uint64_t now);
+    void endFileDrag(std::uint8_t reason, bool notify = true);
+    void sendDragEnd(const Uuid& id, std::uint8_t reason);
+    bool dragButton_ = false;
     bool peerClipboardFiles_ = false;
     std::uint64_t clipboardFilesSerial_ = 0;
     std::filesystem::path clipboardFilesPending_;
     void clipboardNotice(std::string message);
+    bool canSendClipboard(const DeviceId& peer) const;
+    bool canReceiveClipboard(const DeviceId& peer) const;
+    bool canSyncCollections(const DeviceId& peer) const;
     bool clipboardFilesAllowed() const;
     void cancelClipboardFiles();
     void announceClipboardFiles();
@@ -643,6 +772,12 @@ class Engine {
     std::uint64_t lastInterfacePoll_ = 0;
     std::uint64_t networkRefreshAt_ = 0;
     std::set<DeviceId> manuallyDisconnected_;
+    // Per explicitly selected paired device. Does not survive unpair or process restart.
+    SystemAudioBus systemAudio_;
+    std::set<DeviceId> screenLinkPeers_;
+    std::uint64_t suppressScreenLockUntil_ = 0;
+    bool suppressNextWake_ = false;
+    bool sessionLocked_ = false;
     bool pairingAsAcceptor_ = false;
     TlsListener pairingListener_;
     TlsListener pinnedListener_;
@@ -752,6 +887,12 @@ class Engine {
     std::uint64_t controllerLastMotionAt_ = 0;
     std::optional<std::pair<double, double>> pendingCrossEntry_;
     std::uint64_t boundaryCooldownUntil_ = 0;
+    std::uint64_t lastEdgeTime_ = 0, pointerPassUntil_ = 0;
+    double edgePressure_ = 0;
+    bool pointerLocked_ = false;
+    std::string lastEdgeKey_;
+    std::set<std::uint16_t> consumedKeys_;
+    std::uint64_t motionInterval() const { return config_.pointer.pollLimit ? 1000 / config_.pointer.pollLimit : 16; }
 
     // Input role machine, 2D screen layout, edge monitor, and wallpaper thumbnails
     mutable std::mutex layoutMutex_;
@@ -759,6 +900,26 @@ class Engine {
     InputRoleMachine roleMachine_;
     double localDisplayScale_ = 1.0;
     std::uint64_t layoutRevision_ = 0;
+    struct SavedOffset {
+        std::optional<std::pair<double, double>> offset;
+        Bytes layout;
+    };
+    std::deque<SavedOffset> layoutUndo_, layoutRedo_;
+    std::optional<DeviceId> layoutHistoryPeer_;
+    SavedOffset currentLayoutOffset() const;
+    void restoreLayoutOffset(bool redo);
+    void saveLayoutEdit();
+    void refreshLayoutScene();
+    std::string layoutSceneSource_, layoutSceneKey_;
+    bool layoutPeerReady() const;
+    bool canSyncLayout() const;
+    bool canProjectLayout(bool receiving) const;
+    void syncLayout(std::uint64_t now);
+    void projectLayout(const EngineCommand& command);
+    void tickLayoutProjection(std::uint64_t now);
+    void publishLayoutProjection(const ScreenLayoutEngine* preview);
+    std::string projectionJson_ = "{}";
+    std::atomic<std::uint64_t> projectionRevision_{0};
     std::uint64_t lastPresenceSent_ = 0;
     std::optional<std::string> localSsid_;
     std::uint64_t lastWifiSsidPoll_ = 0;

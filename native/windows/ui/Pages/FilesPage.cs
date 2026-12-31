@@ -118,7 +118,8 @@ public sealed class FilesPage : UserControl, IRefreshablePage
         var b = state.Transfer;
         if (peerChanged || previous.HasTransferError != state.HasTransferError ||
             a.Phase != b.Phase || a.OfferId != b.OfferId || a.Error != b.Error ||
-            a.Filename != b.Filename || a.TotalBytes != b.TotalBytes) Rebuild();
+            a.Filename != b.Filename || a.TotalBytes != b.TotalBytes ||
+            a.SenderName != b.SenderName) Rebuild();
         else if (Active && a.TransferredBytes != b.TransferredBytes) UpdateProgress(b);
 
         if (peerChanged || a.Phase != b.Phase ||
@@ -238,7 +239,7 @@ public sealed class FilesPage : UserControl, IRefreshablePage
         var info = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
         info.Children.Add(new TextBlock
         {
-            Text = $"收到来自 {_state.DisplayPeerName} 的文件",
+            Text = $"收到来自 {(string.IsNullOrWhiteSpace(t.SenderName) ? _state.DisplayPeerName : t.SenderName)} 的文件",
             TextTrimming = TextTrimming.CharacterEllipsis,
             FontSize = 12,
             FontWeight = FontWeights.Medium,
@@ -269,14 +270,13 @@ public sealed class FilesPage : UserControl, IRefreshablePage
         var declineBtn = new Button { Style = DFTheme.Style("DFSecondaryButton"), Content = "拒绝接收" };
         declineBtn.Click += (_, _) =>
         {
-            _shell.Engine.DeclineFile();
+            _shell.Engine.DeclineFile(t.OfferId);
             _shell.ShowToast("已拒绝接收文件");
             _shell.RefreshNow();
         };
         var acceptBtn = new Button { Style = DFTheme.Style("DFAccentButton"), Content = "接收到下载" };
         acceptBtn.Click += (_, _) =>
         {
-            acceptBtn.IsEnabled = declineBtn.IsEnabled = false;
             _shell.Engine.AcceptFileToDownloads(t.OfferId);
             _shell.RefreshNow();
         };

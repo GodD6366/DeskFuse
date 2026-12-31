@@ -42,6 +42,8 @@ struct SharedFileShelfTests {
         do {
             source.start(); target.start()
             try await until("运行时启动") { source.isReady && target.isReady }
+            source.updatePreferences { $0.fileShelfEnabled = true }
+            target.updatePreferences { $0.fileShelfEnabled = true }
             await first.start(); await second.start()
             first.mainTransport = mode; second.mainTransport = mode
             let (outgoing, incoming) = try await pair(first, with: second)

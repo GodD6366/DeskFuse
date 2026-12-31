@@ -1478,30 +1478,7 @@ internal sealed partial class ClipboardHistoryWindow
         _suppressAutoDismissCount++;
         try
         {
-            bool isImage = item.Kind == "image";
-            var suggested = isImage ? "DeskFuse-image.png" : "DeskFuse-clip.txt";
-            var destPath = await _host.PickSaveFileAsync(suggested);
-            if (string.IsNullOrWhiteSpace(destPath)) return;
-
-            if (isImage)
-            {
-                if (!string.IsNullOrWhiteSpace(item.ImagePath) && File.Exists(item.ImagePath))
-                {
-                    File.Copy(item.ImagePath, destPath, overwrite: true);
-                    _host.ShowNotification("图片已保存");
-                }
-            }
-            else
-            {
-                var fullText = _engine.GetHistoryText(item.Id);
-                if (string.IsNullOrEmpty(fullText)) fullText = item.Preview;
-                await File.WriteAllTextAsync(destPath, fullText);
-                _host.ShowNotification("文本已保存");
-            }
-        }
-        catch
-        {
-            _host.ShowNotification("保存失败，请检查目标路径权限");
+            await SaveClipboardFileAsync(item, _host.PickSaveFileAsync, _host.ShowNotification);
         }
         finally
         {
@@ -1511,6 +1488,41 @@ internal sealed partial class ClipboardHistoryWindow
                 Activate();
                 FocusPanelSink();
             }
+        }
+    }
+
+    internal static async Task SaveClipboardFileAsync(ClipboardItem item,
+        Func<string, Task<string?>> pickFile, Action<string> notify)
+    {
+        try
+        {
+            // GetHistoryText may return a truncated preview. Export the blob
+            // itself to preserve full text, encoded image bytes or rich content.
+            bool image = item.Kind == "image";
+            var source = image ? item.ImagePath : string.IsNullOrWhiteSpace(item.TextPath) ? item.RichPath : item.TextPath;
+            if (string.IsNullOrWhiteSpace(source) || !File.Exists(source))
+            {
+                notify("未取得完整内容，请连接来源设备或重新复制后重试");
+                return;
+            }
+            var extension = image ? ".png" : Path.GetExtension(source) switch
+            {
+                ".rtf" => ".rtf",
+                ".html" => ".html",
+                _ => ".txt",
+            };
+            var destination = await pickFile((image ? "DeskFuse-image" : "DeskFuse-clip") + extension);
+            if (string.IsNullOrWhiteSpace(destination)) return;
+            await Task.Run(() => File.Copy(source, destination, overwrite: true));
+            notify(image ? "图片已保存" : "文本已保存");
+        }
+        catch (FileNotFoundException)
+        {
+            notify("原始内容已不可用，请重新复制后重试");
+        }
+        catch
+        {
+            notify("保存失败，请检查目标文件夹的写入权限和可用空间");
         }
     }
 
@@ -1631,7 +1643,7 @@ internal static class ClipboardPanelFormatting
     public static int SyncPeerCount(EngineState state)
     {
         if (!state.ClipboardEnabled) return 0;
-        return state.Peers.Count > 0 ? state.Peers.Count(p => p.Connected && p.ClipboardEnabled)
+        return state.Peers.Count > 0 ? state.Peers.Count(p => p.Connected && p.ClipboardEnabled && (p.ClipboardSend || p.ClipboardReceive))
             : Math.Max(state.OnlinePeerCount, state.Connected ? 1 : 0);
     }
 

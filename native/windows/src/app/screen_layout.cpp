@@ -3,10 +3,13 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <set>
 
 namespace dfw {
 
 namespace {
+
+bool validInputText(std::string_view value, std::size_t maximumBytes);
 
 LayoutRect unionRects(const std::vector<LayoutRect>& rects) {
     if (rects.empty()) return {};
@@ -23,20 +26,117 @@ LayoutRect unionRects(const std::vector<LayoutRect>& rects) {
     return {minX, minY, maxX - minX, maxY - minY};
 }
 
+bool overlap(const LayoutRect& a, const LayoutRect& b) {
+    return std::min(a.maxX(), b.maxX()) - std::max(a.minX(), b.minX()) > ScreenLayoutEngine::kContactTolerance &&
+           std::min(a.maxY(), b.maxY()) - std::max(a.minY(), b.minY()) > ScreenLayoutEngine::kContactTolerance;
+}
+
+// Win32 supplies physical desktop coordinates. Dividing each monitor's global
+// origin by its own DPI can create a gap or overlap between adjacent monitors.
+// Lay out from the primary monitor along physical edges, without changing the
+// logical origins advertised to the input injector.
+void arrangeLocalDisplays(std::vector<LayoutDisplay>& displays) {
+    if (displays.size() < 2) return;
+    auto primary = std::find_if(displays.begin(), displays.end(), [](const auto& d) {
+        return d.nativeBounds.contains(0, 0);
+    });
+    if (primary == displays.end()) primary = displays.begin();
+    std::vector<LayoutDisplay*> placed{&*primary};
+    for (std::size_t i = 0; i < placed.size(); ++i) {
+        const auto& a = placed[i]->nativeBounds;
+        const auto& anchor = placed[i]->frame;
+        for (auto& next : displays) {
+            if (std::find(placed.begin(), placed.end(), &next) != placed.end()) continue;
+            const auto& b = next.nativeBounds;
+            const bool beside = a.maxX() == b.minX() || b.maxX() == a.minX();
+            const bool stacked = a.maxY() == b.minY() || b.maxY() == a.minY();
+            if (!beside && !stacked) continue;
+            const double start = beside ? a.y : a.x;
+            const double size = beside ? a.height : a.width;
+            const double otherStart = beside ? b.y : b.x;
+            const double otherSize = beside ? b.height : b.width;
+            if (otherStart >= start + size || start >= otherStart + otherSize) continue;
+            const double low = beside ? anchor.y : anchor.x;
+            const double span = beside ? anchor.height : anchor.width;
+            const double otherSpan = beside ? next.frame.height : next.frame.width;
+            const double delta = otherStart - start;
+            double along = low + delta * (delta >= 0 ? span / size : otherSpan / otherSize);
+            if (delta != 0 && otherStart + otherSize == start + size) along = low + span - otherSpan;
+            along = std::clamp(std::round(along), low - otherSpan + 1, low + span - 1);
+            auto frame = next.frame;
+            if (beside) {
+                frame.x = a.maxX() == b.minX() ? anchor.maxX() : anchor.x - frame.width;
+                frame.y = along;
+            } else {
+                frame.x = along;
+                frame.y = a.maxY() == b.minY() ? anchor.maxY() : anchor.y - frame.height;
+            }
+            if (std::any_of(placed.begin(), placed.end(), [&](const auto* p) { return overlap(p->frame, frame); }))
+                continue;
+            next.frame = frame;
+            placed.push_back(&next);
+        }
+    }
+}
+
+// Layout identity is the full SPKI fingerprint, never the device label.
+std::string canonicalFingerprint(const std::string& value) {
+    if (value.size() != 64) return {};
+    const auto bytes = unhex(value);
+    return bytes ? hex(*bytes) : std::string{};
+}
+
+bool validLayoutRect(const LayoutRect& rect, bool native) {
+    return rect.width >= 1 && rect.height >= 1 &&
+           (!native || (rect.width <= 1e6 && rect.height <= 1e6)) &&
+           std::abs(rect.minX()) <= 1e6 && std::abs(rect.maxX()) <= 1e6 &&
+           std::abs(rect.minY()) <= 1e6 && std::abs(rect.maxY()) <= 1e6;
+}
+
+Json layoutRectJson(const LayoutRect& rect) {
+    return Json::Object{{"x", rect.x}, {"y", rect.y}, {"width", rect.width}, {"height", rect.height}};
+}
+
+std::optional<LayoutRect> readLayoutRect(const Json* object) {
+    if (!object) return std::nullopt;
+    const auto* x = object->find("x");
+    const auto* y = object->find("y");
+    const auto* width = object->find("width");
+    const auto* height = object->find("height");
+    if (!x || !x->isNumber() || !y || !y->isNumber() ||
+        !width || !width->isNumber() || !height || !height->isNumber()) return std::nullopt;
+    return LayoutRect{x->asDouble(), y->asDouble(), width->asDouble(), height->asDouble()};
+}
+
+// Enforce the same limits as ScreenLayout.validateStructure, including
+// displays belonging to other peers in a Mac author's multi-device layout.
+bool validLayoutDisplays(const std::vector<LayoutDisplay>& displays) {
+    if (displays.empty() || displays.size() > 32) return false;
+    std::map<std::string, std::set<std::string>> ids;
+    for (std::size_t i = 0; i < displays.size(); ++i) {
+        const auto& display = displays[i];
+        if (display.deviceFingerprint.empty() || !validInputText(display.displayId, 128) ||
+            !validInputText(display.name, 128) || !validLayoutRect(display.frame, false) ||
+            !validLayoutRect(display.advertisedBounds, true)) return false;
+        auto& group = ids[display.deviceFingerprint];
+        if (!group.insert(display.displayId).second || group.size() > 16 || ids.size() > 9) return false;
+        for (std::size_t j = 0; j < i; ++j) {
+            if (overlap(display.frame, displays[j].frame)) return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 bool ScreenLayoutEngine::groupsOverlap(const std::vector<LayoutRect>& moving,
                                        const std::vector<LayoutRect>& stationary,
                                        double dx, double dy) {
-    for (const auto& a : moving) {
-        const double aMinX = a.minX() + dx;
-        const double aMaxX = a.maxX() + dx;
-        const double aMinY = a.minY() + dy;
-        const double aMaxY = a.maxY() + dy;
+    for (auto a : moving) {
+        a.x += dx;
+        a.y += dy;
         for (const auto& b : stationary) {
-            const double ox = std::min(aMaxX, b.maxX()) - std::max(aMinX, b.minX());
-            const double oy = std::min(aMaxY, b.maxY()) - std::max(aMinY, b.minY());
-            if (ox > kContactTolerance && oy > kContactTolerance) return true;
+            if (overlap(a, b)) return true;
         }
     }
     return false;
@@ -60,19 +160,6 @@ void ScreenLayoutEngine::rebuild(const std::string& localFp,
                              : 1.0;
 
     // 1. Place local displays rigidly in logical pt space, anchored at (0, 0).
-    double localMinX = 0;
-    double localMinY = 0;
-    if (!localDisplays.empty()) {
-        const auto firstLogical = toLogicalDisplay(localDisplays[0], scale);
-        localMinX = firstLogical.x;
-        localMinY = firstLogical.y;
-        for (const auto& d : localDisplays) {
-            const auto ld = toLogicalDisplay(d, scale);
-            localMinX = std::min(localMinX, ld.x);
-            localMinY = std::min(localMinY, ld.y);
-        }
-    }
-
     std::vector<LayoutRect> localRects;
     for (const auto& d : localDisplays) {
         if (d.width < 1 || d.height < 1) continue;
@@ -83,14 +170,17 @@ void ScreenLayoutEngine::rebuild(const std::string& localFp,
         item.name = d.name;
         item.isLocal = true;
         item.nativeBounds = {d.x, d.y, d.width, d.height};
-        item.frame = {
-            ld.x - localMinX,
-            ld.y - localMinY,
-            ld.width,
-            ld.height,
-        };
-        localRects.push_back(item.frame);
+        item.advertisedBounds = {ld.x, ld.y, ld.width, ld.height};
+        item.frame = item.advertisedBounds;
         displays_.push_back(std::move(item));
+    }
+    arrangeLocalDisplays(displays_);
+    for (const auto& d : displays_) localRects.push_back(d.frame);
+    const auto localOrigin = unionRects(localRects);
+    for (std::size_t i = 0; i < displays_.size(); ++i) {
+        localRects[i].x -= localOrigin.x;
+        localRects[i].y -= localOrigin.y;
+        displays_[i].frame = localRects[i];
     }
 
     if (!peerIncluded || peerDisplays.empty() || localRects.empty() || peerFp_.empty()) {
@@ -116,6 +206,7 @@ void ScreenLayoutEngine::rebuild(const std::string& localFp,
         item.name = d.name;
         item.isLocal = false;
         item.nativeBounds = {d.x, d.y, d.width, d.height};
+        item.advertisedBounds = item.nativeBounds;
         item.frame = {d.x - peerMinX, d.y - peerMinY, d.width, d.height};
         basePeerRects.push_back(item.frame);
         peerItems.push_back(std::move(item));
@@ -131,29 +222,138 @@ void ScreenLayoutEngine::rebuild(const std::string& localFp,
     double ox = localUnion.maxX();
     double oy = localUnion.maxY() - peerUnion.height;
 
-    if (savedPeerOffset.has_value() && std::isfinite(savedPeerOffset->first) &&
-        std::isfinite(savedPeerOffset->second)) {
-        // Use saved offset first, then validate/snap cleanly if monitors changed.
-        for (auto& p : peerItems) {
-            p.frame.x += savedPeerOffset->first;
-            p.frame.y += savedPeerOffset->second;
-            displays_.push_back(p);
-        }
-        auto snapped = previewMovePeer(0.0, 0.0, std::nullopt);
-        if (snapped.snapped) {
-            ox = savedPeerOffset->first + snapped.dx;
-            oy = savedPeerOffset->second + snapped.dy;
-        }
-        displays_.resize(localRects.size());
+    if (savedPeerOffset && std::abs(savedPeerOffset->first) <= 1e6 &&
+        std::abs(savedPeerOffset->second) <= 1e6) {
+        ox = savedPeerOffset->first;
+        oy = savedPeerOffset->second;
     }
 
     for (auto& p : peerItems) {
-        p.frame.x = (p.nativeBounds.x - peerMinX) + ox;
-        p.frame.y = (p.nativeBounds.y - peerMinY) + oy;
+        p.frame.x += ox;
+        p.frame.y += oy;
         displays_.push_back(std::move(p));
     }
     peerOffset_ = std::make_pair(ox, oy);
     recomputeSeams();
+    // Keep valid saved offsets exact. Magnetic alignment is for editing or
+    // repairing a disconnected/overlapping group after a topology change.
+    if ((!hasPeerSeam() || groupsOverlap(basePeerRects, localRects, ox, oy)) && !commitMovePeer(0, 0)) {
+        for (std::size_t i = 0; i < basePeerRects.size(); ++i) {
+            auto& frame = displays_[localRects.size() + i].frame;
+            frame.x = basePeerRects[i].x + localUnion.maxX();
+            frame.y = basePeerRects[i].y + localUnion.maxY() - peerUnion.height;
+        }
+        peerOffset_ = std::make_pair(localUnion.maxX(), localUnion.maxY() - peerUnion.height);
+        recomputeSeams();
+    }
+}
+
+bool ScreenLayoutEngine::hasPeerSeam() const {
+    return std::any_of(seams_.begin(), seams_.end(), [](const auto& seam) { return seam.crossDevice; });
+}
+
+std::optional<Bytes> ScreenLayoutEngine::encodeLayoutSync(std::uint64_t revision) const {
+    const auto local = canonicalFingerprint(localFp_);
+    const auto peer = canonicalFingerprint(peerFp_);
+    if (!peerOffset_ || local.empty() || peer.empty() || local == peer || revision == 0 ||
+        revision > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
+        !validLayoutDisplays(displays_) || !hasPeerSeam())
+        return std::nullopt;
+    Json::Array entries;
+    for (const auto& display : displays_) {
+        Json::Object key{{"deviceFingerprint", display.isLocal ? local : peer}, {"displayID", display.displayId}};
+        entries.emplace_back(Json::Object{
+            {"key", std::move(key)}, {"name", display.name}, {"role", display.isLocal ? "local" : "remote"},
+            {"frame", layoutRectJson(display.frame)}, {"nativeBounds", layoutRectJson(display.advertisedBounds)}});
+    }
+    const Json document = Json::Object{{"schema", 1}, {"revision", static_cast<std::int64_t>(revision)},
+                                       {"localDevice", local}, {"displays", std::move(entries)}};
+    const auto text = document.dump();
+    if (text.size() > inputLayoutPayloadMaximum) return std::nullopt;
+    return Bytes(text.begin(), text.end());
+}
+
+bool ScreenLayoutEngine::applyLayoutSync(const Bytes& payload, bool savedLocally) {
+    if (!peerOffset_ || payload.empty() || payload.size() > inputLayoutPayloadMaximum) return false;
+    const auto local = canonicalFingerprint(localFp_);
+    const auto peer = canonicalFingerprint(peerFp_);
+    if (local.empty() || peer.empty() || local == peer) return false;
+    const auto document = Json::parse(std::string(payload.begin(), payload.end()));
+    if (!document) return false;
+    const auto* schema = document->find("schema");
+    const auto* revision = document->find("revision");
+    const auto* owner = document->find("localDevice");
+    const auto* entries = document->find("displays");
+    const auto& author = savedLocally ? local : peer;
+    if (!schema || !schema->isInteger() || schema->asInt() != 1 ||
+        !revision || !revision->isInteger() || revision->asInt() <= 0 ||
+        !owner || !owner->isString() || canonicalFingerprint(owner->asString()) != author ||
+        !entries || !entries->isArray() || entries->asArray().size() > 32) return false;
+
+    std::vector<LayoutDisplay> incoming;
+    for (const auto& entry : entries->asArray()) {
+        const auto* key = entry.find("key");
+        const auto* device = key ? key->find("deviceFingerprint") : nullptr;
+        const auto* id = key ? key->find("displayID") : nullptr;
+        const auto* role = entry.find("role");
+        const auto* name = entry.find("name");
+        const auto frame = readLayoutRect(entry.find("frame"));
+        const auto bounds = readLayoutRect(entry.find("nativeBounds"));
+        if (!device || !device->isString() || !id || !id->isString() || !role || !role->isString() ||
+            !name || !name->isString() || !frame || !bounds) return false;
+        const auto fp = canonicalFingerprint(device->asString());
+        if (role->asString() != (fp == author ? "local" : "remote")) return false;
+        incoming.push_back({fp, id->asString(), name->asString(), fp == local, *frame, {}, *bounds});
+    }
+    if (!validLayoutDisplays(incoming)) return false;
+
+    // After a DPI or monitor change, only a saved local document may provide
+    // scale hints. Keep the freshly arranged frames and all current identities.
+    const auto restoreScales = [&] {
+        if (!savedLocally) return false;
+        bool restored = false;
+        for (const auto& device : {local, peer}) {
+            const auto match = std::find_if(incoming.begin(), incoming.end(), [&](const auto& item) {
+                return item.deviceFingerprint == device && findDisplay(device, item.displayId);
+            });
+            if (match == incoming.end() || match->layoutScale() == 1.0) continue;
+            if (auto resized = scaled({device == local, match->layoutScale(), 4})) {
+                *this = std::move(*resized);
+                restored = true;
+            }
+        }
+        return restored;
+    };
+
+    // Retarget by identity, never by list order. Preserve the native pixels
+    // used by the Windows injector and reject stale topology atomically.
+    auto next = *this;
+    std::vector<LayoutRect> localRects, peerRects;
+    for (const auto& item : incoming) {
+        if (!item.isLocal && item.deviceFingerprint != peer) continue;
+        const auto found = std::find_if(next.displays_.begin(), next.displays_.end(), [&](const auto& display) {
+            return display.isLocal == item.isLocal && display.displayId == item.displayId;
+        });
+        if (found == next.displays_.end() || found->advertisedBounds != item.advertisedBounds) return restoreScales();
+        found->frame = item.frame;
+        (item.isLocal ? localRects : peerRects).push_back(item.frame);
+    }
+    if (localRects.empty() || peerRects.empty() || localRects.size() + peerRects.size() != displays_.size())
+        return restoreScales();
+    const auto origin = unionRects(localRects);
+    const auto remote = unionRects(peerRects);
+    // A common translation preserves seams and offsets, including offsets
+    // smaller than the editor's 48 pt magnetic alignment threshold.
+    for (auto& display : next.displays_) {
+        display.frame.x -= origin.x;
+        display.frame.y -= origin.y;
+        if (!validLayoutRect(display.frame, false)) return false;
+    }
+    next.peerOffset_ = std::make_pair(remote.x - origin.x, remote.y - origin.y);
+    next.recomputeSeams();
+    if (!next.hasPeerSeam()) return false;
+    *this = std::move(next);
+    return true;
 }
 
 SnapResult ScreenLayoutEngine::previewMovePeer(double dx, double dy,
@@ -306,6 +506,75 @@ std::optional<std::pair<double, double>> ScreenLayoutEngine::commitMovePeer(doub
     }
     recomputeSeams();
     return peerOffset_;
+}
+
+std::optional<ScreenLayoutEngine> ScreenLayoutEngine::scaled(const LayoutScaleEdit& edit) const {
+    if (!peerOffset_ || !std::isfinite(edit.scale) || edit.scale < 0.5 || edit.scale > 2.0 ||
+        edit.corner < 0 || edit.corner > 4) return std::nullopt;
+
+    // Use the same seam for all monitors on the selected computer. Its normal
+    // coordinate stays fixed, so growing a display never opens a gap at the join.
+    const LayoutSeam* joint = nullptr;
+    for (const auto& seam : seams_) {
+        if (!seam.crossDevice || seam.sourceDevice != (edit.local ? localFp_ : peerFp_)) continue;
+        if (!joint || seam.overlapHigh - seam.overlapLow > joint->overlapHigh - joint->overlapLow)
+            joint = &seam;
+    }
+    if (!joint) return std::nullopt;
+    const auto* source = findDisplay(joint->sourceDevice, joint->sourceDisplayId);
+    const auto* target = findDisplay(joint->targetDevice, joint->targetDisplayId);
+    if (!source || !target || !validLayoutRect(source->advertisedBounds, true)) return std::nullopt;
+    const double scale = std::round(edit.scale * 100.0) / 100.0;
+    const double factorX = scale * source->advertisedBounds.width / source->frame.width;
+    const double factorY = scale * source->advertisedBounds.height / source->frame.height;
+    if (std::abs(factorX - 1.0) < 1e-9 && std::abs(factorY - 1.0) < 1e-9) return *this;
+
+    const bool vertical = isVerticalEdge(joint->sourceEdge);
+    const auto& a = source->frame;
+    const auto& b = target->frame;
+    const double start = vertical ? a.minY() : a.minX();
+    const double end = vertical ? a.maxY() : a.maxX();
+    const double middle = (start + end) * 0.5;
+    // Equal screens match all three alignments. Prefer centring in that case.
+    double along = middle;
+    if (std::abs(middle - (vertical ? b.midY() : b.midX())) > kContactTolerance) {
+        if (std::abs(start - (vertical ? b.minY() : b.minX())) <= kContactTolerance) along = start;
+        else if (std::abs(end - (vertical ? b.maxY() : b.maxX())) <= kContactTolerance) along = end;
+        else if (edit.corner == 4) along = (joint->overlapLow + joint->overlapHigh) * 0.5;
+        else along = (vertical ? edit.corner < 2 : edit.corner % 2 == 0) ? joint->overlapHigh : joint->overlapLow;
+    }
+    const double anchorX = vertical ? joint->seamCoord : along;
+    const double anchorY = vertical ? along : joint->seamCoord;
+
+    // Scale the already arranged desktop. On mixed-DPI Windows the advertised
+    // origins may overlap, while nativeBounds must stay in physical pixels.
+    auto next = *this;
+    std::vector<LayoutRect> local, remote;
+    for (auto& display : next.displays_) {
+        auto& f = display.frame;
+        if (display.isLocal == edit.local) {
+            f.x = anchorX + (f.x - anchorX) * factorX;
+            f.y = anchorY + (f.y - anchorY) * factorY;
+            f.width = display.advertisedBounds.width * scale;
+            f.height = display.advertisedBounds.height * scale;
+        }
+        (display.isLocal ? local : remote).push_back(f);
+    }
+    const auto origin = unionRects(local);
+    const auto peer = unionRects(remote);
+    for (auto& display : next.displays_) {
+        display.frame.x -= origin.x;
+        display.frame.y -= origin.y;
+    }
+    next.peerOffset_ = std::make_pair(peer.x - origin.x, peer.y - origin.y);
+    if (!validLayoutDisplays(next.displays_)) return std::nullopt;
+    next.recomputeSeams();
+    if (std::none_of(next.seams_.begin(), next.seams_.end(), [&](const auto& seam) {
+            return seam.sourceDevice == joint->sourceDevice && seam.sourceDisplayId == joint->sourceDisplayId &&
+                   seam.targetDevice == joint->targetDevice && seam.targetDisplayId == joint->targetDisplayId &&
+                   seam.sourceEdge == joint->sourceEdge;
+        })) return std::nullopt;
+    return next;
 }
 
 void ScreenLayoutEngine::recomputeSeams() {
@@ -494,6 +763,12 @@ CrossingDecision ScreenLayoutEngine::decideCrossing(const std::string& activeDev
         target->isLocal,
         entryX,
         entryY,
+        chosenEdge.edge,
+        chosenEdge.outward,
+        std::min(chosenEdge.layoutAlong - (isVerticalEdge(chosenEdge.edge) ? fr.minY() : fr.minX()),
+                 (isVerticalEdge(chosenEdge.edge) ? fr.maxY() : fr.maxX()) - chosenEdge.layoutAlong)
+            / (isVerticalEdge(chosenEdge.edge) ? fr.height : fr.width),
+        (seam->overlapHigh - seam->overlapLow) / (isVerticalEdge(chosenEdge.edge) ? fr.height : fr.width),
     };
 }
 
@@ -514,6 +789,7 @@ Json ScreenLayoutEngine::toJson(const std::string& localDeviceName, const std::s
         obj["y"] = Json(d.frame.y);
         obj["width"] = Json(d.frame.width);
         obj["height"] = Json(d.frame.height);
+        obj["scale"] = Json(d.layoutScale());
         obj["nativeWidth"] = Json(d.nativeBounds.width);
         obj["nativeHeight"] = Json(d.nativeBounds.height);
         dispArr.emplace_back(std::move(obj));
@@ -539,10 +815,9 @@ Json ScreenLayoutEngine::toJson(const std::string& localDeviceName, const std::s
     return Json(std::move(root));
 }
 
-// MARK: - Wi-Fi SSID & Same-Desk Proximity Rules
-
-bool isValidWifiSsid(std::string_view value) {
-    if (value.empty() || value.size() > inputSsidMaximum) return false;
+namespace {
+bool validInputText(std::string_view value, std::size_t maximumBytes) {
+    if (value.empty() || value.size() > maximumBytes) return false;
     std::size_t i = 0;
     while (i < value.size()) {
         const auto b0 = static_cast<unsigned char>(value[i]);
@@ -581,6 +856,13 @@ bool isValidWifiSsid(std::string_view value) {
         i += need;
     }
     return true;
+}
+}  // namespace
+
+// MARK: - Wi-Fi SSID & Same-Desk Proximity Rules
+
+bool isValidWifiSsid(std::string_view value) {
+    return validInputText(value, inputSsidMaximum);
 }
 
 std::optional<std::string> sanitizeWifiSsid(const std::optional<std::string>& ssid) {
@@ -678,9 +960,14 @@ std::vector<InputLeaseMessage> InputRoleMachine::enableLocalController(const Dev
                                                                        std::uint64_t wallMs,
                                                                        std::uint64_t nowMs) {
     localControllerEnabled_ = true;
-    const std::uint64_t nextClaim =
-        localClaimedAtMs_.has_value() ? std::max(wallMs, *localClaimedAtMs_ + 1) : std::max<std::uint64_t>(1, wallMs);
-    localClaimedAtMs_ = nextClaim;
+    // Advance the same-desk claim clock even when the two wall clocks differ.
+    auto latest = localClaimedAtMs_.value_or(0);
+    if (peerIsSameDesk()) latest = std::max(latest, peerClaimedAtMs_.value_or(0));
+    for (const auto& [peer, claim] : meshClaims_) {
+        if (isPeerOnSameDesk(localSsid_, claim.ssid, claim.locality, claim.included))
+            latest = std::max(latest, claim.claim);
+    }
+    localClaimedAtMs_ = std::max(wallMs, latest == std::numeric_limits<std::uint64_t>::max() ? latest : latest + 1);
     localSuspended_ = false;
     receiverPaused_ = false;
     pausedPeerClaimedAtMs_.reset();

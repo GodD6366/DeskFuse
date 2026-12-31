@@ -43,6 +43,7 @@ public sealed partial class MainWindow : Window, IAppShell
     private const int MinWindowLogicalHeight = 480;
 
     private readonly NativeBridge _engine;
+    private readonly LayoutProjectionOverlay? _layoutProjection;
     private readonly IntPtr _hwnd;
     private readonly AppWindow _appWindow;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _pollTimer;
@@ -66,7 +67,7 @@ public sealed partial class MainWindow : Window, IAppShell
     private bool _shelfEnabled;
     private bool? _pendingShelfEnabled;
     private TrayIconController? _trayIcon;
-    private bool _allowRealClose;
+    private volatile bool _allowRealClose;
 
     private NavPage _currentPage = NavPage.Clipboard;
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _retentionTimer;
@@ -94,7 +95,7 @@ public sealed partial class MainWindow : Window, IAppShell
     public IntPtr WindowHandle => _hwnd;
     public string ThemePreference => _themePreference;
 
-    public MainWindow(string[] cmdArgs)
+    public MainWindow(string[] cmdArgs, bool integrateExplorer = true)
     {
         InitializeComponent();
 
@@ -141,9 +142,27 @@ public sealed partial class MainWindow : Window, IAppShell
         ApplyFileShelfAvailability(CurrentState.FileShelfEnabled);
         _cardOrder = new HistoryCardOrder(() => CurrentHistory, HistoryOrderChanged);
         LoadUiPreferences(dataDirOverride, hadExistingInstall, persistInitialDefault: !isCaptureMode);
-        if (!isCaptureMode) ApplyHistoryHotkey();
+        if (integrateExplorer && !isCaptureMode && string.IsNullOrEmpty(dataDirOverride) &&
+            string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("DESKFUSE_DATA_DIR")))
+        {
+            _explorer = new ExplorerMenu(DispatcherQueue, HandleExplorerAction);
+            _explorer.Update(CurrentState, _shelfEnabled, PasteAsFileEnabled);
+            _observingClipboard = _prevWndProc != 0 && AddClipboardFormatListener(_hwnd);
+        }
+        if (!isCaptureMode)
+        {
+            _pointerTrail = new PointerTrail(DispatcherQueue,
+                () => CurrentState.Controlling || _shelf?.Dragging == true, PointerTrailMode, PointerTrailDurationMs);
+            _layoutProjection = new LayoutProjectionOverlay(DispatcherQueue, _engine);
+            _layoutProjection.UpdateState(CurrentState);
+            ApplyHistoryHotkey();
+        }
         ApplyThemeVisuals();
         BuildPages();
+        Activated += (_, args) =>
+        {
+            if (args.WindowActivationState == WindowActivationState.Deactivated) CancelLayoutEdit();
+        };
         BuildPageMenus();
         InitializeUpdater(isCaptureMode);
         NavigateInternal(NavPage.Clipboard, recordHistory: false);
@@ -364,15 +383,38 @@ public sealed partial class MainWindow : Window, IAppShell
         _appWindow.MoveAndResize(new RectInt32(x, y, w, h));
     }
 
+    private bool _observingSession;
+    private readonly bool _observingClipboard;
+    [DllImport("user32.dll")] private static extern bool AddClipboardFormatListener(nint window);
+    [DllImport("user32.dll")] private static extern bool RemoveClipboardFormatListener(nint window);
+    private const uint WmWtsSessionChange = 0x02B1;
+    private const int WtsSessionLock = 7;
+    private const int WtsSessionUnlock = 8;
+    [DllImport("Wtsapi32.dll")] private static extern bool WTSRegisterSessionNotification(IntPtr hwnd, uint flags);
+    [DllImport("Wtsapi32.dll")] private static extern bool WTSUnRegisterSessionNotification(IntPtr hwnd);
+
     private void InstallWndProcHook()
     {
         _wndProcDelegate = WindowProc;
         var ptr = Marshal.GetFunctionPointerForDelegate(_wndProcDelegate);
         _prevWndProc = SetWindowLongPtr(_hwnd, GwlWndProc, ptr);
+        // NOTIFY_FOR_THIS_SESSION only.
+        _observingSession = _prevWndProc != IntPtr.Zero && WTSRegisterSessionNotification(_hwnd, 0);
     }
 
     private IntPtr WindowProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam)
     {
+        if (_observingClipboard && msg == 0x031D) // WM_CLIPBOARDUPDATE, including delayed formats
+            DispatcherQueue.TryEnqueue(() => _explorer?.RefreshClipboard(CurrentState, _shelfEnabled, force: true));
+        if (_observingSession && msg == WmWtsSessionChange && wParam.ToInt32() is WtsSessionLock or WtsSessionUnlock)
+        {
+            bool locked = wParam.ToInt32() == WtsSessionLock;
+            _sessionLocked = locked;
+            if (locked) CancelLayoutEdit();
+            _layoutProjection?.SessionLocked(locked);
+            _pointerTrail?.SessionLocked(locked);
+            _engine.ScreenSessionChanged(locked);
+        }
         if (msg == WmQueryEndSession || msg == WmEndSession)
         {
             _allowRealClose = true;
@@ -384,6 +426,12 @@ public sealed partial class MainWindow : Window, IAppShell
             {
                 _updates.NotifySystemResume();
             }
+        }
+        if (msg == WmHotkey && _pointerHotkeysEnabled && wParam.ToInt64() >= PointerHotkeyBase &&
+            wParam.ToInt64() < PointerHotkeyBase + 13)
+        {
+            _engine.SetPointerOption(NativeBridge.PointerOption.Action, wParam.ToInt32() - PointerHotkeyBase);
+            return IntPtr.Zero;
         }
         if (msg == WmHotkey && wParam.ToInt64() == HistoryHotkeyId && _historyHotkeyRegistered)
         {
@@ -397,8 +445,31 @@ public sealed partial class MainWindow : Window, IAppShell
         return CallWindowProc(_prevWndProc, hwnd, msg, wParam, lParam);
     }
 
+    private const int PointerHotkeyBase = 0x4450;
+    private bool _pointerHotkeysEnabled;
+
+    private void ApplyPointerHotkeys(bool enabled)
+    {
+        if (_pointerHotkeysEnabled == enabled) return;
+        _pointerHotkeysEnabled = enabled;
+        uint[] keys = ['L', 'P', '0', 'H', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
+        for (var index = 0; index < keys.Length; ++index)
+        {
+            if (!enabled) UnregisterHotKey(_hwnd, PointerHotkeyBase + index);
+            else if (!RegisterHotKey(_hwnd, PointerHotkeyBase + index, ModControl | ModAlt | ModShift | ModNoRepeat, keys[index]))
+                ShowToast($"无法注册指针快捷键 Ctrl + Alt + Shift + {(char)keys[index]}，组合键可能已被占用");
+        }
+    }
+
+    private void CancelLayoutEdit()
+    {
+        if (_pages.TryGetValue(NavPage.Input, out var page) && page is InputPage input)
+            input.CancelLayoutEdit();
+    }
+
     private void OnAppWindowClosing(AppWindow sender, AppWindowClosingEventArgs args)
     {
+        CancelLayoutEdit();
         if (!_allowRealClose && _trayIcon is not null)
         {
             args.Cancel = true;
@@ -420,11 +491,17 @@ public sealed partial class MainWindow : Window, IAppShell
             _trackedXamlRoot = null;
         }
         RootGrid.ActualThemeChanged -= RootThemeChanged;
+        if (_observingClipboard) RemoveClipboardFormatListener(_hwnd);
+        _explorer?.Dispose();
+        CancelLayoutEdit();
+        _layoutProjection?.Dispose();
+        _pointerTrail?.Dispose();
         _shake?.Dispose();
         _shelf?.Shutdown();
         _powerEnabled = false;
         ApplyAwakeMode(0);
         _historyWindow?.Close();
+        ApplyPointerHotkeys(false);
         UnregisterHistoryHotkey();
         if (_pages[NavPage.Files] is FilesPage files) files.StopMobileShare();
         _retentionTimer.Stop();
@@ -437,6 +514,11 @@ public sealed partial class MainWindow : Window, IAppShell
         _trayIcon = null;
         if (_hIconBig != IntPtr.Zero) { DestroyIcon(_hIconBig); _hIconBig = IntPtr.Zero; }
         if (_hIconSmall != IntPtr.Zero) { DestroyIcon(_hIconSmall); _hIconSmall = IntPtr.Zero; }
+        if (_observingSession)
+        {
+            WTSUnRegisterSessionNotification(_hwnd);
+            _observingSession = false;
+        }
         if (_prevWndProc != IntPtr.Zero)
         {
             SetWindowLongPtr(_hwnd, GwlWndProc, _prevWndProc);
@@ -479,6 +561,12 @@ public sealed partial class MainWindow : Window, IAppShell
 
     public void NavigateSettings(SettingsTab tab) => NavigateInternal(NavPage.Settings, true, tab);
 
+    private void NavigateClipboardSettings()
+    {
+        NavigateSettings(SettingsTab.General);
+        ((SettingsPage)_pages[NavPage.Settings]).ShowClipboardSettings();
+    }
+
     private void NavigateInternal(NavPage page, bool recordHistory, SettingsTab? tab = null)
     {
         var destination = tab ?? _settingsTab;
@@ -489,6 +577,7 @@ public sealed partial class MainWindow : Window, IAppShell
             if (_backStack.Count > 50) _backStack.RemoveAt(0);
             _forwardStack.Clear();
         }
+        if (_currentPage == NavPage.Input && page != NavPage.Input) CancelLayoutEdit();
         _currentPage = page;
         if (page == NavPage.Settings)
         {
@@ -513,6 +602,7 @@ public sealed partial class MainWindow : Window, IAppShell
     {
         _pendingShelfEnabled = enabled;
         ApplyFileShelfAvailability(enabled);
+        _explorer?.Update(CurrentState, enabled, PasteAsFileEnabled);
         _engine.SetFileShelfEnabled(enabled);
     }
 
@@ -537,12 +627,16 @@ public sealed partial class MainWindow : Window, IAppShell
 
     private void PollEngine(bool force = false)
     {
+        PollDownloadReveal();
+        if (!_observingClipboard) _explorer?.RefreshClipboard(CurrentState, _shelfEnabled);
         var rev = _engine.GetStateRevision();
         if (!force && rev != 0 && rev == _lastStateRevision) return;
         var state = _engine.GetState();
+        _layoutProjection?.UpdateState(state);
         _lastStateRevision = rev;
         if (_pendingShelfEnabled == state.FileShelfEnabled) _pendingShelfEnabled = null;
         ApplyFileShelfAvailability(_pendingShelfEnabled ?? state.FileShelfEnabled);
+        _explorer?.Update(state, _shelfEnabled, PasteAsFileEnabled);
         if (!_shelfEnabled)
         {
             _shelfRevealSerial = state.Shelf.RevealSerial;
@@ -562,7 +656,7 @@ public sealed partial class MainWindow : Window, IAppShell
         var nearbySig = string.Join(",", state.NearbyDevices.Select(d => $"{d.Id}:{d.Purpose}:{d.Host}:{d.TcpPort}"));
         var localAddrSig = string.Join(",", state.LocalAddresses.Select(a => $"{a.Label}:{a.Address}"));
         var pendingSig = state.PendingPairRequest is { } pr ? $"{pr.ContextHex}:{pr.PeerName}" : "";
-        var stateSig = $"{state.Phase}|{state.Status}|{state.Connected}|{state.Trusted}|{state.DiscoveryReady}|{state.PairingWindowOpen}|{state.PairingListenPort}|{state.MainListenPort}|{state.WaitingForPeerConnection}|{pendingSig}|{nearbySig}|{localAddrSig}|{state.PeerName}|{state.OnlinePeerCount}|{state.Host}|{state.MainPort}|{state.FileShelfEnabled}|{state.PeerFingerprint}|{state.ClipboardFilesEnabled}|{state.ClipboardNoticeRevision}|{state.ClipboardEnabled}|{state.InputAllowed}|{state.CanControl}|{state.Controlling}|{state.ControlledByMac}|{state.InputRoleState}|{state.LocalControllerEnabled}|{state.ScreenCrossingEnabled}|{state.PeerIncludedInLayout}|{state.PeerReceiverPaused}|{state.ActiveRemoteDisplayId}|{state.WallpaperRevision}|{state.LayoutRevision}|{state.RemoteViewAvailable}|{state.RemoteViewOpen}|{state.TransferAvailable}|{state.PingRttMs}|{state.HistoryRevision}|{state.Transfer.Phase}|{state.Transfer.OfferId}|{state.Transfer.TransferredBytes}|{state.Transfer.Filename}|{state.Transfer.Error}|{state.TransferHistory.Count}|{state.LocalDisplays.Count}|{state.PeerDisplays.Count}|{state.Log.Count}";
+        var stateSig = $"{state.Phase}|{state.Status}|{state.Connected}|{state.Trusted}|{state.DiscoveryReady}|{state.NewPairingPaused}|{state.PairingWindowOpen}|{state.PairingListenPort}|{state.MainListenPort}|{state.WaitingForPeerConnection}|{pendingSig}|{nearbySig}|{localAddrSig}|{state.PeerName}|{state.OnlinePeerCount}|{state.Host}|{state.MainPort}|{state.FileShelfEnabled}|{state.PeerFingerprint}|{state.ClipboardFilesEnabled}|{state.ClipboardNoticeRevision}|{state.ClipboardEnabled}|{state.InputAllowed}|{state.CanControl}|{state.Controlling}|{state.ControlledByMac}|{state.InputRoleState}|{state.LocalControllerEnabled}|{state.ScreenCrossingEnabled}|{state.PeerIncludedInLayout}|{state.PeerReceiverPaused}|{state.ActiveRemoteDisplayId}|{state.WallpaperRevision}|{state.LayoutRevision}|{state.RemoteViewAvailable}|{state.RemoteViewOpen}|{state.TransferAvailable}|{state.PingRttMs}|{state.HistoryRevision}|{state.Transfer.Phase}|{state.Transfer.OfferId}|{state.Transfer.TransferredBytes}|{state.Transfer.Filename}|{state.Transfer.Error}|{state.TransferHistory.Count}|{state.LocalDisplays.Count}|{state.PeerDisplays.Count}|{state.Log.Count}";
 
         // A forced state poll can run before the command queue commits a toggle.
         // Only advance from the actual history revision held by the UI.
@@ -581,9 +675,18 @@ public sealed partial class MainWindow : Window, IAppShell
             _historyWindow?.UpdateHistory(CurrentHistory);
         }
 
+        stateSig += $"|{state.Transfer.SenderName}";
+        if (state.Transfer.Phase == "offered" && state.Transfer.OfferId != CurrentState.Transfer.OfferId)
+            NotifyClipboardAction("收到文件，请到局域网传输页确认。");
         if (state.ClipboardNoticeRevision > CurrentState.ClipboardNoticeRevision)
             ShowToast(state.ClipboardNotice);
+        stateSig += $"|{state.PointerFullScreenGuard}|{state.PointerLocked}|{state.PointerShortcuts}|{state.PointerGain}|{state.PointerSwapModifiers}|{state.PointerResistance}|{state.PointerPollLimit}|{state.PointerCorners}";
+        stateSig += $"|{state.GroupPauseEnabled}|{state.InputEmergencyPaused}|{state.FreeHandoff}|{state.ShareLocalMouse}|{state.ShareLocalKeyboard}|{state.HandoffReady}|{state.FileDragAvailable}";
         if (!force && !historyChanged && stateSig == _lastStateSignature &&
+            state.Peers.Select(p => p.TransferAvailable)
+                .SequenceEqual(CurrentState.Peers.Select(p => p.TransferAvailable)) &&
+            state.Peers.Select(p => (p.PlaybackVolume, p.ShareTrend, p.TrendAvailable, p.ShortTrend, p.LongTrend, p.ClipboardSend, p.ClipboardReceive))
+                .SequenceEqual(CurrentState.Peers.Select(p => (p.PlaybackVolume, p.ShareTrend, p.TrendAvailable, p.ShortTrend, p.LongTrend, p.ClipboardSend, p.ClipboardReceive))) &&
             state.Log.LastOrDefault() == CurrentState.Log.LastOrDefault() &&
             state.InputControllerName == CurrentState.InputControllerName &&
             state.ActivePeerKey == CurrentState.ActivePeerKey &&
@@ -591,9 +694,11 @@ public sealed partial class MainWindow : Window, IAppShell
             state.RemoteVirtualOpen == CurrentState.RemoteVirtualOpen &&
             state.RemoteOpenAppIds.SequenceEqual(CurrentState.RemoteOpenAppIds) &&
             state.RemoteOpenDisplayIds.SequenceEqual(CurrentState.RemoteOpenDisplayIds) &&
-            state.Peers.Select(p => (p.DeviceKey, p.Name, p.Connected))
-                .SequenceEqual(CurrentState.Peers.Select(p => (p.DeviceKey, p.Name, p.Connected)))) return;
+            state.Peers.Select(p => (p.DeviceKey, p.Name, p.Connected, p.ScreenLinkAvailable, p.ScreenLinkEnabled, p.ScreenLinkStatus, p.SystemAudioAvailable, p.SystemAudioMode, p.SystemAudioStatus))
+                .SequenceEqual(CurrentState.Peers.Select(p => (p.DeviceKey, p.Name, p.Connected, p.ScreenLinkAvailable, p.ScreenLinkEnabled, p.ScreenLinkStatus, p.SystemAudioAvailable, p.SystemAudioMode, p.SystemAudioStatus)))) return;
         _lastStateSignature = stateSig;
+        ApplyPointerHotkeys(_powerEnabled && state.PointerShortcuts && state.Connected && state.ScreenCrossingEnabled &&
+            state.InputRoleState == "activeController");
         CurrentState = state;
         if (!ApplyAwakeMode(KeepAwakeMode)) ShowToast("无法更改保持唤醒状态，请检查系统电源设置");
         _historyWindow?.UpdateState(CurrentState);
@@ -711,12 +816,12 @@ public sealed partial class MainWindow : Window, IAppShell
             : (CurrentState.NearbyDevices.Count > 0 ? $"发现 {CurrentState.NearbyDevices.Count} 台" : "未添加");
 
         string? inputTrail = CurrentState.Controlling
-            ? "控制中"
+            ? "发送中"
             : CurrentState.ControlledByMac
-                ? "受控中"
+                ? "接收中"
                 : CurrentState.InputRoleState == "controlledPaused"
                     ? "已暂停"
-                    : (CurrentState.InputRoleState == "activeController" && CurrentState.Connected &&
+                    : ((CurrentState.InputRoleState == "activeController" || CurrentState.HandoffReady) && CurrentState.Connected &&
                        CurrentState.ScreenCrossingEnabled && CurrentState.PeerIncludedInLayout)
                         ? "跨屏就绪"
                         : null;
@@ -1023,6 +1128,11 @@ public sealed partial class MainWindow : Window, IAppShell
 
     public async void OpenPairDialog()
     {
+        if (CurrentState.NewPairingPaused)
+        {
+            ShowToast("请先在「设置 → 通用」关闭「暂停新配对」");
+            return;
+        }
         if (_activePairDialog is not null || _incomingPairDialogOpen || _historyCleanupOpen) return;
 
         // Opening "添加电脑" opens a local pairing window AND triggers active LAN discovery (matches macOS AddDeviceSheet).
@@ -1766,11 +1876,11 @@ public sealed partial class MainWindow : Window, IAppShell
         var rows = new (string Keys, string Desc)[]
         {
             ("Ctrl + 1 ~ 6", "快速切换 剪贴板 / 键鼠共享 / 远程控制 / 局域网传输 / 设备 / 设置"),
-            (HistoryHotkeyEnabled && _historyHotkeyRegistered ? HistoryHotkeyLabel : "可设置", "全局打开剪贴板历史弹窗（设置 → 通用 → 常用工具）"),
+            (HistoryHotkeyEnabled && _historyHotkeyRegistered ? HistoryHotkeyLabel : "可设置", "全局打开剪贴板历史弹窗（设置 → 通用 → 剪贴板）"),
             ("Alt + ← / →", "后退或前进，也可在设置分类间切换"),
             ("Alt + M", "在远程窗口打开控制菜单"),
             ("Alt + Enter", "在远程窗口切换全屏"),
-            ("Ctrl + F", "在剪贴板页面快速聚焦搜索框"),
+            ("Ctrl + F", "聚焦剪贴板或通用设置的搜索框"),
             ("Space", "快速预览选中的剪贴板文字或原比例图片"),
             ("Ctrl + Alt + F11", "全局切换将本机键鼠共享到 Mac"),
             ("Ctrl + Alt + Esc", "紧急退出键鼠共享，立即交还本机控制权"),
@@ -1861,6 +1971,10 @@ public sealed partial class MainWindow : Window, IAppShell
                     {
                         cp.FocusSearch();
                         e.Handled = true;
+                    }
+                    else if (_currentPage == NavPage.Settings && _settingsTab == SettingsTab.General)
+                    {
+                        e.Handled = ((SettingsPage)_pages[NavPage.Settings]).FocusSearch();
                     }
                     return;
                 case VirtualKey.A:

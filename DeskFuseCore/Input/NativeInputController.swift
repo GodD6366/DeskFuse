@@ -41,10 +41,17 @@ public final class NativeInputController {
     private var sending: Task<Void, Never>?
     private var epoch: UInt64 = 0
     private var controlSequence: UInt64 = 0
+    /// Coalesce only cumulative motion. A reliable button/key transition always carries the final totals.
+    public var motionRateLimit = 0
+    private var trailingMotion: Task<Void, Never>?
+    private var lastMotionTime: UInt64 = 0
     private var motionSequence: UInt64 = 0
     private var totals = MotionTotals.zero
     private var anchor = InputAnchor(x: 0, y: 0)
     private var held: Set<InputControl> = []
+    /// A press originating on the remote desktop has no file handoff.
+    /// Observe only its first edge clamp, never ordinary motion or clicks.
+    private var traceRemoteDragEdge = false
     private var mouseIntents = MouseIntentState()
     private var bounds: InputDisplayBounds?
     private var requests = 0
@@ -170,6 +177,8 @@ public final class NativeInputController {
         let anchor = bounds?.clamped(anchor) ?? anchor
         do { try sendReliable(.enter(epoch: 1, anchor: anchor, held: held), sequence: 1, lease: lease) } catch { fail(error); throw error }
         self.anchor = anchor; self.held = held; mouseIntents = MouseIntentState(); epoch = 1; controlSequence = 1; motionSequence = 0; totals = .zero
+        traceRemoteDragEdge = false
+        trailingMotion?.cancel(); trailingMotion = nil; lastMotionTime = 0
         lastSnapshotAt = clock(); lastSnapshotMotion = 0
         phase = .controlling; onChanged()
     }
@@ -179,13 +188,38 @@ public final class NativeInputController {
             guard [dx, dy, scrollX, scrollY].allSatisfy(\.isFinite) else { throw InputWireError.invalidPayload }
             let rawPoint = InputAnchor(x: anchor.x + dx, y: anchor.y + dy)
             let point = bounds?.clamped(rawPoint) ?? rawPoint
+            if traceRemoteDragEdge, point != rawPoint {
+                traceRemoteDragEdge = false
+                DFLog.fileDrag(.source, nil, "remote-edge-clamped",
+                               "attempt=\(DFLog.tag(UUID().uuidString)) lease=\(DFLog.tag(lease.id.uuidString)) reason=remote-press")
+            }
             let next = MotionTotals(dx: totals.dx + point.x - anchor.x, dy: totals.dy + point.y - anchor.y, scrollX: totals.scrollX + scrollX, scrollY: totals.scrollY + scrollY)
             guard next.isValid, point.isValid, motionSequence < UInt64.max - 1 else { throw InputWireError.invalidPayload }
-            let sample = MotionSample(epoch: epoch, sequence: motionSequence + 1, totals: next)
-            try main.sendInput(.init(lease: lease, payload: .motion(sample)))
             totals = next; anchor = point; motionSequence += 1
+            let interval = [125, 250, 500].contains(motionRateLimit) ? UInt64(1000 / motionRateLimit) : 0
+            let now = clock()
+            if interval > 0, now < lastMotionTime + interval {
+                guard trailingMotion == nil else { return }
+                let delay = lastMotionTime + interval - now
+                let currentEpoch = epoch
+                trailingMotion = Task { [weak self] in
+                    do { try await Task.sleep(for: .milliseconds(Int(delay))) } catch { return }
+                    guard let self, !Task.isCancelled, self.canCapture, self.lease == lease, self.epoch == currentEpoch else { return }
+                    self.trailingMotion = nil
+                    do { try self.sendCurrentMotion(lease) } catch { self.fail(error) }
+                }
+            } else {
+                trailingMotion?.cancel(); trailingMotion = nil
+                try sendCurrentMotion(lease)
+            }
         } catch { fail(error); throw error }
     }
+    private func sendCurrentMotion(_ lease: InputLease) throws {
+        let sample = MotionSample(epoch: epoch, sequence: motionSequence, totals: totals)
+        try main.sendInput(.init(lease: lease, payload: .motion(sample)))
+        lastMotionTime = clock()
+    }
+
     public func sendCaptured(_ input: SemanticInput, profile: MouseProfile?) throws {
         let optionHeld = held.contains(.key(page: 7, usage: 226)) || held.contains(.key(page: 7, usage: 230))
         try send(mouseIntents.captured(input, profile: profile, bypassPrimary: optionHeld))
@@ -211,15 +245,25 @@ public final class NativeInputController {
                 if event.phase == .down { try admitMouseIntent(event) }
                 try nextIntents.apply(event)
             }
+            trailingMotion?.cancel(); trailingMotion = nil
             let final = MotionSample(epoch: epoch, sequence: motionSequence, totals: totals)
             try sendReliable(.transition(final: final, nextEpoch: epoch + 1, anchor: anchor, event: event), sequence: controlSequence + 1, lease: lease)
             held = nextHeld; mouseIntents = nextIntents; totals = .zero; epoch += 1; controlSequence += 1
+            if case .press(.button(0)) = event { traceRemoteDragEdge = true }
+            if case .release(.button(0)) = event { traceRemoteDragEdge = false }
             lastSnapshotAt = clock(); lastSnapshotMotion = motionSequence
         } catch { fail(error); throw error }
     }
     /// Stops local capture synchronously and waits for Revoked or the release timeout.
     public func release() {
         guard phase == .controlling || phase == .granted, let lease else { return }
+        if let pending = trailingMotion {
+            pending.cancel()
+            trailingMotion = nil
+            // Attempt the last accumulated displacement, but a congested motion
+            // stream must never prevent the reliable lease release.
+            if canCapture { try? sendCurrentMotion(lease) }
+        }
         phase = .releasing; releaseAt = clock(); onChanged()
         sending?.cancel()
         sending = Task { [weak self] in

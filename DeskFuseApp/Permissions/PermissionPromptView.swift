@@ -131,6 +131,12 @@ struct PermissionPromptView: View {
                     }
 
                     if request.isOnboarding {
+                        VStack(alignment: .leading, spacing: DFSpace.s) {
+                            DFSectionLabel("访达集成（可选）", icon: .folder)
+                            FinderExtensionPermissionRow(permission: coordinator.finderExtension)
+                                .padding(.horizontal, DFSpace.m)
+                                .dfGlassBlock(cornerRadius: DFRadius.card)
+                        }
                         optionalPermissionsSection
                     }
 
@@ -167,7 +173,7 @@ struct PermissionPromptView: View {
 
     private var idealHeight: CGFloat {
         if request.isOnboarding {
-            var height: CGFloat = 564
+            var height: CGFloat = 672
             if optionalExpanded { height += 188 }
             if showsRelaunchAssist { height += 68 }
             return min(720, height)

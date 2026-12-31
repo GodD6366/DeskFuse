@@ -79,6 +79,12 @@ class Mux {
     std::uint32_t open(Channel channel, std::span<const std::uint8_t> header = {});
     void enqueue(std::uint32_t streamId, std::span<const std::uint8_t> bytes);
     bool canEnqueue(std::uint32_t streamId, std::size_t bytes) const;
+    // Best-effort media must not build up behind other traffic.
+    bool canSendImmediately(std::uint32_t streamId, std::size_t bytes) const {
+        const auto it = streams_.find(streamId);
+        return it != streams_.end() && it->second.queuedBytes == 0 &&
+               it->second.sendCredit >= bytes && canEnqueue(streamId, bytes);
+    }
     void finishData(std::uint32_t streamId);
     void cancelData(std::uint32_t streamId, ResetReason reason = ResetReason::cancelled);
     Bytes consume(std::uint32_t streamId, std::size_t maximum);

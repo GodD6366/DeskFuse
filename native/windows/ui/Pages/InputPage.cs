@@ -5,6 +5,7 @@ using System.Linq;
 using Microsoft.UI;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
@@ -13,6 +14,8 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.UI.Xaml.Shapes;
 using Windows.Foundation;
 using Windows.UI;
+using ProjectionKind = DeskFuse.Windows.NativeBridge.ProjectionKind;
+using VirtualKey = Windows.System.VirtualKey;
 
 namespace DeskFuse.Windows;
 
@@ -25,7 +28,7 @@ public sealed class InputPage : Grid, IRefreshablePage
     private bool _isDragging;
     private bool _pendingRebuildAfterDrag;
 
-    // Active drag state (lives only while pointer is captured on a remote display tile)
+    // Moving and resizing share one pointer capture and defer state-driven redraws.
     private UIElement? _dragCaptureElement;
     private Point _dragStartPt;
     private double _dragScale = 0.2;
@@ -38,12 +41,70 @@ public sealed class InputPage : Grid, IRefreshablePage
     private Canvas? _activeScreenCanvas;
     private Canvas? _activeGuideCanvas;
     private Canvas? _activeSeamCanvas;
+    private bool _resizeLocal;
+    private Canvas? _resizeHandles;
+    private Button? _scalePicker;
     private TextBlock? _sessionBadge;
     private Border? _dragStatus;
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer _projectionTimer;
+    private readonly record struct PreviewFrame(ProjectionKind Kind, bool Local, double X, double Y, int Corner, long Revision);
+    private PreviewFrame? _projection;
+    private PreviewFrame? _lastSent;
+    private long _nextRenewal;
 
     public InputPage(IAppShell shell)
     {
         _shell = shell;
+        _projectionTimer = DispatcherQueue.CreateTimer();
+        _projectionTimer.Interval = TimeSpan.FromMilliseconds(50);
+        _projectionTimer.Tick += (_, _) => SendProjection();
+        Unloaded += (_, _) => CancelLayoutEdit();
+        Rebuild();
+    }
+
+    private void PreviewEdges(PreviewFrame frame)
+    {
+        if (!CanResizeLayout || _state.PeerReceiverPaused || _state.LayoutRevision != frame.Revision) return;
+        _projection = frame;
+        if (_projectionTimer.IsRunning) return;
+        _lastSent = null;
+        SendProjection();
+        _projectionTimer.Start();
+    }
+
+    private void SendProjection()
+    {
+        if (_projection is not { } frame) return;
+        // Only the latest frame survives a burst of pointer events. Renew a
+        // stationary hold independently from the saved layout revision.
+        long now = Environment.TickCount64;
+        if (_lastSent == frame && now < _nextRenewal) return;
+        _shell.Engine.ProjectLayout(frame.Kind, frame.Local, frame.X, frame.Y, frame.Corner, frame.Revision);
+        _lastSent = frame;
+        _nextRenewal = now + 500;
+    }
+
+    private void EndProjection(bool linger)
+    {
+        _projectionTimer.Stop();
+        // Keep the last sent frame until leaving the editor so a navigation
+        // or session lock can also revoke a just-released preview.
+        if ((_projection ?? _lastSent) is not { } frame) return;
+        if (linger) SendProjection();
+        _shell.Engine.ProjectLayout(linger ? ProjectionKind.Linger : ProjectionKind.End, false, 0, 0, 0, frame.Revision);
+        _projection = null;
+        if (!linger) _lastSent = null;
+    }
+
+    internal void CancelLayoutEdit()
+    {
+        EndProjection(false);
+        if (!_isDragging) return;
+        _isDragging = false;
+        var capture = _dragCaptureElement;
+        _dragCaptureElement = null;
+        capture?.ReleasePointerCaptures();
+        _pendingRebuildAfterDrag = false;
         Rebuild();
     }
 
@@ -51,8 +112,20 @@ public sealed class InputPage : Grid, IRefreshablePage
     {
         var previous = _state;
         _state = state;
+        if (_projection != null && (!CanResizeLayout || state.PeerReceiverPaused ||
+            previous.ActivePeerKey != state.ActivePeerKey || previous.LayoutRevision != state.LayoutRevision))
+        {
+            CancelLayoutEdit();
+            return;
+        }
         // Keep open popovers, keyboard focus and the wallpaper canvas intact on each ping.
-        if (previous.InputRoleState == state.InputRoleState && previous.ActivePeerKey == state.ActivePeerKey &&
+        if (previous.CanControl == state.CanControl && previous.FileDragAvailable == state.FileDragAvailable &&
+            previous.HandoffReady == state.HandoffReady &&
+            previous.TransferAvailable == state.TransferAvailable &&
+            previous.FreeHandoff == state.FreeHandoff && previous.GroupPauseEnabled == state.GroupPauseEnabled &&
+            previous.InputEmergencyPaused == state.InputEmergencyPaused &&
+            previous.ShareLocalKeyboard == state.ShareLocalKeyboard && previous.ShareLocalMouse == state.ShareLocalMouse &&
+            previous.InputRoleState == state.InputRoleState && previous.ActivePeerKey == state.ActivePeerKey &&
             previous.InputControllerName == state.InputControllerName && previous.DisplayPeerName == state.DisplayPeerName &&
             previous.LocalDeviceName == state.LocalDeviceName && previous.Trusted == state.Trusted &&
             previous.Connected == state.Connected && previous.Controlling == state.Controlling &&
@@ -72,7 +145,8 @@ public sealed class InputPage : Grid, IRefreshablePage
             _pendingRebuildAfterDrag = true;
             return;
         }
-        Rebuild();
+        Rebuild(focusScale: previous.ActivePeerKey == state.ActivePeerKey &&
+            _scalePicker is { FocusState: not FocusState.Unfocused });
     }
 
     public void OnThemeChanged()
@@ -81,19 +155,66 @@ public sealed class InputPage : Grid, IRefreshablePage
         else _pendingRebuildAfterDrag = true;
     }
 
-    private void Rebuild()
+    private bool ShowsLayout => _state.FreeHandoff || _state.InputRoleState == "activeController";
+
+    private void Rebuild(bool focusScale = false)
     {
         Children.Clear();
         _remoteTileRefs.Clear();
         _activeScreenCanvas = null;
         _activeGuideCanvas = null;
         _activeSeamCanvas = null;
+        _resizeHandles = null;
+        _scalePicker = null;
         _sessionBadge = null;
         _dragStatus = null;
 
-        if (_state.InputRoleState == "activeController")
+        if (_state.InputEmergencyPaused)
         {
-            Children.Add(BuildControllerView());
+            var pause = new StackPanel { Spacing = 10 };
+            pause.Children.Add(DFIcons.Make(DFIconKind.AlertCircle, 26, DFTheme.Brush("DFWarningBrush")));
+            pause.Children.Add(new TextBlock
+            {
+                Text = "键鼠共享已紧急暂停", FontSize = 20, FontWeight = FontWeights.SemiBold,
+                Foreground = DFTheme.Brush("DFPrimaryTextBrush"), TextAlignment = TextAlignment.Center,
+            });
+            pause.Children.Add(new TextBlock
+            {
+                Text = "键鼠操作只在本机生效。其他设备需要分别恢复共享。",
+                Foreground = DFTheme.Brush("DFSecondaryTextBrush"), FontSize = 12,
+                TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap,
+            });
+            var resume = new Button
+            {
+                Content = "恢复本机共享", Style = DFTheme.Style("DFPrimaryCtaButton"),
+                HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 6, 0, 0),
+            };
+            resume.Click += (_, _) =>
+            {
+                _shell.Engine.ResumeInputLocally();
+                _shell.RefreshNow();
+            };
+            pause.Children.Add(resume);
+            Children.Add(new Border
+            {
+                Style = DFTheme.Style("DFCardBorder"), MaxWidth = 420, Padding = new Thickness(24),
+                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+                Child = pause,
+            });
+        }
+        else if (ShowsLayout)
+        {
+            var view = BuildControllerView();
+            if (focusScale && _scalePicker is { } picker && IsLoaded)
+            {
+                void FocusPicker(object sender, RoutedEventArgs e)
+                {
+                    picker.Loaded -= FocusPicker;
+                    if (_scalePicker == picker) picker.Focus(FocusState.Programmatic);
+                }
+                picker.Loaded += FocusPicker;
+            }
+            Children.Add(view);
         }
         else
         {
@@ -219,7 +340,12 @@ public sealed class InputPage : Grid, IRefreshablePage
         bool receiving = !paused && _state.ControlledByMac;
         var status = paused ? "已暂停接收" : receiving ? "正在接收键鼠" : "等待鼠标移入";
         var tint = DFTheme.Brush(paused ? "DFWarningBrush" : receiving ? "DFSuccessBrush" : "DFAccentBrush");
+        var handoff = _state.FreeHandoff && (_state.ShareLocalKeyboard || _state.ShareLocalMouse);
+        var handoffHint = _state.ShareLocalMouse
+            ? (_state.ShareLocalKeyboard ? "本机点击、滚动或按键可接管。" : "本机点击或滚动可接管。")
+            : "本机按键可接管，随后可在共享菜单中切换键盘。";
         var hint = paused ? "可恢复接收，或改用本机的键鼠控制其他电脑。"
+            : handoff ? handoffHint + "对方正在按键或拖动时请先松开。"
             : receiving ? "沿原路移回鼠标即可返回主控端。要切换主控，请先暂停接收。"
             : "从主控端将鼠标移过相接的屏幕边缘，即可操作这台电脑。";
 
@@ -242,26 +368,7 @@ public sealed class InputPage : Grid, IRefreshablePage
             Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
         });
         header.Children.Add(title);
-        var network = BuildNetworkPill();
-        Grid.SetColumn(network, 1);
-        header.Children.Add(network);
-        var actions = BuildReceiverActionButtons(role);
-        actions.HorizontalAlignment = HorizontalAlignment.Right;
-        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-        header.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        header.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        Grid.SetColumn(actions, 2);
-        header.Children.Add(actions);
-        header.SizeChanged += (_, args) =>
-        {
-            bool stack = args.NewSize.Width < (paused ? 600 : 470);
-            if (stack == (Grid.GetRow(actions) == 1)) return;
-            Grid.SetRow(actions, stack ? 1 : 0);
-            Grid.SetColumn(actions, stack ? 0 : 2);
-            Grid.SetColumnSpan(actions, stack ? 3 : 1);
-            Grid.SetColumnSpan(network, stack ? 2 : 1);
-            header.RowSpacing = stack ? 8 : 0;
-        };
+        AddHeaderActions(header, BuildReceiverActionButtons(role), paused ? 620 : 500);
         root.Children.Add(header);
 
         var panel = new Grid();
@@ -318,8 +425,6 @@ public sealed class InputPage : Grid, IRefreshablePage
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(12, GridUnitType.Star) });
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(44, GridUnitType.Star) });
 
-        // The active peer in the sidebar can differ from the keyboard controller.
-        var controllerName = string.IsNullOrWhiteSpace(_state.InputControllerName) ? _state.DisplayPeerName : _state.InputControllerName;
         var link = new Grid { Height = 172, VerticalAlignment = VerticalAlignment.Top };
         Grid.SetColumnSpan(link, 3);
         var stroke = DFTheme.Brush(receiving ? "DFAccentBrush" : "DFDashedBorderBrush");
@@ -347,7 +452,7 @@ public sealed class InputPage : Grid, IRefreshablePage
         });
         row.Children.Add(link);
 
-        var (controller, sourceIcon) = ReceiverDevice(controllerName, local: false);
+        var (controller, sourceIcon) = ReceiverDevice(ControllerName, local: false);
         var (receiver, localIcon) = ReceiverDevice(_state.LocalDeviceName, local: true);
         Grid.SetColumn(receiver, 2);
         row.Children.Add(controller);
@@ -398,6 +503,96 @@ public sealed class InputPage : Grid, IRefreshablePage
         return (device, icon);
     }
 
+    private Button BuildSharingMenu()
+    {
+        var menu = new MenuFlyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight };
+        var handoff = new ToggleMenuFlyoutItem { Text = "自由接管", IsChecked = _state.FreeHandoff };
+        handoff.Click += (_, _) =>
+        {
+            _shell.Engine.SetFreeHandoff(handoff.IsChecked);
+            _shell.RefreshNow();
+        };
+        menu.Items.Add(handoff);
+        var crossing = new ToggleMenuFlyoutItem { Text = "允许边缘跨屏", IsChecked = _state.ScreenCrossingEnabled };
+        crossing.Click += (_, _) =>
+        {
+            _shell.Engine.SetScreenCrossing(crossing.IsChecked);
+            _shell.RefreshNow();
+        };
+        menu.Items.Add(crossing);
+        var groupPause = new ToggleMenuFlyoutItem
+        {
+            Text = "长按 Esc 5 秒暂停同组键鼠（允许接收）",
+            IsChecked = _state.GroupPauseEnabled,
+        };
+        groupPause.Click += (_, _) =>
+        {
+            _shell.Engine.SetGroupPauseEnabled(groupPause.IsChecked);
+            _shell.RefreshNow();
+        };
+        menu.Items.Add(groupPause);
+        menu.Items.Add(new MenuFlyoutSeparator());
+        foreach (var keyboard in new[] { true, false })
+        {
+            var toggle = new ToggleMenuFlyoutItem
+            {
+                Text = keyboard ? "共享本机键盘" : "共享本机鼠标和触控板",
+                IsChecked = keyboard ? _state.ShareLocalKeyboard : _state.ShareLocalMouse,
+            };
+            toggle.Click += (_, _) =>
+            {
+                _shell.Engine.SetLocalInputSharing(keyboard, toggle.IsChecked);
+                _shell.RefreshNow();
+            };
+            menu.Items.Add(toggle);
+        }
+        if (ShowsLayout)
+        {
+            menu.Items.Add(new MenuFlyoutSeparator());
+            foreach (var redo in new[] { false, true })
+            {
+                var edit = new MenuFlyoutItem
+                {
+                    Text = redo ? "重做屏幕调整" : "撤销屏幕调整",
+                    IsEnabled = !_state.Controlling && (redo ? _state.CanRedoLayout : _state.CanUndoLayout),
+                };
+                edit.Click += (_, _) => _shell.Engine.SetPointerOption(NativeBridge.PointerOption.RestoreLayout, redo ? 1 : 0);
+                menu.Items.Add(edit);
+            }
+        }
+        if (ShowsLayout && _state.ShareLocalKeyboard && !_state.ShareLocalMouse && !_state.Controlling)
+        {
+            menu.Items.Add(new MenuFlyoutSeparator());
+            var target = new MenuFlyoutItem
+            {
+                Text = "将键盘切换到 " + _state.DisplayPeerName,
+                IsEnabled = (_state.CanControl || _state.HandoffReady) && _state.PeerIncludedInLayout && !_state.PeerReceiverPaused,
+            };
+            target.Click += (_, _) => _shell.Engine.ToggleControlMac();
+            menu.Items.Add(target);
+        }
+        var title = _state.FreeHandoff ? "自由接管" : "键鼠共享";
+        var content = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        content.Children.Add(new TextBlock
+        {
+            Text = title, FontSize = 12.5, FontWeight = FontWeights.Medium,
+            VerticalAlignment = VerticalAlignment.Center, Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
+        });
+        content.Children.Add(new FontIcon
+        {
+            Glyph = "\uE70D", FontSize = 10, Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        var button = new Button
+        {
+            Style = DFTheme.Style("DFGlassPillButton"), Content = content, Flyout = menu,
+            Padding = new Thickness(14, 5, 14, 5),
+        };
+        AutomationProperties.SetName(button, title + "菜单");
+        ToolTipService.SetToolTip(button, "接管方式、跨屏与键鼠共享");
+        return button;
+    }
+
     private StackPanel BuildReceiverActionButtons(string role)
     {
         var row = new StackPanel
@@ -407,6 +602,7 @@ public sealed class InputPage : Grid, IRefreshablePage
             HorizontalAlignment = HorizontalAlignment.Center,
         };
 
+        row.Children.Add(BuildSharingMenu());
         switch (role)
         {
             case "controlled":
@@ -544,20 +740,26 @@ public sealed class InputPage : Grid, IRefreshablePage
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var subtitle = _state.Controlling
-            ? "沿相接边缘移回，或按 Ctrl+Alt+Esc 返回"
-            : "拖动屏幕匹配实际位置，从相接边缘跨屏";
+            ? (_state.ShareLocalMouse ? "沿相接边缘移回，或按 Ctrl+Alt+Esc 返回" : "正在共享键盘，按 Ctrl+Alt+Esc 返回")
+            : _state.ShareLocalMouse ? "拖动屏幕匹配实际位置，从相接边缘跨屏"
+            : _state.ShareLocalKeyboard ? "仅共享键盘，从共享菜单选择目标设备" : "本机键盘和鼠标均已停止共享";
 
         var left = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
         left.Children.Add(new TextBlock
         {
-            Text = "本机主控",
+            Text = _state.FreeHandoff ? "屏幕排布" : "本机主控",
             FontSize = 15,
             FontWeight = FontWeights.SemiBold,
             Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
         });
         left.Children.Add(new TextBlock
         {
-            Text = subtitle,
+            Text = _state.FreeHandoff && _state.InputRoleState == "controlledPaused" ? "已暂停接收键鼠" :
+                _state.ControlledByMac ? $"正在使用「{ControllerName}」的键鼠" :
+                !_state.Controlling && _state.ShareLocalMouse && !_state.ScreenCrossingEnabled ? "边缘跨屏已暂停，可继续调整屏幕位置" :
+                CanResizeLayout ? "拖动屏幕调整位置，选中后拖动四角缩放。屏幕边缘亮线标出可跨区域。" :
+                _state.FreeHandoff && !_state.Controlling && _state.ShareLocalMouse
+                    ? "拖动屏幕匹配实际位置，任一台电脑都可接管" : subtitle,
             FontSize = 12,
             Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
             TextWrapping = TextWrapping.Wrap,
@@ -574,22 +776,35 @@ public sealed class InputPage : Grid, IRefreshablePage
             VerticalAlignment = VerticalAlignment.Center,
         };
 
+        actions.Children.Add(BuildSharingMenu());
+        bool paused = _state.InputRoleState == "controlledPaused";
+        bool receiving = _state.InputRoleState == "controlled" || paused;
         var stopBtn = new Button
         {
             Style = DFTheme.Style("DFGlassPillButton"),
-            Content = "结束主控",
+            Content = !_state.FreeHandoff ? "结束主控" :
+                receiving ? (paused ? "恢复接收" : "暂停接收") :
+                _state.ScreenCrossingEnabled ? "暂停跨屏" : "恢复跨屏",
             MinHeight = 32,
             Padding = new Thickness(14, 5, 14, 5),
             FontSize = 12.5,
         };
         stopBtn.Click += (_, _) =>
         {
-            _shell.Engine.StopLocalController();
-            _shell.ShowToast("已结束本机主控");
+            if (!_state.FreeHandoff)
+            {
+                _shell.Engine.StopLocalController();
+                _shell.ShowToast("已结束本机主控");
+            }
+            else if (receiving)
+            {
+                if (paused) _shell.Engine.ResumeIncomingControl();
+                else _shell.Engine.CloseIncomingControl();
+            }
+            else _shell.Engine.SetScreenCrossing(!_state.ScreenCrossingEnabled);
             _shell.RefreshNow();
         };
         actions.Children.Add(stopBtn);
-        actions.Children.Add(BuildNetworkPill());
 
         var addForeground = DFTheme.Brush(_state.Controlling ? "DFPrimaryTextBrush" : "DFPrimaryCtaFgBrush");
         var addContent = new StackPanel
@@ -638,10 +853,31 @@ public sealed class InputPage : Grid, IRefreshablePage
             actions.Children.Add(returnBtn);
         }
 
-        Grid.SetColumn(actions, 1);
-        header.Children.Add(actions);
-
+        AddHeaderActions(header, actions, _state.Controlling ? 740 : 650);
         return header;
+    }
+
+    private void AddHeaderActions(Grid header, StackPanel actions, double compactWidth)
+    {
+        var network = BuildNetworkPill();
+        Grid.SetColumn(network, 1);
+        header.Children.Add(network);
+        actions.HorizontalAlignment = HorizontalAlignment.Right;
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        header.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        header.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        Grid.SetColumn(actions, 2);
+        header.Children.Add(actions);
+        header.SizeChanged += (_, args) =>
+        {
+            bool stack = args.NewSize.Width < compactWidth;
+            if (stack == (Grid.GetRow(actions) == 1)) return;
+            Grid.SetRow(actions, stack ? 1 : 0);
+            Grid.SetColumn(actions, stack ? 0 : 2);
+            Grid.SetColumnSpan(actions, stack ? 3 : 1);
+            Grid.SetColumnSpan(network, stack ? 2 : 1);
+            header.RowSpacing = stack ? 8 : 0;
+        };
     }
 
     private Button BuildNetworkPill()
@@ -879,14 +1115,14 @@ public sealed class InputPage : Grid, IRefreshablePage
         var cardGrid = new Grid();
         cardGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         cardGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1) });
-        cardGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(40) });
+        cardGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto, MinHeight = 40 });
 
         // Interactive 2D stage area
         var stageHost = new Grid
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
             VerticalAlignment = VerticalAlignment.Stretch,
-            MinHeight = 360,
+            MinHeight = 244, // 120 DIP for the layout plus the two overlay insets in ComputeViewport.
         };
 
         var dotCanvas = new Canvas { IsHitTestVisible = false };
@@ -915,7 +1151,6 @@ public sealed class InputPage : Grid, IRefreshablePage
         overlayGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
         var topOverlay = BuildCanvasOverlayHeader();
-        topOverlay.IsHitTestVisible = false;
         Grid.SetRow(topOverlay, 0);
         overlayGrid.Children.Add(topOverlay);
 
@@ -961,12 +1196,18 @@ public sealed class InputPage : Grid, IRefreshablePage
         return card;
     }
 
+    // The active peer in the sidebar can differ from the keyboard controller.
+    private string ControllerName => string.IsNullOrWhiteSpace(_state.InputControllerName)
+        ? _state.DisplayPeerName : _state.InputControllerName;
+
     private FrameworkElement BuildCanvasOverlayHeader()
     {
         var displays = ResolveDisplays();
         bool hasOnlinePeer = _state.Connected && _state.PeerIncludedInLayout && _state.PeerDisplays.Count > 0;
 
         var row = new Grid();
+        row.ColumnDefinitions.Add(new ColumnDefinition());
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         // Left: Status pill
         var pillContent = new StackPanel
@@ -998,15 +1239,15 @@ public sealed class InputPage : Grid, IRefreshablePage
 
             pillContent.Children.Add(new TextBlock
             {
-                Text = _state.Controlling ? "正在控制" : "键鼠在本机",
+                Text = _state.Controlling ? "正在控制" : _state.ControlledByMac ? "正在接收键鼠" : "键鼠在本机",
                 FontSize = 11.5,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
                 VerticalAlignment = VerticalAlignment.Center,
             });
 
-            var detailDotColor = DFTheme.Brush(_state.Controlling ? "DFAccentBrush" :
-                _state.PeerReceiverPaused || !_state.ScreenCrossingEnabled ? "DFWarningBrush" : "DFSuccessBrush");
+            var detailDotColor = DFTheme.Brush(_state.Controlling || _state.ControlledByMac ? "DFAccentBrush" :
+                _state.InputRoleState == "controlledPaused" || _state.PeerReceiverPaused || !_state.ScreenCrossingEnabled ? "DFWarningBrush" : "DFSuccessBrush");
             var detailRow = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
@@ -1016,7 +1257,8 @@ public sealed class InputPage : Grid, IRefreshablePage
             detailRow.Children.Add(new Ellipse { Width = 6, Height = 6, Fill = detailDotColor });
             detailRow.Children.Add(new TextBlock
             {
-                Text = _state.Controlling ? _state.DisplayPeerName :
+                Text = _state.Controlling ? _state.DisplayPeerName : _state.ControlledByMac ? ControllerName :
+                    _state.InputRoleState == "controlledPaused" ? "已暂停接收" :
                     _state.PeerReceiverPaused ? "对端已暂停" : _state.ScreenCrossingEnabled ? "跨屏已开启" : "跨屏已关闭",
                 MaxWidth = 154,
                 TextTrimming = TextTrimming.CharacterEllipsis,
@@ -1057,6 +1299,13 @@ public sealed class InputPage : Grid, IRefreshablePage
             Child = pillContent,
         };
         row.Children.Add(leftPill);
+        if (CanResizeLayout)
+        {
+            var controls = BuildScaleControls();
+            Grid.SetColumn(controls, 1);
+            row.Children.Add(controls);
+            return row;
+        }
         var hint = new Border
         {
             Padding = new Thickness(12, 6, 12, 6), CornerRadius = new CornerRadius(14),
@@ -1068,11 +1317,90 @@ public sealed class InputPage : Grid, IRefreshablePage
                 Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
             },
         };
+        Grid.SetColumn(hint, 1);
         row.Children.Add(hint);
         row.SizeChanged += (_, e) => hint.Visibility = hasOnlinePeer && e.NewSize.Width >= 570
             ? Visibility.Visible : Visibility.Collapsed;
 
         return row;
+    }
+
+    private bool CanResizeLayout => ShowsLayout && !_state.InputEmergencyPaused && !_state.Controlling &&
+        _state.Connected && _state.PeerIncludedInLayout && _state.ScreenLayout is { Seams.Count: > 0 } layout &&
+        layout.Displays.Any(d => d.IsLocal) && layout.Displays.Any(d => !d.IsLocal);
+
+    private string ScaleLabel(double scale) => $"{(_resizeLocal ? "本机" : "对端")} · {scale * 100:0}%  ▾";
+
+    private FrameworkElement BuildScaleControls()
+    {
+        var local = _resizeLocal;
+        var scale = _state.ScreenLayout.Displays.First(d => d.IsLocal == local).Scale;
+        var peer = _state.ActivePeerKey;
+        var revision = _state.LayoutRevision;
+        void Apply(double value)
+        {
+            if (_isDragging || !CanResizeLayout || _state.ActivePeerKey != peer || _state.LayoutRevision != revision ||
+                Math.Abs(value - scale) < 0.0001) return;
+            const int center = 4;
+            if (_shell.Engine.PreviewScaleLayout(local, value, center) == null)
+            {
+                _shell.ShowToast("这个比例无法保持屏幕相接，请先调整位置");
+                return;
+            }
+            PreviewEdges(new(ProjectionKind.Scale, local, value, 0, center, revision));
+            EndProjection(true);
+            _shell.Engine.ScaleLayout(local, value, center, revision);
+            _shell.RefreshNow();
+        }
+        var menu = new MenuFlyout();
+        var switchDevice = new MenuFlyoutItem { Text = local ? "选择对端屏幕" : "选择本机屏幕" };
+        switchDevice.Click += (_, _) =>
+        {
+            if (_isDragging) return;
+            _resizeLocal = !local;
+            Rebuild(focusScale: true);
+        };
+        menu.Items.Add(switchDevice);
+        menu.Items.Add(new MenuFlyoutSeparator());
+        foreach (var value in new[] { 50, 75, 100, 125, 150, 200 })
+        {
+            var item = new MenuFlyoutItem { Text = $"{value}%" };
+            item.Click += (_, _) => Apply(value / 100.0);
+            menu.Items.Add(item);
+        }
+        var controls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        var picker = _scalePicker = new Button
+        {
+            Style = DFTheme.Style("DFGlassPillButton"), Content = ScaleLabel(scale), Flyout = menu,
+        };
+        AutomationProperties.SetName(picker, "选择电脑和屏幕布局比例");
+        ToolTipService.SetToolTip(picker, "Ctrl + 方向键调整比例，按住 Shift 微调");
+        // Scope shortcuts to the focused canvas picker, including after selecting a tile.
+        picker.PreviewKeyDown += (_, e) =>
+        {
+            static bool Down(VirtualKey key) => (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(key)
+                & global::Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
+            if (e.Handled || _isDragging || !Down(VirtualKey.Control) || Down(VirtualKey.Menu) ||
+                Down(VirtualKey.LeftWindows) || Down(VirtualKey.RightWindows)) return;
+            int direction = e.Key switch
+            {
+                VirtualKey.Up or VirtualKey.Right => 1,
+                VirtualKey.Down or VirtualKey.Left => -1,
+                _ => 0,
+            };
+            if (direction == 0) return;
+            e.Handled = true;
+            var amount = Down(VirtualKey.Shift) ? 1 : 10;
+            Apply(Math.Clamp(Math.Round(scale * 100) + direction * amount, 50, 200) / 100.0);
+        };
+        controls.Children.Add(picker);
+        var reset = new Button
+        {
+            Style = DFTheme.Style("DFGlassPillButton"), Content = "还原比例", IsEnabled = Math.Abs(scale - 1) > 0.0001,
+        };
+        reset.Click += (_, _) => Apply(1);
+        controls.Children.Add(reset);
+        return controls;
     }
 
     private FrameworkElement? BuildAwaitingPeerBanner()
@@ -1150,31 +1478,43 @@ public sealed class InputPage : Grid, IRefreshablePage
     private string SessionSummary() => !_state.Connected ? (_state.Trusted ? "未连接" : "未配对") :
         _state.PingRttMs < 0 ? "会话就绪" : _state.PingRttMs == 0 ? "会话就绪 · <1 ms" : $"会话就绪 · {_state.PingRttMs} ms";
 
+    private string DragHint()
+    {
+        if (_state.Controlling) return "沿屏幕边缘移回或按 Ctrl+Alt+Esc 返回本机";
+        if (!_state.Connected) return "文件直拖 · 连接另一台电脑后可用";
+        if (!_state.PeerIncludedInLayout) return "文件直拖 · 先将对方屏幕加入排布";
+        if (_state.InputRoleState == "controlledPaused") return "文件直拖 · 已暂停接收键鼠";
+        if (_state.PeerReceiverPaused) return "文件直拖 · 对方已暂停接收键鼠";
+        if (!_state.ShareLocalMouse) return "文件直拖 · 请先开启本机鼠标共享";
+        if (!_state.ScreenCrossingEnabled) return "文件直拖 · 请先恢复跨屏";
+        if (!_state.TransferAvailable) return "文件直拖 · 文件传输通道未就绪";
+        if (!_state.FileDragAvailable) return "文件直拖 · 请确认双方在同一桌面并支持直拖";
+        if (!_state.CanControl && !_state.HandoffReady) return "文件直拖 · 等待键鼠共享就绪";
+        if (_state.ScreenLayout.Seams.Count == 0) return "文件直拖 · 请先将两台电脑的屏幕边缘对齐";
+        return "按住文件拖过相接的屏幕边缘，在对方文件夹中松开";
+    }
+
     private FrameworkElement BuildCanvasFooter()
     {
         var footer = new Grid
         {
-            Padding = new Thickness(16, 0, 16, 0),
+            Padding = new Thickness(16, 5, 16, 5), ColumnSpacing = 8,
             Background = DFTheme.Brush("DFCardBackgroundBrush"),
         };
-
-        var left = new StackPanel
+        footer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        footer.ColumnDefinitions.Add(new ColumnDefinition());
+        footer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        footer.Children.Add(DFIcons.Make(_state.Controlling ? DFIconKind.Keyboard : DFIconKind.Folder,
+            13, DFTheme.Brush("DFSecondaryTextBrush")));
+        var hint = new TextBlock
         {
-            Orientation = Orientation.Horizontal,
-            Spacing = 7,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        left.Children.Add(DFIcons.Make(DFIconKind.Keyboard, 13, DFTheme.Brush("DFSecondaryTextBrush")));
-        left.Children.Add(new TextBlock
-        {
-            Text = _state.Controlling
-                ? "返回本机：边缘移回 或 Ctrl+Alt+Esc"
-                : "边缘相接处即为真实跨屏通道 · 紧急返回：Ctrl+Alt+Esc",
-            FontSize = 11.5,
+            Text = DragHint(),
+            FontSize = 12, TextWrapping = TextWrapping.Wrap,
             Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
             VerticalAlignment = VerticalAlignment.Center,
-        });
-        footer.Children.Add(left);
+        };
+        Grid.SetColumn(hint, 1);
+        footer.Children.Add(hint);
 
         var badge = new Border
         {
@@ -1191,6 +1531,7 @@ public sealed class InputPage : Grid, IRefreshablePage
                 Foreground = _state.Connected ? DFTheme.Brush("DFSuccessBrush") : DFTheme.Brush("DFSecondaryTextBrush"),
             },
         };
+        Grid.SetColumn(badge, 2);
         footer.Children.Add(badge);
 
         return footer;
@@ -1279,7 +1620,7 @@ public sealed class InputPage : Grid, IRefreshablePage
 
         double rawScale = Math.Min(availW / unionW, availH / unionH);
         double maxSingleScale = displays.Count == 1 ? 0.24 : 0.40;
-        double scale = Math.Max(0.02, Math.Min(rawScale, maxSingleScale));
+        double scale = Math.Min(rawScale, maxSingleScale);
 
         double renderedW = unionW * scale;
         double renderedH = unionH * scale;
@@ -1307,6 +1648,7 @@ public sealed class InputPage : Grid, IRefreshablePage
         var (scale, originX, originY) = ComputeViewport(displays, width, height, hasBottomBanner);
         int localCount = displays.Count(d => d.IsLocal);
         int remoteCount = displays.Count(d => !d.IsLocal);
+        var tiles = new Dictionary<(bool Local, string Id), FrameworkElement>();
 
         foreach (var d in displays)
         {
@@ -1318,6 +1660,7 @@ public sealed class InputPage : Grid, IRefreshablePage
             Canvas.SetTop(tile, top);
             Canvas.SetZIndex(tile, d.IsLocal ? 1 : 2);
             screenCanvas.Children.Add(tile);
+            tiles[(d.IsLocal, d.DisplayId)] = tile;
 
             if (!d.IsLocal)
             {
@@ -1325,8 +1668,131 @@ public sealed class InputPage : Grid, IRefreshablePage
             }
         }
 
-        // Render glowing seam lines along every touching cross-device seam
-        if (_state.ScreenLayout?.Seams is { Count: > 0 } seams)
+        RenderSeams(seamCanvas, _state.ScreenLayout, scale, originX, originY);
+        if (CanResizeLayout)
+            AddResizeHandles(screenCanvas, seamCanvas, tiles, width, height, hasBottomBanner);
+    }
+
+    private void AddResizeHandles(Canvas canvas, Canvas seams,
+        Dictionary<(bool Local, string Id), FrameworkElement> tiles, double width, double height, bool hasBanner)
+    {
+        var local = _resizeLocal;
+        var peer = _state.ActivePeerKey;
+        var revision = _state.LayoutRevision;
+        var handles = _resizeHandles = new Canvas { Width = width, Height = height };
+        Canvas.SetZIndex(handles, 30);
+        canvas.Children.Add(handles);
+        bool StillCurrent() => CanResizeLayout && _state.ActivePeerKey == peer && _state.LayoutRevision == revision;
+
+        // Keep the captured handle alive as the viewport refits, and use the
+        // engine's projected seams instead of interpolating the old overlap.
+        Size Position(ScreenLayoutInfo layout, bool preview)
+        {
+            var group = layout.Displays.Where(d => d.IsLocal == local).ToArray();
+            var (zoom, ox, oy) = ComputeViewport(layout.Displays, width, height, hasBanner);
+            double left = group.Min(d => d.X) * zoom + ox;
+            double top = group.Min(d => d.Y) * zoom + oy;
+            double right = group.Max(d => d.X + d.Width) * zoom + ox;
+            double bottom = group.Max(d => d.Y + d.Height) * zoom + oy;
+            var extent = new Size(right - left, bottom - top);
+            if (preview)
+            {
+                foreach (var d in layout.Displays)
+                {
+                    var tile = tiles[(d.IsLocal, d.DisplayId)];
+                    tile.Width = Math.Max(1, d.Width * zoom);
+                    tile.Height = Math.Max(1, d.Height * zoom);
+                    Canvas.SetLeft(tile, d.X * zoom + ox);
+                    Canvas.SetTop(tile, d.Y * zoom + oy);
+                }
+                RenderSeams(seams, layout, zoom, ox, oy);
+                if (_scalePicker != null) _scalePicker.Content = ScaleLabel(group[0].Scale);
+            }
+            // Separate the hit regions even on a narrow or portrait screen.
+            double dx = Math.Max(0, 32 - extent.Width) / 2, dy = Math.Max(0, 32 - extent.Height) / 2;
+            for (int i = 0; i < handles.Children.Count; i++)
+            {
+                Canvas.SetLeft(handles.Children[i], ((i & 1) == 0 ? left - dx : right + dx) - 12);
+                Canvas.SetTop(handles.Children[i], (i < 2 ? top - dy : bottom + dy) - 12);
+            }
+            return extent;
+        }
+
+        var initial = _state.ScreenLayout.Displays.First(d => d.IsLocal == local).Scale;
+        Size start = default;
+        for (int i = 0; i < 4; i++)
+        {
+            int corner = i;
+            var handle = new Border
+            {
+                Width = 24, Height = 24, Background = new SolidColorBrush(Colors.Transparent),
+                Child = new Ellipse
+                {
+                    Width = 11, Height = 11, Fill = DFTheme.Brush("DFAccentBrush"),
+                    Stroke = new SolidColorBrush(Colors.White), StrokeThickness = 2,
+                }
+            };
+            handles.Children.Add(handle);
+            double value = initial;
+            uint pointerId = 0;
+            bool Owns(PointerRoutedEventArgs e) => ReferenceEquals(_dragCaptureElement, handle) &&
+                e.Pointer.PointerId == pointerId;
+            handle.PointerPressed += (_, e) =>
+            {
+                if (_isDragging || !StillCurrent() || !e.GetCurrentPoint(handle).Properties.IsLeftButtonPressed ||
+                    !handle.CapturePointer(e.Pointer)) return;
+                _isDragging = true;
+                _pendingRebuildAfterDrag = false;
+                _dragCaptureElement = handle;
+                pointerId = e.Pointer.PointerId;
+                _dragStartPt = e.GetCurrentPoint(canvas).Position;
+                PreviewEdges(new(ProjectionKind.Scale, local, initial, 0, corner, revision));
+                e.Handled = true;
+            };
+            handle.PointerMoved += (_, e) =>
+            {
+                if (!Owns(e) || !StillCurrent()) return;
+                var p = e.GetCurrentPoint(canvas).Position;
+                // Project onto the original diagonal; viewport changes must not feed back into the gesture.
+                double dx = (p.X - _dragStartPt.X) * ((corner & 1) == 0 ? -1 : 1);
+                double dy = (p.Y - _dragStartPt.Y) * (corner < 2 ? -1 : 1);
+                var factor = 1 + (dx * start.Width + dy * start.Height) /
+                    Math.Max(1, start.Width * start.Width + start.Height * start.Height);
+                var next = Math.Clamp(Math.Round(initial * factor, 2), 0.5, 2);
+                if (next == value) return;
+                var preview = _shell.Engine.PreviewScaleLayout(local, next, corner);
+                if (preview == null || preview.Displays.Count != tiles.Count ||
+                    preview.Displays.Any(d => !tiles.ContainsKey((d.IsLocal, d.DisplayId)))) return;
+                Position(preview, true);
+                value = next;
+                PreviewEdges(new(ProjectionKind.Scale, local, value, 0, corner, revision));
+                e.Handled = true;
+            };
+            void Finish(PointerRoutedEventArgs e, bool commit)
+            {
+                if (!Owns(e)) return;
+                _isDragging = false;
+                _dragCaptureElement = null;
+                handle.ReleasePointerCapture(e.Pointer);
+                EndProjection(commit && StillCurrent());
+                if (commit && StillCurrent() && Math.Abs(value - initial) > 0.0001)
+                    _shell.Engine.ScaleLayout(local, value, corner, revision);
+                _pendingRebuildAfterDrag = false;
+                Rebuild(focusScale: commit && StillCurrent());
+                _shell.RefreshNow();
+                e.Handled = true;
+            }
+            handle.PointerReleased += (_, e) => Finish(e, true);
+            handle.PointerCanceled += (_, e) => Finish(e, false);
+            handle.PointerCaptureLost += (_, e) => Finish(e, false);
+        }
+        start = Position(_state.ScreenLayout, false);
+    }
+
+    private void RenderSeams(Canvas seamCanvas, ScreenLayoutInfo? layout, double scale, double originX, double originY)
+    {
+        seamCanvas.Children.Clear();
+        if (layout?.Seams is { Count: > 0 } seams)
         {
             var seamBrush = _state.Controlling || _state.Connected
                 ? DFTheme.Brush("DFAccentBrush")
@@ -1341,8 +1807,8 @@ public sealed class InputPage : Grid, IRefreshablePage
                 if (s.Vertical)
                 {
                     double x = s.SeamCoord * scale + originX;
-                    double y1 = s.Low * scale + originY + 8;
-                    double y2 = s.High * scale + originY - 8;
+                    double y1 = s.Low * scale + originY;
+                    double y2 = s.High * scale + originY;
                     if (y2 <= y1) continue;
 
                     var halo = new Border
@@ -1370,8 +1836,8 @@ public sealed class InputPage : Grid, IRefreshablePage
                 else
                 {
                     double y = s.SeamCoord * scale + originY;
-                    double x1 = s.Low * scale + originX + 8;
-                    double x2 = s.High * scale + originX - 8;
+                    double x1 = s.Low * scale + originX;
+                    double x2 = s.High * scale + originX;
                     if (x2 <= x1) continue;
 
                     var halo = new Border
@@ -1407,8 +1873,8 @@ public sealed class InputPage : Grid, IRefreshablePage
         double originY,
         bool showDisplayName)
     {
-        double w = Math.Max(48, d.Width * scale);
-        double h = Math.Max(36, d.Height * scale);
+        double w = Math.Max(1, d.Width * scale);
+        double h = Math.Max(1, d.Height * scale);
         bool dimmed = (_state.Controlling && d.IsLocal) || d.Offline;
         var innerCornerRadius = new CornerRadius(d.Controlling ? 8 : 9);
 
@@ -1485,7 +1951,7 @@ public sealed class InputPage : Grid, IRefreshablePage
             VerticalAlignment = VerticalAlignment.Center,
         };
         pillRow.Children.Add(DFIcons.Make(
-            d.Width > 1800 ? DFIconKind.Monitor : DFIconKind.Laptop,
+            d.NativeWidth > 1800 ? DFIconKind.Monitor : DFIconKind.Laptop,
             12,
             new SolidColorBrush(Color.FromArgb(230, 255, 255, 255)),
             1.8));
@@ -1504,13 +1970,13 @@ public sealed class InputPage : Grid, IRefreshablePage
         });
         labelStack.Children.Add(new TextBlock
         {
-            Text = $"{Math.Round(d.Width):0} × {Math.Round(d.Height):0} pt",
+            Text = $"{d.NativeWidth:0} × {d.NativeHeight:0}",
             FontSize = 10,
             Foreground = new SolidColorBrush(Color.FromArgb(205, 232, 236, 244)),
         });
         pillRow.Children.Add(labelStack);
 
-        tileGrid.Children.Add(new Border
+        var info = new Border
         {
             HorizontalAlignment = HorizontalAlignment.Left,
             VerticalAlignment = VerticalAlignment.Bottom,
@@ -1522,7 +1988,13 @@ public sealed class InputPage : Grid, IRefreshablePage
             BorderThickness = new Thickness(0.8),
             IsHitTestVisible = false,
             Child = pillRow,
-        });
+        };
+        tileGrid.Children.Add(info);
+        tileGrid.SizeChanged += (_, e) =>
+        {
+            info.Visibility = e.NewSize.Width >= 138 && e.NewSize.Height >= 65
+                ? Visibility.Visible : Visibility.Collapsed;
+        };
 
         // Top-right badge ("离线" or "控制中")
         if (d.Offline)
@@ -1583,8 +2055,21 @@ public sealed class InputPage : Grid, IRefreshablePage
             Child = tileGrid,
         };
 
-        // Remote display tiles are draggable + right-clickable to remove from layout
-        if (!d.IsLocal)
+        if (d.IsLocal)
+        {
+            outer.Tapped += (_, e) =>
+            {
+                if (_isDragging || !CanResizeLayout) return;
+                if (_resizeLocal) _scalePicker?.Focus(FocusState.Programmatic);
+                else
+                {
+                    _resizeLocal = true;
+                    Rebuild(focusScale: true);
+                }
+                e.Handled = true;
+            };
+        }
+        else
         {
             var menu = new MenuFlyout();
             var removeItem = new MenuFlyoutItem { Text = "移出屏幕排布" };
@@ -1615,9 +2100,11 @@ public sealed class InputPage : Grid, IRefreshablePage
                 _dragLastRawDx = 0;
                 _dragLastRawDy = 0;
                 _dragSnap = new SnapPreviewResult();
+                PreviewEdges(new(ProjectionKind.Move, false, 0, 0, 0, layoutRevision));
 
                 Canvas.SetZIndex(outer, 20);
                 if (_activeSeamCanvas is not null) _activeSeamCanvas.Visibility = Visibility.Collapsed;
+                if (_resizeHandles is not null) _resizeHandles.Visibility = Visibility.Collapsed;
                 e.Handled = true;
             };
 
@@ -1635,6 +2122,7 @@ public sealed class InputPage : Grid, IRefreshablePage
 
                 double appliedDx = _dragSnap.Snapped ? _dragSnap.Dx : rawDx;
                 double appliedDy = _dragSnap.Snapped ? _dragSnap.Dy : rawDy;
+                PreviewEdges(new(ProjectionKind.Move, false, appliedDx, appliedDy, 0, layoutRevision));
 
                 foreach (var (rTile, rInfo) in _remoteTileRefs)
                 {
@@ -1657,18 +2145,23 @@ public sealed class InputPage : Grid, IRefreshablePage
                 if (_activeSeamCanvas is not null) _activeSeamCanvas.Visibility = Visibility.Visible;
 
                 double movedPx = double.Hypot(_dragLastRawDx * _dragScale, _dragLastRawDy * _dragScale);
-                if (commit && movedPx >= 3.0 && _state.ActivePeerKey == peerKey &&
-                    _state.LayoutRevision == layoutRevision && _state.InputRoleState == "activeController")
+                bool applyMove = commit && movedPx >= 3.0 && _state.ActivePeerKey == peerKey &&
+                    _state.LayoutRevision == layoutRevision && ShowsLayout && !_state.InputEmergencyPaused && !_state.Controlling;
+                EndProjection(applyMove && CanResizeLayout);
+                if (applyMove)
                 {
                     double finalDx = _dragSnap.Snapped ? _dragSnap.Dx : _dragLastRawDx;
                     double finalDy = _dragSnap.Snapped ? _dragSnap.Dy : _dragLastRawDy;
                     _shell.Engine.MovePeerLayout(finalDx, finalDy);
                     _shell.RefreshNow();
-                    if (_pendingRebuildAfterDrag) Rebuild();
+                    if (_pendingRebuildAfterDrag || _resizeHandles is not null) Rebuild();
                 }
                 else
                 {
-                    Rebuild();
+                    bool select = commit && movedPx < 3.0 && CanResizeLayout &&
+                        _state.ActivePeerKey == peerKey && _state.LayoutRevision == layoutRevision;
+                    if (select) _resizeLocal = false;
+                    Rebuild(focusScale: select);
                 }
                 _pendingRebuildAfterDrag = false;
                 e.Handled = true;

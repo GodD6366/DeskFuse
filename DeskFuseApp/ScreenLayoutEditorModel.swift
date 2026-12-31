@@ -103,8 +103,11 @@ final class ScreenLayoutEditorModel: ObservableObject {
         busy = true
         defer { busy = false }
         do {
-            try await store.save(layout)
-            didSave?(layout)
+            let now = UInt64(max(1, Int64(Date().timeIntervalSince1970 * 1000)))
+            let updated = try layout.updatingDisplays(layout.displays, revision: max(now, layout.revision &+ 1))
+            try await store.save(updated)
+            apply(updated)
+            didSave?(updated)
             status = "已保存到 \(filePath)。"
             error = nil
         } catch {

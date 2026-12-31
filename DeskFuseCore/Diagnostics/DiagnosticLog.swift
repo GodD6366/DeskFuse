@@ -562,6 +562,37 @@ public enum DFLog {
         DiagnosticLog.shared.log(.fault, category, message())
     }
 
+    public enum FileDragSide: String, Sendable { case source, target, local }
+
+    /// One correlation tag per gesture on both peers. Callers supply only
+    /// fixed stage/reason codes, flags, counts, timings and short tags.
+    public static func fileDrag(_ side: FileDragSide, _ id: UUID?, _ event: String,
+                                _ details: String = "", warning: Bool = false) {
+        let drag = id.map { tag($0.uuidString) } ?? "-"
+        let header = "fd=1 side=\(side.rawValue) drag=\(drag) event=\(event)"
+        let message = details.isEmpty ? header : "\(header) \(details)"
+        guard validDragRecord(message) else { return }
+        DiagnosticLog.shared.log(warning ? .warning : .info, "filedrag", message)
+    }
+
+    /// Only current single-line structured events enter the shareable report.
+    /// Exclude arbitrary log text, continuation lines and process names.
+    public static func fileDragRecord(_ entry: DiagnosticLogEntry) -> String? {
+        guard entry.category == "filedrag" else { return nil }
+        let parts = entry.text.split(separator: " ", maxSplits: 4, omittingEmptySubsequences: false)
+        guard parts.count == 5, parts[4].hasPrefix("fd=1 side="), validDragRecord(parts[4]) else { return nil }
+        return "\(parts[0]) \(entry.level.label) \(parts[4])"
+    }
+
+    private static func validDragRecord(_ message: some StringProtocol) -> Bool {
+        message.utf8.count <= 512 && message.utf8.allSatisfy {
+            switch $0 {
+            case 32, 45, 46, 48...57, 61, 65...90, 95, 97...122: true
+            default: false
+            }
+        }
+    }
+
     /// Logs a user-visible or diagnostic message property transition. Setting a
     /// new non-empty value logs at `level`; clearing logs at debug only.
     public static func change(_ category: String, _ field: String, from old: String?, to new: String?,

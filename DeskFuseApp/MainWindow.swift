@@ -131,23 +131,37 @@ final class MainWindowState: ObservableObject {
     private static let lastPageKey = "df.native.lastPage"
     @Published var page: NativePage {
         didSet {
-            if page != .settings { settingsFeatureTarget = nil }
+            if page != .settings {
+                settingsFeatureTarget = nil
+                settingsQuery = ""
+            }
             UserDefaults.standard.set(page.rawValue, forKey: Self.lastPageKey)
             recordNavigationIfNeeded()
         }
     }
     @Published var settingsCategory: NativeSettingsCategory = .general {
         didSet {
-            if settingsCategory != .general { settingsFeatureTarget = nil }
+            if settingsCategory != .general {
+                settingsFeatureTarget = nil
+                settingsQuery = ""
+            }
             if page == .settings {
                 recordNavigationIfNeeded()
             }
+        }
+    }
+    @Published var settingsQuery = ""
+    @Published var settingsTopic: SettingsTopic = .basics {
+        didSet {
+            settingsQuery = ""
+            if settingsTopic != .features { settingsFeatureTarget = nil }
         }
     }
     @Published private(set) var settingsFeatureTarget: NativeFeature?
 
     func openFeatureSettings(_ feature: NativeFeature) {
         settingsCategory = .general
+        settingsTopic = .features
         settingsFeatureTarget = feature
         page = .settings
     }
@@ -352,6 +366,10 @@ struct MainShellView: View {
                             DFGlassDivider()
                         }
                     }
+                    if runtime.isReady, !runtime.ephemeral, permissionCoordinator.activeRequest == nil,
+                       !state.updateSheetPresented, state.page != .settings {
+                        FinderExtensionIntroduction(permission: permissionCoordinator.finderExtension)
+                    }
                     ZStack {
                         page
                             .id(state.page)
@@ -512,6 +530,23 @@ struct MainShellView: View {
 
     private var topBarOverflowMenu: some View {
         Menu {
+            if state.page == .clipboard, let devices = runtime.devices, runtime.preferences.isFeatureEnabled(.clipboard) {
+                ForEach(devices.sessions, id: \.id) { session in
+                    Menu(session.peer.name) {
+                        Picker("剪贴板同步", selection: Binding(
+                            get: { session.clipboardDirection },
+                            set: { session.setClipboardDirection($0) }
+                        )) {
+                            Text("双向").tag(ClipboardSyncDirection.both)
+                            Text("仅发送").tag(ClipboardSyncDirection.sendOnly)
+                            Text("仅接收").tag(ClipboardSyncDirection.receiveOnly)
+                            Text("关闭").tag(ClipboardSyncDirection.paused)
+                        }
+                        .pickerStyle(.inline)
+                    }
+                }
+                Divider()
+            }
             Button(state.sidebarVisible ? "隐藏侧栏" : "显示侧栏") {
                 withMotion(DFMotion.snappy) { state.sidebarVisible.toggle() }
             }
@@ -568,9 +603,10 @@ struct MainShellView: View {
                 let (model, automation) = state.workflows
                 WorkflowsPageView(runtime: runtime, model: model, automation: automation)
             case .settings:
-                SettingsPageView(runtime: runtime, category: state.settingsCategory,
-                                 featureTarget: state.settingsFeatureTarget,
+                SettingsPageView(runtime: runtime, category: $state.settingsCategory, topic: $state.settingsTopic,
+                                 generalQuery: $state.settingsQuery, featureTarget: state.settingsFeatureTarget,
                                  audioComponents: state.audioComponents,
+                                 openPage: { state.page = $0 },
                                  openUpdateSheet: { state.updateSheetPresented = true })
             case .input, .files, .microphone, .mouse, .devices, .remoteControl:
                 DevicesGate(runtime: runtime, state: state) { devices in

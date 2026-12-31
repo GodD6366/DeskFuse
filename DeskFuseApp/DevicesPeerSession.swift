@@ -228,9 +228,15 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         clipboardAvailable && main?.clipboardConcealedAvailable == true
     }
     var clipboardSyncPaused: Bool { runtime?.preferences.isClipboardSyncPaused(for: id) == true }
-    var clipboardSyncActive: Bool { clipboardAvailable && !clipboardSyncPaused && receiveClipboard && automaticClipboardSync }
+    var clipboardDirection: ClipboardSyncDirection { runtime?.preferences.clipboardDirection(for: id) ?? .paused }
+    var clipboardSyncActive: Bool { clipboardAvailable && !clipboardSyncPaused && automaticClipboardSync }
+    private var clipboardSending: Bool { clipboardSyncActive && clipboardDirection.canSend }
+    private var clipboardReceiving: Bool { clipboardSyncActive && clipboardDirection.canReceive && receiveClipboard }
+    // A legacy automatic pause still permits a deliberate manual share. An explicit direction always applies.
+    var canSendClipboard: Bool { clipboardAvailable && runtime?.preferences.clipboardDirections[id.fingerprint]?.canSend != false }
     private var clipboardFileSyncActive: Bool { clipboardSyncActive && main?.clipboardFilesAvailable == true && receiveFiles }
-    var canShareClipboardFiles: Bool { clipboardFileSyncActive && transfer?.peerAllowsClipboardFiles == true }
+    private var canReceiveClipboardFiles: Bool { clipboardFileSyncActive && clipboardReceiving }
+    var canShareClipboardFiles: Bool { clipboardFileSyncActive && clipboardSending && transfer?.peerAllowsClipboardFiles == true }
     var transferManifestChunkBytes: Int { transfer?.manifestChunkBytes ?? TransferManifest.chunkBytes }
     var canChangeClipboardSync: Bool { runtime?.preferencesLoaded == true && runtime?.preferences.isFeatureEnabled(.clipboard) == true }
     var clipboardSyncStatus: String {
@@ -254,7 +260,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     var fileSendUnavailableReason: String? {
         guard mainActive else { return reconnecting ? "正在重新连接" : "设备未连接" }
         if isLockScreenConnection {
-            return coordinator?.connectionBlocksAreEmpty == true ? "请先将鼠标移回主控端，重新连接后再发送" : "请先解锁设备"
+            return coordinator?.connectionBlocksAreEmpty == true ? "请先将指针移回键鼠所在的电脑，重新连接后再发送" : "请先解锁设备"
         }
         if runtime?.transfers == nil { return "本机文件缓存不可用" }
         if transfer == nil { return "本机文件通道尚未就绪，请重新连接" }
@@ -341,10 +347,34 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     private var mainReadyAt: UInt64?
     private var loggedMainActiveSince: UInt64?
     private var mainPreparing: Task<NativeMainNode, any Error>?
+    let linkTrend = LinkTrend()
+    var canShareRTT: Bool { main?.rttAvailable == true }
+    let systemSound = PeerSystemSound()
+    var soundAvailable: Bool { main?.soundAvailable == true }
     private var main: NativeMainNode?
+    // Scoped to this paired peer for this app run. Forgetting it destroys the session.
+    @Published var screenLinkEnabled = false {
+        didSet {
+            if !screenLinkEnabled {
+                screenRequest = nil
+                requestedUnlock = nil
+                pendingUnlockReceipt = nil
+                screenLinkStatus = ""
+            }
+        }
+    }
+    @Published private(set) var screenLinkStatus = ""
+    private var screenRequest: PeerScreenAction?
+    private var requestedUnlock: UUID?
+    private var pendingUnlockReceipt: (id: UUID, deadline: UInt64)?
+    private var lastReceiptAt: UInt64 = 0
+    private var nextScreenActionAt: UInt64 = 0
+    private var nextEntryWakeAt: UInt64 = 0
+    var screenLinkAvailable: Bool { main?.screenActionsAvailable == true }
     @Published private(set) var remoteComputer: RemoteComputerSession?
     private var mainGeneration = 0
     private var stopping = false
+    var deferredNetworkMembership: NetworkMembershipMessage?
     private var lastSentNetworkMembership: NetworkMembershipMessage?
     private var meshHintAddresses: [String] = []
     private var lastDialWakeAt: UInt64 = 0
@@ -355,6 +385,10 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     private var transfer: TransferConnection?
+    /// Target side of cross-screen file drags from this peer (created with the transfer connection).
+    private var fileDragTarget: FileDragTargetCoordinator?
+    /// Keep released batches alive on this connection while a new pointer drag starts.
+    private var fileDragSources: [UUID: FileDragSourceCoordinator] = [:]
     private var transferCleanup: Task<Void, Never>?
     private var clipboard: ClipboardConnection?
     private var clipboardBulk: ClipboardBulkTransport?
@@ -594,6 +628,20 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             let opened = try await preparation.value
             guard operation == mainGeneration, !stopping else { opened.close(); return }
             main = opened
+            pendingUnlockReceipt = nil
+            requestedUnlock = nil
+            screenRequest = nil
+            screenLinkStatus = ""
+            linkTrend.bind(opened)
+            systemSound.bind(opened)
+            opened.onGroupPause = { [weak self, weak opened] in
+                guard let self, let opened, self.main === opened, opened.groupPauseAvailable else { return }
+                self.coordinator?.pauseInputGroup(from: self)
+            }
+            opened.onScreenAction = { [weak self, weak opened] action in
+                guard let self, let opened, self.main === opened, !self.stopping else { return }
+                self.receiveScreenAction(action, on: opened)
+            }
             lastSentNetworkMembership = nil
             mainSnapshot = opened.snapshot
             reconnectPlan = ReconnectPlan(accepting: accepting, bindHost: bindHost,
@@ -843,11 +891,113 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         return inputTarget?.prepareForScreenLockChange() == true
     }
 
+    func retainScreenWakeOnly() {
+        guard let main, main.screenActionsAvailable else { suspend(); return }
+        autoRouteUpgradeTask?.cancel(); autoRouteUpgradeTask = nil
+        cancelReconnect()
+        systemSound.disconnect()
+        main.restrictToIncomingInput(wakeOnly: true)
+        stopBusinessOwners()
+    }
+
+    /// An edge entry is only a wake hint. Never wait for the receipt or
+    /// relax the independent input lease checks.
+    func requestWakeOnEntry() {
+        let now = NativePairingClock.milliseconds
+        guard screenLinkEnabled, screenLinkAvailable, screenRequest == nil, now >= nextEntryWakeAt else { return }
+        nextEntryWakeAt = now + 8_000
+        requestScreenAction(.wakeForAuthentication)
+    }
+
+    func requestScreenAction(_ kind: PeerScreenAction.Kind) {
+        guard screenLinkEnabled, let main, screenLinkAvailable else {
+            screenLinkStatus = "对方未连接或版本不支持联动"
+            return
+        }
+        let request = PeerScreenAction(kind)
+        do {
+            try main.sendScreenAction(request)
+            requestedUnlock = nil
+            screenRequest = request
+            screenLinkStatus = "正在等待对方回应…"
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(4))
+                guard let self, self.screenRequest == request else { return }
+                self.screenRequest = nil
+                self.screenLinkStatus = "未收到回执，请在对方设备确认状态"
+            }
+        } catch { screenLinkStatus = "未能发送，请检查连接" }
+    }
+
+    func notifyAuthenticated() {
+        guard let receipt = pendingUnlockReceipt else { return }
+        pendingUnlockReceipt = nil
+        guard screenLinkEnabled, let main, main.screenActionsAvailable,
+              NativePairingClock.milliseconds < receipt.deadline else { return }
+        try? main.sendScreenAction(PeerScreenAction(.unlocked, requestID: receipt.id))
+        lastReceiptAt = NativePairingClock.milliseconds
+    }
+
+    private func receiveScreenAction(_ action: PeerScreenAction, on node: NativeMainNode) {
+        guard let coordinator else { return }
+        let now = NativePairingClock.milliseconds
+        let response: PeerScreenAction.Kind
+        switch action.kind {
+        case .lock, .wakeForAuthentication:
+            if !screenLinkEnabled {
+                response = .denied
+            } else if now < nextScreenActionAt {
+                response = .unavailable
+            } else if action.kind == .lock {
+                if !coordinator.connectionBlocksAreEmpty || node.isInputOnly {
+                    response = .unavailable
+                } else if PeerScreenLink.requestLock() {
+                    coordinator.suppressScreenLockBroadcastUntil = now + 5_000
+                    nextScreenActionAt = now + 1_000
+                    response = .lockRequested
+                } else { response = .unavailable }
+            } else if coordinator.connectionBlocks == [.lockedScreen], node.isInputOnly {
+                nextScreenActionAt = now + 2_000
+                if PeerScreenLink.requestAuthentication() {
+                    pendingUnlockReceipt = (action.requestID, now + 30_000)
+                    coordinator.suppressNextWakeBroadcast = true
+                    response = .wakeRequested
+                } else { response = .unavailable }
+            } else { response = coordinator.connectionBlocksAreEmpty ? .alreadyActive : .unavailable }
+            try? node.sendScreenAction(PeerScreenAction(response, requestID: action.requestID))
+        default:
+            if action.kind == .unlocked, action.requestID == requestedUnlock, screenLinkEnabled {
+                requestedUnlock = nil
+                screenLinkStatus = "对方系统已确认会话解锁"
+                return
+            }
+            guard let pending = screenRequest, pending.requestID == action.requestID else { return }
+            switch action.kind {
+            case .lockRequested where pending.kind == .lock: screenLinkStatus = "对方已请求系统锁屏，结果以设备为准"
+            case .wakeRequested where pending.kind == .wakeForAuthentication:
+                screenLinkStatus = "已请求唤醒，等待对方系统验证身份"
+                requestedUnlock = action.requestID
+                Task { [weak self] in
+                    try? await Task.sleep(for: .seconds(30))
+                    guard let self, self.requestedUnlock == action.requestID else { return }
+                    self.requestedUnlock = nil
+                    self.screenLinkStatus = "未收到系统解锁确认，请检查对端"
+                }
+            case .alreadyActive where pending.kind == .wakeForAuthentication: screenLinkStatus = "对方已处于活动会话"
+            case .denied: screenLinkStatus = "对方未允许联动，请在对方设备页开启"
+            case .unavailable: screenLinkStatus = "对方系统不可用或请求过于频繁"
+            default: return
+            }
+            screenRequest = nil
+        }
+    }
+
     func retainLockScreenInput() {
         guard let main, main.isActive, let inputTarget else { suspend(); return }
         autoRouteUpgradeTask?.cancel(); autoRouteUpgradeTask = nil
         cancelReconnect()
         wallpaperAnnounceTask?.cancel()
+        systemSound.disconnect()
         main.restrictToIncomingInput()
         stopBusinessOwners(keepingInput: true)
         try? inputTarget.setAllowed(true)
@@ -862,16 +1012,32 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         stopBusinessOwners()
     }
 
-    func environmentResumed() {
+    func environmentResumed(awaitWake: Bool = true) {
         // Preserve the live receiver across unlock, without upgrading the input-only binding.
         if isLockScreenConnection, prepareForScreenLockChange(),
            let target = inputTarget, let leaseID = target.lease?.id {
-            recoveryMessage = "键鼠仍由主控端控制。移回主控端后将按原设置恢复连接。"
+            recoveryMessage = "正在使用另一台电脑的键鼠。将指针移回后会按原设置恢复连接。"
             target.onLeaseReleased = { [weak self, weak target] releasedID in
                 guard let self, let target, self.inputTarget === target, releasedID == leaseID,
                       !self.stopping, self.coordinator?.connectionBlocksAreEmpty == true,
                       self.isLockScreenConnection, !self.inputLeaseActive else { return }
                 self.finishEnvironmentResume()
+            }
+            return
+        }
+        // Leave the restricted binding up briefly for the wake request and its
+        // receipt. Do not enable any business owner on that old connection.
+        if awaitWake, let main, isLockScreenConnection,
+           screenRequest?.kind == .wakeForAuthentication || NativePairingClock.milliseconds < lastReceiptAt + 300 {
+            let request = screenRequest
+            Task { [weak self, weak main] in
+                for _ in 0..<15 {
+                    try? await Task.sleep(for: .milliseconds(60))
+                    if self?.screenRequest != request || (request == nil && NativePairingClock.milliseconds >= (self?.lastReceiptAt ?? 0) + 300) { break }
+                }
+                guard let self, let main, self.main === main, !self.stopping,
+                      self.coordinator?.connectionBlocksAreEmpty == true else { return }
+                self.environmentResumed(awaitWake: false)
             }
             return
         }
@@ -1329,19 +1495,71 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             }
             try? files.setReceiveAllowed(true)
             receiveFiles = files.receiveAllowed
+            files.onRevealDownloads = { [weak self, weak files] roots in
+                guard let self, let files, self.transfer === files, files.receiveAllowed,
+                      self.main?.downloadRevealAvailable == true,
+                      let runtime = self.runtime, runtime.isReady, !runtime.ephemeral,
+                      runtime.preferences.isFeatureEnabled(.files),
+                      self.coordinator?.connectionBlocks.isEmpty == true,
+                      self.coordinator?.peers.contains(where: { $0.deviceID == self.id }) == true else { return }
+                NSWorkspace.shared.activateFileViewerSelecting(roots)
+            }
             files.onUpdate = { [weak self, weak files] items in
                 guard let self, self.transfer === files else { return }; self.transferItems = items
             }
+            files.clipboardSendingAllowed = { [weak self] in self?.canShareClipboardFiles == true }
             files.clipboardGeneration = { [weak self, weak files] in
-                guard let self, self.transfer === files, self.clipboardFileSyncActive else { return nil }
+                guard let self, self.transfer === files, self.canReceiveClipboardFiles else { return nil }
                 return self.runtime?.remoteClipboardPaste.incomingGeneration
             }
             files.onClipboardOffer = { [weak self, weak files] item, generation in
-                guard let self, let files, self.transfer === files, self.canShareClipboardFiles else { return }
+                guard let self, let files, self.transfer === files, self.canReceiveClipboardFiles else { return }
                 self.receiveClipboardFile(item, using: files, expectedGeneration: generation)
             }
-            files.onVerifiedClipboardFiles = { [weak runtime, id] manifest in
-                guard let runtime, let session = runtime.session, let transfers = runtime.transfers else { return }
+            let dragTarget = FileDragTargetCoordinator()
+            dragTarget.attach(files)
+            dragTarget.onDismiss = { [weak self] leaseID in self?.inputTarget?.cancelUnreleasedDrag(leaseID: leaseID) }
+            dragTarget.onDestinationAccess = { [weak self, weak files] granted in
+                guard let self, self.transfer === files, let coordinator = self.coordinator else { return }
+                if !granted { coordinator.fileDragAccessIssue = .write }
+                else if coordinator.fileDragAccessIssue == .write { coordinator.fileDragAccessIssue = nil }
+            }
+            dragTarget.admissionFailure = { [weak self, weak files] acceptedDrop in
+                guard let self, self.transfer === files, let coordinator = self.coordinator else { return "stale-connection" }
+                guard !coordinator.inputEmergencyPaused else { return "emergency-pause" }
+                guard coordinator.connectionBlocks.isEmpty else { return "connection-blocked" }
+                if let issue = self.fileDragAvailabilityIssue { return issue }
+                guard self.receiveFiles else { return "file-reception-off" }
+                if self.inputReceiving { return nil }
+                // Switching to the local mouse after Finder accepted a drop
+                // revokes the input role, but not this drag's pending file offer.
+                guard acceptedDrop else { return "not-receiving-input" }
+                guard coordinator.freeHandoffEnabled, case .activeController = coordinator.inputRoleState else { return "input-role" }
+                guard coordinator.inputEnvironment?.receiverPausedByUser == false else { return "receiver-paused" }
+                guard self.runtime?.preferences.isFeatureEnabled(.input) == true else { return "input-off" }
+                return coordinator.isPeerIncludedInScreenLayout(self.id.fingerprint) ? nil : "out-of-layout"
+            }
+            // `dragEnd` means "the other side is done" in both directions: route by which role this drag has here.
+            files.onDragEnd = { [weak self, weak files] dragID, reason in
+                guard let self, self.transfer === files else { return }
+                if let source = self.fileDragSources[dragID] { source.remoteEnded(dragID: dragID, reason: reason) }
+                else { self.fileDragTarget?.remoteEnded(dragID: dragID, reason: reason) }
+            }
+            fileDragTarget = dragTarget
+            files.dragSourceAdmitted = { [weak self, weak files] dragID in
+                guard let self, self.transfer === files, self.fileDragAvailable else { return false }
+                return self.fileDragSources[dragID] != nil
+            }
+            files.onDragRejected = { [weak self, weak files] dragID in
+                guard let self, self.transfer === files else { return }
+                self.fileDragSources[dragID]?.snapshotRejected(dragID: dragID)
+            }
+            files.onDragReceived = { [weak self, weak files] dragID in
+                guard let self, self.transfer === files else { return }
+                self.fileDragSources[dragID]?.snapshotReceived(dragID: dragID)
+            }
+            files.onVerifiedClipboardFiles = { [weak self, weak runtime, id] manifest in
+                guard self?.canReceiveClipboardFiles == true, let runtime, let session = runtime.session, let transfers = runtime.transfers else { return }
                 do {
                     let historyID = try await session.recordRemoteFiles(manifest, source: id)
                     try await transfers.receiver.retainForHistory(transferID: manifest.transferID, source: id, manifestHash: manifest.sha256, historyID: historyID)
@@ -1360,12 +1578,21 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 self.transferError = error
             }
         }
-        let bridge = ClipboardConnection(exchange: exchange, sendBulk: { [weak bulk] message in
+        let bridge = ClipboardConnection(exchange: exchange, sendBulk: { [weak self, weak bulk] message in
             guard let bulk else { throw BulkProtocolError.closed }
+            if case let .chunk(request, _, _, _) = message, self?.canSendClipboard != true {
+                try await bulk.send(.unavailable(requestID: request, status: .permissionDenied))
+                return
+            }
             try await bulk.send(message)
-        }, sendCheckingAdmission: { [weak opened] message, admitted in
+        }, sendCheckingAdmission: { [weak self, weak opened] message, admitted in
             guard let opened else { throw ControlProtocolError.notReady }
-            try await opened.sendClipboard(message, admitted: admitted)
+            switch message {
+            case .offer, .chunk:
+                try await opened.sendClipboard(message) { [weak self] in self?.canSendClipboard == true && admitted() }
+            default:
+                try await opened.sendClipboard(message, admitted: admitted)
+            }
         })
         bulk.onPayload = { [weak bridge] message in
             guard let bridge else { throw ClipboardWireError.notAllowed }
@@ -1406,7 +1633,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                     totalBytes: progressItem.byteCount
                 )
             }
-            if self.clipboardSyncActive, let runtime = self.runtime {
+            if self.clipboardReceiving, let runtime = self.runtime {
                 for effect in effects {
                     if case let .send(.receipt(offerID, .accepted)) = effect,
                        effects.contains(where: { if case let .received(_, receivedID, _) = $0 { return receivedID == offerID }; return false }),
@@ -1425,7 +1652,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                                     totalBytes: item.byteCount,
                                     online: { [weak self, weak bridge] in
                                         guard let self, let bridge else { return false }
-                                        return self.clipboard === bridge && !bridge.isStopped && self.clipboardSyncActive
+                                        return self.clipboard === bridge && !bridge.isStopped && self.clipboardReceiving
                                             && self.clipboardItems.contains(where: { $0.offerID == item.offerID && !$0.expired })
                                     },
                                     ensureDownload: { [weak self] in
@@ -1457,11 +1684,11 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                         self.concealedReceiverTask?.cancel()
                         self.concealedReceiverTask = Task { [weak self, weak bridge] in
                             guard let self, let bridge, self.clipboard === bridge,
-                                  self.clipboardSyncActive, self.syncEpoch == epoch,
+                                  self.clipboardReceiving, self.syncEpoch == epoch,
                                   !bridge.isStopped, !Task.isCancelled else { return }
                             do {
                                 try await bridge.cancelDownload(excludingOfferID: offerID)
-                                guard self.clipboard === bridge, self.clipboardSyncActive,
+                                guard self.clipboard === bridge, self.clipboardReceiving,
                                       self.syncEpoch == epoch, !Task.isCancelled else { return }
                                 try await bridge.prepare(offerID, usingBulk: false)
                             } catch {
@@ -1479,16 +1706,16 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                         self.concealedReceiverTask?.cancel()
                         self.concealedReceiverTask = Task { [weak self, weak bridge, weak runtime] in
                             guard let self, let bridge, let runtime,
-                                  self.clipboard === bridge, self.clipboardSyncActive,
-                                  self.receiveClipboard, self.syncEpoch == epoch,
+                                  self.clipboard === bridge, self.clipboardReceiving,
+                                  self.syncEpoch == epoch,
                                   !Task.isCancelled else { return }
                             do {
                                 try await runtime.copyConcealed(
                                     clipboard,
                                     expectedGeneration: expectedGeneration
                                 ) {
-                                    self.clipboardSyncActive && self.syncEpoch == epoch
-                                        && self.clipboard === bridge && self.receiveClipboard
+                                    self.clipboardReceiving && self.syncEpoch == epoch
+                                        && self.clipboard === bridge
                                         && !runtime.remoteClipboardPaste.active
                                 }
                                 self.clipboardStatus = "已自动同步到本机剪贴板"
@@ -1496,7 +1723,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                             } catch AppActionError.clipboardChanged {
                                 // A newer local copy won the clipboard; keep it intact without storing the concealed payload.
                             } catch {
-                                if self.clipboardSyncActive, !Task.isCancelled {
+                                if self.clipboardReceiving, !Task.isCancelled {
                                     self.recordClipboard(error)
                                 }
                             }
@@ -1554,6 +1781,8 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
            clipboardItems.contains(where: { $0.offerID == activeOfferID }) {
             runtime?.remoteClipboardPaste.clearIfOwned(offerID: activeOfferID)
         }
+        fileDragTarget?.disconnected(); fileDragTarget = nil
+        for source in Array(fileDragSources.values) { source.retireSource() }
         if let files = transfer {
             files.stop(); transfer = nil; receiveFiles = false; transferItems = []; outgoingFiles = []
             outgoingFileStatus = [:]
@@ -1565,6 +1794,66 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         clipboard = nil; bridge.stop(); receiveClipboard = false; clipboardItems = []
         let previous = clipboardCleanup
         clipboardCleanup = Task { await previous?.value; await bridge.close() }
+    }
+
+    // MARK: Cross-screen file drag (source side)
+
+    /// Both ends negotiated the file-drag capability and the transfer connection is up.
+    var groupPauseAvailable: Bool { main?.groupPauseAvailable == true }
+    func sendGroupPause() { try? main?.sendGroupPause() }
+    func cancelIncomingDragForPause() { fileDragTarget?.cancelForEmergencyPause() }
+
+    var isReceivingFileDrag: Bool { fileDragTarget?.isActive == true }
+    var fileDragAvailable: Bool { fileDragAvailabilityIssue == nil }
+    var fileDragAvailabilityIssue: String? {
+        guard main?.fileDragAvailable == true else { return "not-negotiated" }
+        guard transfer?.isStopped == false else { return "transfer-off" }
+        guard mainActive else { return "main-inactive" }
+        guard inputPeerLinkLocality != .remoteTunnel else { return "remote-tunnel" }
+        guard coordinator?.inputEnvironment?.sameDeskPeers.contains(id.fingerprint) == true else { return "not-same-desk" }
+        return nil
+    }
+
+    var fileDragPendingCount: Int { fileDragSources.count }
+
+    func logFileDragSnapshot(index: Int) {
+        DFLog.fileDrag(.local, nil, "peer-state",
+                       "slot=\(index) availability=\(fileDragAvailabilityIssue ?? "ready") receiveFiles=\(receiveFiles) " +
+                       "inputReceiving=\(inputReceiving) lease=\(inputLeaseActive) held=\(hasHeldFileDrag) " +
+                       "sending=\(fileDragPendingCount) receiving=\(fileDragTarget?.pendingCount ?? 0) " +
+                       "targetBusy=\(isReceivingFileDrag) inLayout=\(coordinator?.isPeerIncludedInScreenLayout(id.fingerprint) == true)")
+    }
+
+    var hasHeldFileDrag: Bool { fileDragSources.values.contains { !$0.hasReleased } }
+    var canStartFileDrag: Bool { fileDragSources.count < 4 && !hasHeldFileDrag }
+    func cancelOutgoingDragsForPause() {
+        for source in Array(fileDragSources.values) { source.aborted() }
+    }
+
+    /// Register before the first await: the peer may refuse before beginDrag returns.
+    func announceFileDrag(_ summary: FileDragSummary, source: FileDragSourceCoordinator) async throws {
+        guard fileDragAvailable, let transfer else { throw ControlProtocolError.unsupportedCapability }
+        guard canStartFileDrag, fileDragSources[summary.dragID] == nil else { throw TransferError.tooLarge }
+        fileDragSources[summary.dragID] = source
+        try await transfer.beginDrag(summary)
+    }
+    func offerFileDragSnapshot(dragID: UUID, urls: [URL]) async throws {
+        guard let transfer, fileDragSources[dragID] != nil else { throw TransferError.closed }
+        try await transfer.offerDrag(dragID: dragID, urls: urls)
+    }
+    func sendFileDragEnd(dragID: UUID, source: FileDragSourceCoordinator, reason: FileDragEndReason) {
+        guard fileDragSources[dragID] === source, let transfer else { return }
+        Task { try? await transfer.endDrag(dragID: dragID, reason: reason) }
+    }
+    /// Retire the permission synchronously and bind queued cleanup to the original connection.
+    func releaseFileDrag(dragID: UUID, source: FileDragSourceCoordinator) {
+        guard fileDragSources[dragID] === source else { return }
+        fileDragSources.removeValue(forKey: dragID)
+        if let transfer { Task { try? await transfer.releaseDrag(dragID: dragID) } }
+    }
+    func isServingFileDrag(_ dragID: UUID, allowQueued: Bool) -> Bool {
+        guard let transfer else { return false }
+        return allowQueued ? transfer.isServingDrag : transfer.isServingDrag(dragID)
     }
 
     func setFileReceiving(_ allowed: Bool) {
@@ -1589,11 +1878,15 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     func sendFiles(_ urls: [URL]) async throws {
+        try await sendFiles(urls, revealInDownloads: false)
+    }
+
+    func sendFiles(_ urls: [URL], revealInDownloads: Bool) async throws {
         guard filesAvailable, let files = transfer else { throw TransferError.closed }
         guard !transferBusy else { throw TransferError.inUse }
         transferBusy = true; transferError = nil
         defer { transferBusy = false }
-        try await files.share(urls)
+        try await files.share(urls, revealInDownloads: revealInDownloads && main?.downloadRevealAvailable == true)
         guard transfer === files else { throw TransferError.closed }
         transferStatus = "已发送文件任务"
     }
@@ -1642,7 +1935,11 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     func setAutomaticClipboardSync(_ enabled: Bool) async {
-        await configureClipboard(receiving: enabled, automatically: enabled)
+        await configureClipboard(receiving: enabled && clipboardDirection.canReceive, automatically: enabled)
+    }
+
+    func setClipboardDirection(_ direction: ClipboardSyncDirection) {
+        runtime?.updatePreferences { $0.setClipboardDirection(direction, for: id) }
     }
 
     func setClipboardSyncPaused(_ paused: Bool) {
@@ -1651,6 +1948,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
 
     func refreshClipboardSyncPreference() {
         objectWillChange.send()
+        syncClipboardCollectionAttachment()
         Task { [weak self] in
             guard let self else { return }
             await self.setAutomaticClipboardSync(self.runtime?.preferences.allowsClipboardSync(for: self.id) == true)
@@ -1676,7 +1974,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             try await bridge.setReceiveAllowed(receiving)
             guard clipboard === bridge, clipboardConfiguration == configuration else { return }
             receiveClipboard = bridge.receiveAllowed
-            automaticClipboardSync = automatically && receiveClipboard
+            automaticClipboardSync = automatically && (receiveClipboard || clipboardDirection == .sendOnly)
             DFLog.info("clipboard", "\(logTag) receiving=\(receiveClipboard) automatic=\(automaticClipboardSync)")
             if automaticClipboardSync {
                 clipboardSyncBaseline = runtime?.board.changeCount
@@ -1690,7 +1988,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
 
     // The coordinator captures each local generation once for all peers.
     func handleLocalClipboardChange(_ generation: Int) -> UInt64? {
-        guard clipboardSyncActive, generation != clipboardSyncBaseline else { return nil }
+        guard clipboardSending, generation != clipboardSyncBaseline else { return nil }
         // A committed HUD transfer must survive newer local copies, so the epoch that would cancel it stays.
         guard runtime?.remoteClipboardPaste.active != true else { return syncEpoch }
         syncEpoch += 1; automaticIncoming = nil
@@ -1701,14 +1999,14 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     func shareAutomaticCapture(_ id: UUID, generation: Int, epoch: UInt64) async {
-        guard clipboardSyncActive, syncEpoch == epoch,
+        guard clipboardSending, syncEpoch == epoch,
               let runtime, runtime.board.changeCount == generation,
               let bridge = clipboard, !bridge.isStopped, !Task.isCancelled else { return }
         do {
             try await bridge.share(id, admitted: { [weak self, weak runtime] in
-                self?.clipboardSyncActive == true && self?.syncEpoch == epoch && runtime?.board.changeCount == generation
+                self?.clipboardSending == true && self?.syncEpoch == epoch && runtime?.board.changeCount == generation
             })
-            if clipboard === bridge, clipboardSyncActive, syncEpoch == epoch, runtime.board.changeCount == generation {
+            if clipboard === bridge, clipboardSending, syncEpoch == epoch, runtime.board.changeCount == generation {
                 clipboardError = nil
             }
         }
@@ -1716,15 +2014,15 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     func shareAutomaticConcealed(_ snapshot: MaterializedClipboard, generation: Int, epoch: UInt64) async {
-        guard clipboardSyncActive, clipboardConcealedAvailable, syncEpoch == epoch,
+        guard clipboardSending, clipboardConcealedAvailable, syncEpoch == epoch,
               let runtime, runtime.board.changeCount == generation,
               let bridge = clipboard, !bridge.isStopped, !Task.isCancelled else { return }
         do {
             try await bridge.shareConcealed(snapshot, admitted: { [weak self, weak runtime] in
-                self?.clipboardSyncActive == true && self?.clipboardConcealedAvailable == true
+                self?.clipboardSending == true && self?.clipboardConcealedAvailable == true
                     && self?.syncEpoch == epoch && runtime?.board.changeCount == generation
             })
-            if clipboard === bridge, clipboardSyncActive, syncEpoch == epoch, runtime.board.changeCount == generation {
+            if clipboard === bridge, clipboardSending, syncEpoch == epoch, runtime.board.changeCount == generation {
                 clipboardError = nil
             }
         }
@@ -1761,7 +2059,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         guard let generation = paste.publish(.init(offerID: item.id, historyID: item.id, title: title,
             sourceName: peer.name, totalBytes: total, online: { [weak self, weak files] in
                 guard let self, let files else { return false }
-                return self.transfer === files && !files.isStopped && self.clipboardFileSyncActive
+                return self.transfer === files && !files.isStopped && self.canReceiveClipboardFiles
             }, ensureDownload: {}, cancelDownload: { [weak self] in self?.clipboardFileReceiver?.cancel() }),
             expectedGeneration: expectedGeneration) else { return }
         let previous = clipboardFileReceiver
@@ -1786,7 +2084,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                     }
                 }
                 try Task.checkCancellation()
-                guard paste.activeOfferID == item.id, clipboardFileSyncActive else { return }
+                guard paste.activeOfferID == item.id, canReceiveClipboardFiles else { return }
                 try await runtime.copyFiles(item.manifest, source: id, expectedGeneration: generation)
                 paste.didPublish(offerID: item.id, copiedGeneration: runtime.board.changeCount)
             } catch {
@@ -1806,10 +2104,10 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
 
     private func downloadClipboardFile(_ id: UUID, using files: TransferConnection,
                                        report: @MainActor (Double) -> Void) async throws {
-        guard clipboardFileSyncActive, transfer === files else { throw FinderPasteFailure.offline }
+        guard canReceiveClipboardFiles, transfer === files else { throw FinderPasteFailure.offline }
         while transferBusy || files.items.contains(where: \.active) {
             try Task.checkCancellation()
-            guard clipboardFileSyncActive, transfer === files else { throw FinderPasteFailure.offline }
+            guard canReceiveClipboardFiles, transfer === files else { throw FinderPasteFailure.offline }
             try await Task.sleep(for: .milliseconds(100))
         }
         transferBusy = true
@@ -1819,12 +2117,12 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         }
         do { try await files.download(id) }
         catch {
-            guard clipboardFileSyncActive, transfer === files, !files.isStopped else { throw FinderPasteFailure.offline }
+            guard canReceiveClipboardFiles, transfer === files, !files.isStopped else { throw FinderPasteFailure.offline }
             throw error
         }
         while true {
             try Task.checkCancellation()
-            guard clipboardFileSyncActive, transfer === files, !files.isStopped else { throw FinderPasteFailure.offline }
+            guard canReceiveClipboardFiles, transfer === files, !files.isStopped else { throw FinderPasteFailure.offline }
             guard let item = files.items.first(where: { $0.id == id }) else { throw FinderPasteFailure.withdrawn }
             if let failure = item.failure { throw FinderPasteFailure.transfer(failure) }
             if item.progress?.phase == .verified {
@@ -1859,7 +2157,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         automaticReceiver = Task { [weak self] in
             guard let self else { return }
             defer { self.automaticReceiver = nil }
-            while self.clipboardSyncActive, !Task.isCancelled, let candidate = self.automaticIncoming,
+            while self.clipboardReceiving, !Task.isCancelled, let candidate = self.automaticIncoming,
                   let runtime = self.runtime, let bridge = self.clipboard, !bridge.isStopped {
                 self.automaticIncoming = nil
                 self.failedClipboardOffer = nil
@@ -1925,7 +2223,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                             break
                         }
                     }
-                    guard self.clipboardSyncActive, self.syncEpoch == candidate.epoch, self.automaticIncoming == nil,
+                    guard self.clipboardReceiving, self.syncEpoch == candidate.epoch, self.automaticIncoming == nil,
                           self.cancelledClipboardOffer != candidate.offer,
                           self.clipboard === bridge, self.receiveClipboard, !Task.isCancelled,
                           self.clipboardItems.first(where: { $0.offerID == candidate.offer })?.locallyAvailable == true else { continue }
@@ -1934,7 +2232,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                         expectedGeneration: candidate.generation,
                         isUserInitiated: false
                     ) {
-                        self.clipboardSyncActive && self.syncEpoch == candidate.epoch
+                        self.clipboardReceiving && self.syncEpoch == candidate.epoch
                             && self.automaticIncoming == nil && self.cancelledClipboardOffer != candidate.offer
                             && self.clipboard === bridge && self.receiveClipboard
                     }
@@ -1963,22 +2261,22 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     func setClipboardReceiving(_ enabled: Bool) async {
-        await configureClipboard(receiving: enabled, automatically: false)
+        await configureClipboard(receiving: enabled && runtime?.preferences.clipboardDirections[id.fingerprint]?.canReceive != false, automatically: false)
     }
 
     func sendCurrentClipboard() async {
-        guard !clipboardBusy, clipboardAvailable, let bridge = clipboard, let runtime else { return }
+        guard !clipboardBusy, canSendClipboard, let bridge = clipboard, let runtime else { return }
         clipboardBusy = true; clipboardError = nil; clipboardStatus = ""
         defer { clipboardBusy = false }
         do {
             do {
                 let id = try await runtime.captureForSharing()
                 runtime.historyChanged()
-                guard clipboard === bridge, clipboardAvailable else { throw ClipboardWireError.notAllowed }
+                guard clipboard === bridge, canSendClipboard else { throw ClipboardWireError.notAllowed }
                 try await bridge.share(id)
             } catch ClipboardCaptureError.sensitive where clipboardConcealedAvailable {
                 let snapshot = try await runtime.captureConcealed()
-                guard clipboard === bridge, clipboardConcealedAvailable else { throw ClipboardWireError.notAllowed }
+                guard clipboard === bridge, canSendClipboard, clipboardConcealedAvailable else { throw ClipboardWireError.notAllowed }
                 try await bridge.shareConcealed(snapshot)
             }
             if clipboard === bridge, clipboardStatus.isEmpty { clipboardStatus = "内容引用已发送，等待对端确认" }
@@ -1986,13 +2284,13 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     func sendClipboardHistory(_ historyID: UUID) async throws {
-        guard !clipboardBusy, clipboardAvailable, let bridge = clipboard else {
+        guard !clipboardBusy, canSendClipboard, let bridge = clipboard else {
             throw ClipboardWireError.notAllowed
         }
         clipboardBusy = true; clipboardError = nil; clipboardStatus = ""
         defer { clipboardBusy = false }
         do {
-            guard clipboard === bridge, clipboardAvailable else { throw ClipboardWireError.notAllowed }
+            guard clipboard === bridge, canSendClipboard else { throw ClipboardWireError.notAllowed }
             try await bridge.share(historyID)
             if clipboard === bridge, clipboardStatus.isEmpty {
                 clipboardStatus = "内容引用已发送，等待对端确认"
@@ -2114,6 +2412,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     private func syncClipboardCollectionAttachment() {
         let allowed = mainActive
             && runtime?.preferences.allowsClipboardSync(for: id) == true
+            && clipboardDirection == .both
             && main?.clipboardCollectionsAvailable == true
         guard allowed, let opened = main, let session = runtime?.session else {
             clipboardCollectionSync?.close()
@@ -2579,6 +2878,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 }
                 self.inputRemoteTopology = generation
                 self.inputRemoteDisplays = displays
+                self.resetScreenLayoutOffer()
                 DFLog.info("input", "\(self.logTag) received topology displays=\(displays.count)")
                 self.restoringScreenLayout = true
                 if let saved = self.runtime?.preferences.screenLayouts[self.peer.deviceID.fingerprint] {
@@ -2593,12 +2893,11 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
                 }
                 self.restoringScreenLayout = false
                 self.coordinator?.remoteTopologyChanged(self)
-                self.coordinator?.syncSavedScreenLayoutToPeer(self)
             case let .layoutSync(revision, payload):
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    await self.coordinator?.receiveRemoteScreenLayout(payload, revision: revision, from: self)
-                }
+                self.coordinator?.receiveRemoteScreenLayout(payload, revision: revision, from: self)
+            case let .layoutPreview(topology, payload):
+                guard let model = self.coordinator, model.inputTopologyGeneration == topology else { return }
+                model.layoutPreview.receive(payload, from: self, in: model)
             case let .displayWallpaper(displayID, jpeg):
                 if jpeg.isEmpty {
                     self.inputRemoteWallpapers.removeValue(forKey: displayID)
@@ -2623,9 +2922,24 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
             guard let target else { throw InputTargetError.unavailable }
             try target.receive($0)
         }
+        target.onInputLeasePrepared = { [weak self, weak target] lease in
+            guard let self, let target, self.inputTarget === target else { return false }
+            guard let drag = self.fileDragTarget else { return true }
+            let ready = await drag.prepare(for: lease)
+            return ready && self.inputTarget === target && self.fileDragTarget === drag
+        }
+        target.admitInputEntry = { [weak self, weak target] lease, dragAnchor in
+            guard let self, self.inputTarget === target else { return false }
+            return self.fileDragTarget?.admitEntry(lease: lease, dragAnchor: dragAnchor) ?? (dragAnchor == nil)
+        }
+        target.onDragWillRelease = { [weak self, weak target] leaseID in
+            guard let self, let target, self.inputTarget === target else { return }
+            self.fileDragTarget?.willRelease(leaseID: leaseID)
+        }
         target.onChanged = { [weak self, weak target] in
             guard let self, let target, self.inputTarget === target else { return }
             self.inputReceiving = target.allowed
+            if target.lease == nil { self.fileDragTarget?.leaseEnded() }
             if let failure = target.failure {
                 self.coordinator?.recordDiagnostic(failure)
                 self.inputError = "本机输入执行未能完成，连接已关闭。请检查辅助功能权限后重试。"
@@ -2641,27 +2955,129 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     var screenLayoutSyncAvailable: Bool { main?.screenLayoutSyncAvailable == true }
+    var layoutPreviewAvailable: Bool { main?.layoutPreviewAvailable == true && inputRemoteTopology > 0 }
     var wallpaperPullAvailable: Bool { main?.wallpaperPullAvailable == true }
     var inputEnvironmentAvailable: Bool { main?.inputEnvironmentAvailable == true }
 
+    // A physical handoff can dispatch selection, presence and a lease in the same
+    // event. Serialize those announcements before the lease or file-drag preflight.
+    private(set) var inputEnvironmentDelivery: Task<Void, Never>?
+
     func sendInputEnvironment(_ message: InputLeaseWireMessage) {
         guard let opened = main, opened.isActive, opened.inputEnvironmentAvailable else { return }
-        Task { [weak self, weak opened] in
+        let previous = inputEnvironmentDelivery
+        inputEnvironmentDelivery = Task { [weak self, weak opened] in
+            await previous?.value
             guard let self, let opened, self.main === opened, opened.isActive else { return }
-            try? await opened.sendInputLease(message) {
+            let outgoing: InputLeaseWireMessage
+            if self.coordinator?.inputEmergencyPaused == true,
+               case let .controllerPresence(isController, ssid, preferred, claimed, _) = message {
+                outgoing = .controllerPresence(isController: isController, ssid: ssid, preferredController: preferred,
+                                               claimedAtMs: claimed, receiverPaused: true)
+            } else {
+                outgoing = message
+            }
+            try? await opened.sendInputLease(outgoing) {
                 self.main === opened && opened.isActive
             }
         }
     }
 
-    func sendScreenLayout(_ layout: ScreenLayout, revision: UInt64) {
-        guard let opened = main, opened.isActive, opened.screenLayoutSyncAvailable else { return }
-        guard let payload = try? ScreenLayoutStore.encode(layout),
+    // End and update frames share the same ordered sender. Don't replay a
+    // preview after reconnect or let a slow peer accumulate drag samples.
+    private var previewDelivery: Task<Void, Never>?
+    private var pendingPreview: (scene: InputSceneKey, topology: UInt64, data: Data)?
+
+    func sendLayoutPreview(_ data: Data, scene: InputSceneKey) {
+        guard layoutPreviewAvailable, let opened = main else { return }
+        pendingPreview = (scene, inputRemoteTopology, data)
+        guard previewDelivery == nil else { return }
+        previewDelivery = Task { [weak self, weak opened] in
+            guard let self, !Task.isCancelled else { return }
+            defer { if !Task.isCancelled { self.previewDelivery = nil } }
+            guard let opened, self.main === opened else { return }
+            while let next = self.pendingPreview, !Task.isCancelled {
+                self.pendingPreview = nil
+                let frame = InputLeaseWireMessage.layoutPreview(topologyGeneration: next.topology, payload: next.data)
+                // A click or the last sample before release may have no further
+                // updates. Give it a short retry window, yielding to any newer frame.
+                for attempt in 0...3 {
+                    guard self.pendingPreview == nil, !Task.isCancelled else { break }
+                    do {
+                        try await opened.sendInputLease(frame) {
+                            guard self.main === opened, opened.layoutPreviewAvailable,
+                                  self.inputRemoteTopology == next.topology else { return false }
+                            return next.data.isEmpty || (self.coordinator?.currentInputSceneKey == next.scene &&
+                                self.coordinator?.canSendLayoutPreview(to: self) == true)
+                        }
+                        break
+                    } catch ControlProtocolError.backpressure where attempt < 3 {
+                        try? await Task.sleep(for: .milliseconds(50))
+                    } catch {
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep only the newest geometry while a lease, topology refresh or local edit is in flight.
+    var pendingScreenLayout: (scene: InputSceneKey, layout: ScreenLayout)?
+    // An actual input grant, scoped to this connection and desk, can resolve
+    // an ambiguous membership list from before local removals were tracked.
+    var receivedInputScene: InputSceneKey?
+    private var offeredScreenLayout: (scene: InputSceneKey, layout: ScreenLayout)?
+    private var firstLayoutRetry: (scene: InputSceneKey, after: UInt64)?
+    private var answeredScreenLayout: (scene: InputSceneKey, revision: UInt64)?
+
+    func resetScreenLayoutOffer() {
+        offeredScreenLayout = nil
+        firstLayoutRetry = nil
+        answeredScreenLayout = nil
+    }
+
+    // A previous send may have arrived while sharing was paused on the other end.
+    func allowScreenLayoutReply(scene: InputSceneKey, revision: UInt64) {
+        guard offeredScreenLayout?.scene == scene, offeredScreenLayout?.layout.revision == revision,
+              answeredScreenLayout?.scene != scene || answeredScreenLayout?.revision != revision else { return }
+        answeredScreenLayout = (scene, revision)
+        offeredScreenLayout = nil
+    }
+
+    func sendScreenLayout(_ layout: ScreenLayout, scene: InputSceneKey, alreadyReceived: Bool = false) {
+        // A wired Mac may still be adopting the sender's Wi-Fi scene when the
+        // first announcement arrives. Retry just once after its debounce window.
+        let now = NativePairingClock.milliseconds
+        if firstLayoutRetry?.scene != scene {
+            firstLayoutRetry = (scene, now + InputSharingEnvironmentRules.ssidDebounceMs * 2 + 1_000)
+        }
+        if alreadyReceived {
+            offeredScreenLayout = (scene, layout)
+            firstLayoutRetry = (scene, .max)
+            return
+        }
+        let retry = now >= (firstLayoutRetry?.after ?? .max)
+        guard let opened = main, opened.isActive, opened.screenLayoutSyncAvailable,
+              retry || offeredScreenLayout?.scene != scene || offeredScreenLayout?.layout != layout,
+              let payload = try? ScreenLayoutStore.encode(layout),
               payload.count <= InputLeaseWireMessage.maximumLayoutPayloadBytes else { return }
+        if retry { firstLayoutRetry = (scene, .max) }
+        offeredScreenLayout = (scene, layout)
+        let presence = inputEnvironmentDelivery
         Task { [weak self, weak opened] in
+            await presence?.value
             guard let self, let opened, self.main === opened, opened.isActive else { return }
-            try? await opened.sendInputLease(.layoutSync(revision: revision, payload: payload)) {
-                self.main === opened && opened.isActive
+            do {
+                try await opened.sendInputLease(.layoutSync(revision: layout.revision, payload: payload)) {
+                    self.main === opened && opened.isActive && self.offeredScreenLayout?.scene == scene &&
+                        self.offeredScreenLayout?.layout == layout && self.coordinator?.currentInputSceneKey == scene &&
+                        self.coordinator?.canSendScreenLayout(to: self) == true
+                }
+            } catch {
+                // A full control queue can retry the current revision on the next environment tick.
+                if self.main === opened, self.offeredScreenLayout?.scene == scene, self.offeredScreenLayout?.layout == layout {
+                    self.offeredScreenLayout = nil
+                }
             }
         }
     }
@@ -2815,6 +3231,7 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         try? inputTarget?.setAllowed(false)
     }
     var inputReleasePending: Bool { inputTarget?.hasPendingRelease == true }
+    var canYieldToLocalInput: Bool { inputTarget?.canYieldToLocalInput == true }
     var inputLeaseActive: Bool { inputTarget?.lease != nil }
     func waitForInputRelease() async {
         try? await inputTarget?.waitForRelease()
@@ -2849,6 +3266,9 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     private func stopBusinessOwners(keepingInput: Bool = false) {
+        deferredNetworkMembership = nil
+        linkTrend.disconnect()
+        systemSound.disconnect()
         lastSentNetworkMembership = nil
         RemoteWindowManager.shared.closeWindows(for: id)
         remoteComputer?.disconnect(); remoteComputer = nil
@@ -2870,6 +3290,10 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
     }
 
     private func stopInputOwners() {
+        coordinator?.layoutPreview.disconnected(self)
+        previewDelivery?.cancel()
+        previewDelivery = nil
+        pendingPreview = nil
         wallpaperAnnounceTask?.cancel()
         wallpaperAnnounceTask = nil
         let source = inputSource; inputSource = nil
@@ -2887,6 +3311,9 @@ final class DevicesPeerSession: ObservableObject, Identifiable {
         inputRemoteDisplays = []
         inputRemoteWallpapers = [:]
         inputRemoteTopology = 0
+        pendingScreenLayout = nil
+        receivedInputScene = nil
+        resetScreenLayoutOffer()
     }
 
     private func persistScreenLayout() {

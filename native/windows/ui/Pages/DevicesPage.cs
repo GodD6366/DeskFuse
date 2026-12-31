@@ -32,6 +32,12 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
     private string _portDraft = "";
     private string _draftForPeerKey = "";
     private bool _addressDialogOpen;
+    private bool _longTrend;
+    private string? _trendPeerKey;
+    private enum PeerSetting { Clipboard, Audio, Screen }
+    private (Flyout View, PeerStateInfo Peer, PeerSetting Kind, bool ClipboardEnabled)? _settingsFlyout;
+    private TextBlock? _audioDetail;
+    private readonly Dictionary<string, (DateTimeOffset At, long Rtt)> _trendMarks = new();
 
     // macOS DFType sizes (DFTokens.swift) so both platforms share one type scale.
     private const double FontTiny = 10;
@@ -104,8 +110,11 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
 
     public void UpdateState(EngineState state, ClipboardHistoryData history)
     {
+        if (_state.PendingPairRequest?.ContextHex != state.PendingPairRequest?.ContextHex) CloseSettings();
         _state = state;
         var peers = AllPeers();
+        foreach (var key in _trendMarks.Keys.ToArray())
+            if (!peers.Any(p => p.Connected && p.DeviceKey == key)) _trendMarks.Remove(key);
         if (peers.Count == 0)
         {
             _selectPeer = false;
@@ -135,10 +144,43 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         Rebuild();
     }
 
-    public void OnThemeChanged() => Rebuild();
+    public void OnThemeChanged()
+    {
+        CloseSettings();
+        Rebuild();
+    }
 
     private void Rebuild()
     {
+        var selected = SelectedPeer();
+        if (selected?.Connected != true || _trendPeerKey != selected.DeviceKey) _trendPeerKey = null;
+        // RTT ticks replace the whole visual tree. Keep the flyout anchored until dismissal,
+        // but invalidate its actions immediately if the peer or connection changed.
+        if (_settingsFlyout is { } open)
+        {
+            var peer = open.Peer;
+            if (selected is not null && selected.DeviceKey == peer.DeviceKey && selected.Connected == peer.Connected &&
+                (open.Kind switch
+                {
+                    PeerSetting.Clipboard => selected.IsPrimary == peer.IsPrimary && _state.ClipboardEnabled == open.ClipboardEnabled &&
+                        selected.ClipboardSend == peer.ClipboardSend && selected.ClipboardReceive == peer.ClipboardReceive,
+                    PeerSetting.Audio => selected.SystemAudioAvailable == peer.SystemAudioAvailable &&
+                        selected.SystemAudioMode == peer.SystemAudioMode && selected.PlaybackVolume == peer.PlaybackVolume &&
+                        AudioWarning(selected) == AudioWarning(peer),
+                    PeerSetting.Screen => selected.ScreenLinkAvailable == peer.ScreenLinkAvailable &&
+                        selected.ScreenLinkEnabled == peer.ScreenLinkEnabled && selected.ScreenLinkStatus == peer.ScreenLinkStatus,
+                    _ => false,
+                }))
+            {
+                if (_audioDetail is not null)
+                {
+                    _audioDetail.Text = selected.SystemAudioStatus;
+                    _audioDetail.Visibility = string.IsNullOrWhiteSpace(_audioDetail.Text) ? Visibility.Collapsed : Visibility.Visible;
+                }
+                return;
+            }
+            CloseSettings();
+        }
         _topologyPage = DevicesTopologyPlanner.ClampedPage(_topologyPage, AllPeers().Count);
         _rootStack.Children.Clear();
 
@@ -1204,6 +1246,14 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
     private (string Headline, string Detail) LocalInputSummary()
     {
         var peer = _state.DisplayPeerName;
+        if (_state.FreeHandoff)
+        {
+            if (_state.InputEmergencyPaused || _state.InputRoleState == "controlledPaused")
+                return ("键鼠已暂停", "可在键鼠共享页恢复。");
+            if (_state.Controlling) return ("正在发送键鼠", $"正在操作「{peer}」。");
+            if (_state.ControlledByMac) return ("正在接收键鼠", $"正在使用「{_state.InputControllerName}」的键鼠。");
+            return ("键鼠在本机", "在键鼠共享页排列屏幕，沿相接的边缘跨屏。");
+        }
         return _state.InputRoleState switch
         {
             "activeController" => ($"控制 {peer}", "当前正将本机键鼠输入发送至对端设备。"),
@@ -1472,6 +1522,33 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         };
     }
 
+    private async System.Threading.Tasks.Task ExportLatencyAsync()
+    {
+        var minutes = _longTrend ? 5 : 1;
+        var now = DateTimeOffset.Now;
+        var text = new System.Text.StringBuilder();
+        text.AppendLine($"DeskFuse · 连接延迟 · 最近 {minutes} 分钟").AppendLine(now.ToString("O"));
+        text.AppendLine("按设备页顺序匿名编号，统计当前连接内的往返时间。对方数据需对方开启共享。");
+        int index = 0;
+        foreach (var peer in AllPeers())
+        {
+            text.AppendLine().AppendLine($"设备 {++index} · {(peer.Connected ? "在线" : "离线")}");
+            var summary = _longTrend ? peer.LongTrend : peer.ShortTrend;
+            text.AppendLine(string.IsNullOrEmpty(summary) ? "本机 · 暂无样本" : summary);
+            if (!summary.Contains("对方", StringComparison.Ordinal)) text.AppendLine("对方 · 暂无样本");
+            if (_trendMarks.TryGetValue(peer.DeviceKey, out var mark) && (now - mark.At).TotalMinutes <= minutes)
+                text.AppendLine($"标记卡顿 {mark.At:O} · 本机 {(mark.Rtt >= 0 ? mark.Rtt + " ms" : "暂无样本")}");
+        }
+        try
+        {
+            var path = await _shell.PickSaveFileAsync("DeskFuse-连接延迟.txt");
+            if (string.IsNullOrWhiteSpace(path)) return;
+            await System.IO.File.WriteAllTextAsync(path, text.ToString(), System.Text.Encoding.UTF8);
+            _shell.ShowToast("已保存匿名摘要");
+        }
+        catch (Exception) { _shell.ShowToast("保存失败，请检查文件夹权限"); }
+    }
+
     private UIElement BuildPeerDetail(PeerStateInfo peer)
     {
         var grid = new Grid { ColumnSpacing = 12 };
@@ -1571,6 +1648,11 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         stack.Children.Add(rows);
 
         stack.Children.Add(BuildManualAddressSection(peer));
+        if (peer.Connected)
+        {
+            stack.Children.Add(Divider(new Thickness(0)));
+            stack.Children.Add(BuildTrendSection(peer));
+        }
 
         return new Border
         {
@@ -1721,41 +1803,302 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         ConnectWithDraft(peer);
     }
 
+    private static TextBlock DetailNote(string text, bool inline = false, bool warning = false) => new()
+    {
+        Text = text, FontSize = FontDetail, TextWrapping = TextWrapping.Wrap,
+        Foreground = DFTheme.Brush(warning ? "DFWarningBrush" : "DFSecondaryTextBrush"),
+        Margin = inline ? new Thickness(30, 0, 6, 8) : new Thickness(0),
+        Visibility = string.IsNullOrWhiteSpace(text) ? Visibility.Collapsed : Visibility.Visible,
+    };
+
+    private static Button DetailRow(FrameworkElement icon, string title, string value,
+        bool enabled = true, bool expanded = false)
+    {
+        var grid = new Grid { ColumnSpacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        icon.VerticalAlignment = VerticalAlignment.Center;
+        grid.Children.Add(icon);
+        var label = new TextBlock
+        {
+            Text = title, FontSize = FontBody, FontWeight = FontWeights.Medium,
+            VerticalAlignment = VerticalAlignment.Center, Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
+        };
+        Grid.SetColumn(label, 1);
+        grid.Children.Add(label);
+        var summary = new TextBlock
+        {
+            Text = value, FontSize = FontDetail, VerticalAlignment = VerticalAlignment.Center,
+            TextAlignment = TextAlignment.Right, TextTrimming = TextTrimming.CharacterEllipsis,
+            Foreground = DFTheme.Brush("DFSecondaryTextBrush"),
+        };
+        Grid.SetColumn(summary, 2);
+        grid.Children.Add(summary);
+        var chevron = new FontIcon
+        {
+            Glyph = expanded ? "\uE70D" : "\uE76C", FontSize = FontCaption,
+            Foreground = DFTheme.Brush("DFSecondaryTextBrush"), Visibility = enabled ? Visibility.Visible : Visibility.Collapsed,
+        };
+        Grid.SetColumn(chevron, 3);
+        grid.Children.Add(chevron);
+        var button = new Button
+        {
+            Style = DFTheme.Style("DFNavItemButton"), Content = grid,
+            Height = double.NaN, MinHeight = 40, Padding = new Thickness(6, 4, 6, 4),
+            IsEnabled = enabled, Opacity = enabled ? 1 : 0.7,
+        };
+        AutomationProperties.SetName(button, $"{title}，{value}");
+        return button;
+    }
+
+    private UIElement BuildTrendSection(PeerStateInfo peer)
+    {
+        var section = new StackPanel { Spacing = 8 };
+        var expanded = _trendPeerKey == peer.DeviceKey;
+        var toggle = DetailRow(DFIcons.Make(DFIconKind.Zap, 15, DFTheme.Brush("DFSecondaryTextBrush")),
+            "连接延迟", _longTrend ? "最近 5 分钟" : "最近 1 分钟", expanded: expanded);
+        toggle.Click += (_, _) =>
+        {
+            if (SelectedPeer()?.DeviceKey != peer.DeviceKey) return;
+            _trendPeerKey = expanded ? null : peer.DeviceKey;
+            Rebuild();
+        };
+        section.Children.Add(toggle);
+        if (!expanded) return section;
+
+        section.Children.Add(DetailNote(_longTrend ? peer.LongTrend : peer.ShortTrend));
+        var diagnostics = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        diagnostics.Children.Add(ActionButton(_longTrend ? "切到 1 分钟" : "切到 5 分钟",
+            false, () => { _longTrend = !_longTrend; Rebuild(); }));
+        diagnostics.Children.Add(ActionButton("标记卡顿", false, () =>
+        {
+            if (SelectedPeer() is not { Connected: true } current || current.DeviceKey != peer.DeviceKey) return;
+            _trendMarks[current.DeviceKey] = (DateTimeOffset.Now, current.PingRttMs);
+            _shell.ShowToast("已标记当前时刻和最近延迟");
+        }));
+        diagnostics.Children.Add(ActionButton("导出全部设备摘要", false, () => { _ = ExportLatencyAsync(); }));
+        diagnostics.SizeChanged += (_, args) =>
+            diagnostics.Orientation = args.NewSize.Width < 330 ? Orientation.Vertical : Orientation.Horizontal;
+        section.Children.Add(diagnostics);
+        var share = new CheckBox
+        {
+            IsChecked = peer.ShareTrend, IsEnabled = peer.TrendAvailable,
+            Content = "共享本次连接的往返延迟（仅毫秒数）", FontSize = FontBody,
+            Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
+        };
+        share.Click += (_, _) =>
+        {
+            if (SelectedPeer() is { Connected: true, TrendAvailable: true } current && current.DeviceKey == peer.DeviceKey)
+                _shell.Engine.SetShareTrend(current.DeviceKey, share.IsChecked == true);
+        };
+        section.Children.Add(share);
+        return section;
+    }
+
+    private void CloseSettings()
+    {
+        if (_settingsFlyout is not { } open) return;
+        _settingsFlyout = null;
+        _audioDetail = null;
+        open.View.Hide();
+    }
+
+    private void AttachSettings(Button row, PeerStateInfo peer, PeerSetting kind, Func<Flyout, UIElement> build)
+    {
+        if (!row.IsEnabled) return;
+        var flyout = new Flyout();
+        var host = new ScrollViewer
+        {
+            Width = 252, MaxHeight = 380, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollMode = ScrollMode.Disabled, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+        };
+        flyout.Content = host;
+        flyout.Opening += (_, _) =>
+        {
+            _settingsFlyout = (flyout, peer, kind, _state.ClipboardEnabled);
+            host.RequestedTheme = row.ActualTheme;
+            host.Content = build(flyout);
+        };
+        flyout.Closed += (_, _) =>
+        {
+            if (_settingsFlyout?.View != flyout) return;
+            _settingsFlyout = null;
+            _audioDetail = null;
+            DispatcherQueue.TryEnqueue(() => { if (IsLoaded && _settingsFlyout is null) Rebuild(); });
+        };
+        row.Flyout = flyout;
+    }
+
+    private void ApplySetting(Flyout flyout, Action<PeerStateInfo> apply)
+    {
+        if (_settingsFlyout is not { } open || open.View != flyout ||
+            SelectedPeer() is not { } current || current.DeviceKey != open.Peer.DeviceKey) return;
+        flyout.Hide();
+        apply(current);
+        _shell.RefreshNow();
+    }
+
+    private static StackPanel ChoicePanel(string[] labels, int selected, Action<int> choose)
+    {
+        var panel = new StackPanel { Spacing = 6 };
+        for (int i = 0; i < labels.Length; i++)
+        {
+            int index = i;
+            var item = new RadioButton
+            {
+                Content = labels[i], IsChecked = i == selected, FontSize = FontBody,
+                HorizontalAlignment = HorizontalAlignment.Stretch, MinHeight = 32,
+                Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
+            };
+            item.Click += (_, _) => choose(index);
+            panel.Children.Add(item);
+        }
+        return panel;
+    }
+
+    private UIElement ClipboardSettings(Flyout flyout, PeerStateInfo peer, string[] labels, int selected)
+    {
+        var panel = ChoicePanel(labels, selected, index => ApplySetting(flyout, current =>
+            _shell.Engine.SetClipboardDirection(current.DeviceKey, index is 0 or 1, index is 0 or 2)));
+        panel.Children.Add(DetailNote("方向以本机为准。收藏列表仅在双向模式下同步。"));
+        if (peer.IsPrimary && peer.DeviceKey == _state.ActivePeerKey)
+        {
+            var enabled = _state.ClipboardEnabled;
+            panel.Children.Add(Divider(new Thickness(0, 6, 0, 6)));
+            panel.Children.Add(ActionButton(enabled ? "查看剪贴板" : "恢复跨设备同步", false,
+                () => ApplySetting(flyout, current =>
+                {
+                    if (!current.IsPrimary || _shell.CurrentState.ActivePeerKey != current.DeviceKey) return;
+                    if (enabled) _shell.Navigate(NavPage.Clipboard);
+                    else _shell.Engine.SetClipboardSync(true);
+                })));
+        }
+        return panel;
+    }
+
+    // The engine also reports normal playback progress through this field. Keep unknown
+    // messages visible on the card so a new error never disappears into the flyout.
+    private static string AudioWarning(PeerStateInfo peer) => peer.SystemAudioStatus switch
+    {
+        "正在共享本机系统声音" or "正在接收对方的系统声音" or "正在启动音频设备…" or
+        "等待对方选择播放本机声音" or "已订阅，等待对方分享并播放声音" => "",
+        _ => peer.SystemAudioStatus,
+    };
+
+    private UIElement AudioSettings(Flyout flyout, PeerStateInfo peer)
+    {
+        var panel = ChoicePanel(new[] { "关闭", "发送本机系统声音", "播放对方系统声音" }, peer.SystemAudioMode,
+            mode => ApplySetting(flyout, current =>
+            {
+                if (current.SystemAudioAvailable && current.SystemAudioMode != mode)
+                    _shell.Engine.SetSystemAudio(current.DeviceKey, mode);
+            }));
+        panel.Children.Add(DetailNote("一台选择发送，另一台选择播放。发送会共享所有应用的声音，锁屏或断开连接后自动关闭。"));
+        _audioDetail = DetailNote(peer.SystemAudioStatus, warning: !string.IsNullOrWhiteSpace(AudioWarning(peer)));
+        panel.Children.Add(_audioDetail);
+        if (peer.SystemAudioMode == 2)
+        {
+            var volume = new ComboBox
+            {
+                Header = "播放音量", ItemsSource = new[] { "静音", "25%", "50%", "75%", "100%" },
+                SelectedIndex = peer.PlaybackVolume / 25, HorizontalAlignment = HorizontalAlignment.Stretch,
+                FontSize = FontBody, Margin = new Thickness(0, 4, 0, 0),
+            };
+            volume.SelectionChanged += (_, _) =>
+            {
+                if (volume.SelectedIndex < 0 || volume.SelectedIndex == peer.PlaybackVolume / 25) return;
+                ApplySetting(flyout, current =>
+                {
+                    if (current.SystemAudioAvailable && current.SystemAudioMode == 2)
+                        _shell.Engine.SetPlaybackVolume(current.DeviceKey, volume.SelectedIndex * 25);
+                });
+            };
+            panel.Children.Add(volume);
+        }
+        return panel;
+    }
+
+    private UIElement ScreenSettings(Flyout flyout, PeerStateInfo peer)
+    {
+        var panel = new StackPanel { Spacing = 8 };
+        var link = new CheckBox
+        {
+            Content = "与此设备联动锁屏和唤醒", IsChecked = peer.ScreenLinkEnabled, FontSize = FontBody,
+            Foreground = DFTheme.Brush("DFPrimaryTextBrush"),
+        };
+        link.Click += (_, _) => ApplySetting(flyout, current =>
+        {
+            if (current.ScreenLinkAvailable || current.ScreenLinkEnabled)
+                _shell.Engine.SetScreenLink(current.DeviceKey, link.IsChecked == true);
+        });
+        panel.Children.Add(link);
+        panel.Children.Add(DetailNote("仅本次运行有效。双方开启后，锁定本机会请求锁定对方。将指针移入对方屏幕或解锁本机时，会请求对方唤醒并由系统验证身份。"));
+        if (peer.ScreenLinkEnabled)
+        {
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+            void Request(bool lockPeer) => ApplySetting(flyout, current =>
+            {
+                if (current.Connected && current.ScreenLinkEnabled && current.ScreenLinkAvailable)
+                    _shell.Engine.RequestScreenAction(current.DeviceKey, lockPeer);
+            });
+            var requestLock = ActionButton("锁定对方", false, () => Request(true));
+            var wake = ActionButton("唤醒验证", false, () => Request(false));
+            requestLock.IsEnabled = wake.IsEnabled = peer.ScreenLinkAvailable;
+            actions.Children.Add(requestLock);
+            actions.Children.Add(wake);
+            panel.Children.Add(actions);
+            panel.Children.Add(new HyperlinkButton
+            {
+                Content = "设置 Windows Hello", NavigateUri = new Uri("ms-settings:signinoptions"),
+                FontSize = FontBody, Padding = new Thickness(0, 4, 0, 4),
+            });
+        }
+        return panel;
+    }
+
     private Border BuildPeerSideCard(PeerStateInfo peer)
     {
         var outer = new Grid();
         outer.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         outer.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        var sync = new StackPanel { Spacing = 8, Padding = new Thickness(14, 14, 14, 12) };
-        sync.Children.Add(CardHeader(DFIconKind.Clipboard, "剪贴板同步"));
-        bool current = peer.IsPrimary && peer.DeviceKey == _state.ActivePeerKey;
-        var enabled = _state.ClipboardEnabled;
-        sync.Children.Add(new TextBlock
-        {
-            Text = !current ? "切换到此设备后查看同步状态" :
-                !enabled ? "同步已暂停" : peer.Connected ? "已开启同步" : "已开启，等待连接",
-            FontSize = FontBody, FontWeight = FontWeights.SemiBold,
-            Foreground = DFTheme.Brush(current && !enabled ? "DFWarningBrush" : "DFPrimaryTextBrush"),
-            TextWrapping = TextWrapping.Wrap,
-        });
-        if (current)
-        {
-            var action = ActionButton(enabled ? "查看剪贴板" : "恢复同步", false, () =>
-            {
-                if (_shell.CurrentState.ActivePeerKey != peer.DeviceKey) return;
-                if (enabled) _shell.Navigate(NavPage.Clipboard);
-                else
-                {
-                    _shell.Engine.SetClipboardSync(true);
-                    _shell.RefreshNow();
-                }
-            });
-            action.HorizontalAlignment = HorizontalAlignment.Left;
-            sync.Children.Add(action);
-        }
+        var sync = new StackPanel { Padding = new Thickness(8, 6, 8, 6) };
+        var tint = DFTheme.Brush("DFSecondaryTextBrush");
+        var directions = new[] { "双向", "仅发送", "仅接收", "关闭" };
+        var direction = peer.ClipboardSend ? (peer.ClipboardReceive ? 0 : 1) : (peer.ClipboardReceive ? 2 : 3);
+        var clipboard = DetailRow(DFIcons.Make(DFIconKind.Clipboard, 15, tint), "剪贴板同步",
+            _state.ClipboardEnabled ? directions[direction] : "已暂停");
+        AttachSettings(clipboard, peer, PeerSetting.Clipboard, flyout => ClipboardSettings(flyout, peer, directions, direction));
+        sync.Children.Add(clipboard);
 
-        var footer = new Grid { ColumnSpacing = 8, Margin = new Thickness(14, 12, 14, 14) };
+        sync.Children.Add(Divider(new Thickness(6, 0, 6, 0)));
+        var unavailable = peer.Connected ? "不支持" : "连接后可用";
+        var audioValue = peer.SystemAudioMode switch
+        {
+            1 => "发送",
+            2 => peer.PlaybackVolume == 0 ? "播放 · 静音" : $"播放 · {peer.PlaybackVolume}%",
+            _ => "关闭",
+        };
+        var audio = DetailRow(new FontIcon { Glyph = "\uE767", FontSize = 15, Foreground = tint }, "系统声音",
+            peer.SystemAudioAvailable ? audioValue : unavailable, peer.SystemAudioAvailable);
+        AttachSettings(audio, peer, PeerSetting.Audio, flyout => AudioSettings(flyout, peer));
+        sync.Children.Add(audio);
+        if (!string.IsNullOrWhiteSpace(AudioWarning(peer)))
+            sync.Children.Add(DetailNote(peer.SystemAudioStatus, inline: true, warning: true));
+
+        sync.Children.Add(Divider(new Thickness(6, 0, 6, 0)));
+        var screen = DetailRow(DFIcons.Make(DFIconKind.Shield, 15, tint), "锁屏与唤醒",
+            peer.ScreenLinkEnabled ? "已开启" : peer.ScreenLinkAvailable ? "关闭" : unavailable,
+            peer.ScreenLinkAvailable || peer.ScreenLinkEnabled);
+        AttachSettings(screen, peer, PeerSetting.Screen, flyout => ScreenSettings(flyout, peer));
+        sync.Children.Add(screen);
+        if (peer.ScreenLinkEnabled && !string.IsNullOrWhiteSpace(peer.ScreenLinkStatus))
+            sync.Children.Add(DetailNote(peer.ScreenLinkStatus, inline: true));
+
+        var footer = new Grid { ColumnSpacing = 8, Margin = new Thickness(14, 6, 8, 6) };
         footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         footer.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         footer.Children.Add(new TextBlock
@@ -1769,12 +2112,12 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
         });
         var unpair = new Button
         {
-            Style = DFTheme.Style("DFDangerSolidButton"),
+            Style = DFTheme.Style("DFDangerButton"),
             Content = "解除配对…",
             Height = 30,
             MinHeight = 30,
             FontSize = 12,
-            Padding = new Thickness(12, 0, 12, 0),
+            Padding = new Thickness(10, 0, 10, 0),
             VerticalAlignment = VerticalAlignment.Center,
         };
         unpair.Click += (_, _) => ConfirmUnpair(peer);
@@ -1884,18 +2227,27 @@ public sealed class DevicesPage : UserControl, IRefreshablePage
 
     private async void ConfirmUnpair(PeerStateInfo peer)
     {
+        if (SelectedPeer()?.DeviceKey != peer.DeviceKey) return;
         var dialog = new ContentDialog
         {
             XamlRoot = XamlRoot,
-            Title = "解除本机与这台设备的配对？",
+            Title = $"解除本机与「{peer.DisplayName}」的配对？",
             Content = "本机将移除信任记录并关闭当前会话，且不会再自动重新加入这台设备。若需彻底断开，请在对端单独移除。",
             PrimaryButtonText = "解除配对",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Close,
             RequestedTheme = DFTheme.IsDark ? ElementTheme.Dark : ElementTheme.Light,
         };
-        var res = await dialog.ShowAsync();
-        if (res == ContentDialogResult.Primary)
+        try
+        {
+            if (await dialog.ShowAsync() != ContentDialogResult.Primary) return;
+        }
+        catch (System.Runtime.InteropServices.COMException)
+        {
+            _shell.ShowToast("请先关闭其他对话框。");
+            return;
+        }
+        if (SelectedPeer()?.DeviceKey == peer.DeviceKey)
         {
             _shell.Engine.ForgetPeer(peer.DeviceKey);
             _selectPeer = false;

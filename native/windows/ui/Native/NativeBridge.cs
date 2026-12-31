@@ -165,6 +165,41 @@ public sealed class NativeBridge : IDisposable
         InvokeWithUtf8(deviceKey ?? "", ptr => { dfw_disconnect_peer(_handle, ptr); return 0; });
     }
 
+    public void SetShareTrend(string deviceKey, bool enabled)
+    {
+        if (_handle == IntPtr.Zero || string.IsNullOrWhiteSpace(deviceKey)) return;
+        InvokeWithUtf8(deviceKey, ptr => { dfw_set_share_trend(_handle, ptr, enabled ? 1 : 0); return 0; });
+    }
+
+    public void SetPlaybackVolume(string deviceKey, int volume)
+    {
+        if (_handle == IntPtr.Zero || string.IsNullOrWhiteSpace(deviceKey) || volume is < 0 or > 100) return;
+        InvokeWithUtf8(deviceKey, ptr => { dfw_set_playback_volume(_handle, ptr, volume); return 0; });
+    }
+
+    public void SetSystemAudio(string deviceKey, int mode)
+    {
+        if (_handle == IntPtr.Zero || string.IsNullOrWhiteSpace(deviceKey) || mode is < 0 or > 2) return;
+        InvokeWithUtf8(deviceKey, ptr => { dfw_set_system_audio(_handle, ptr, mode); return 0; });
+    }
+
+    public void SetScreenLink(string deviceKey, bool enabled)
+    {
+        if (_handle == IntPtr.Zero || string.IsNullOrWhiteSpace(deviceKey)) return;
+        InvokeWithUtf8(deviceKey, ptr => { dfw_set_screen_link(_handle, ptr, enabled ? 1 : 0); return 0; });
+    }
+
+    public void RequestScreenAction(string deviceKey, bool requestLock)
+    {
+        if (_handle == IntPtr.Zero || string.IsNullOrWhiteSpace(deviceKey)) return;
+        InvokeWithUtf8(deviceKey, ptr => { dfw_request_screen_action(_handle, ptr, requestLock ? 1 : 0); return 0; });
+    }
+
+    public void ScreenSessionChanged(bool locked)
+    {
+        if (_handle != IntPtr.Zero) dfw_screen_session_changed(_handle, locked ? 1 : 0);
+    }
+
     public void ForgetPeer(string deviceKey)
     {
         if (_handle == IntPtr.Zero) return;
@@ -207,6 +242,26 @@ public sealed class NativeBridge : IDisposable
         if (_handle != IntPtr.Zero) dfw_toggle_control_mac(_handle);
     }
 
+    public void SetLocalInputSharing(bool keyboard, bool enabled)
+    {
+        if (_handle != IntPtr.Zero) dfw_set_local_input_sharing(_handle, keyboard ? 1 : 0, enabled ? 1 : 0);
+    }
+
+    public void SetGroupPauseEnabled(bool enabled)
+    {
+        if (_handle != IntPtr.Zero) dfw_set_group_pause_enabled(_handle, enabled ? 1 : 0);
+    }
+
+    public void ResumeInputLocally()
+    {
+        if (_handle != IntPtr.Zero) dfw_resume_input_locally(_handle);
+    }
+
+    public void SetFreeHandoff(bool enabled)
+    {
+        if (_handle != IntPtr.Zero) dfw_set_free_handoff(_handle, enabled ? 1 : 0);
+    }
+
     public void EnableLocalController()
     {
         if (_handle != IntPtr.Zero) dfw_enable_local_controller(_handle);
@@ -225,6 +280,16 @@ public sealed class NativeBridge : IDisposable
     public void ResumeIncomingControl()
     {
         if (_handle != IntPtr.Zero) dfw_resume_incoming_control(_handle);
+    }
+
+    public enum PointerOption { Resistance, Corners, Gain, PollLimit, Shortcuts, SwapModifiers, Locked, Action, RestoreLayout, FullScreenGuard }
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_set_pointer_option(IntPtr handle, int option, int value);
+
+    public void SetPointerOption(PointerOption option, int value)
+    {
+        if (_handle != IntPtr.Zero) dfw_set_pointer_option(_handle, (int)option, value);
     }
 
     public void SetScreenCrossing(bool enabled)
@@ -261,6 +326,44 @@ public sealed class NativeBridge : IDisposable
     public void MovePeerLayout(double dx, double dy)
     {
         if (_handle != IntPtr.Zero) dfw_move_peer_layout(_handle, dx, dy);
+    }
+
+    public ScreenLayoutInfo? PreviewScaleLayout(bool local, double scale, int corner)
+    {
+        if (_handle == IntPtr.Zero) return null;
+        var json = TakeString(dfw_preview_scale_layout(_handle, local ? 1 : 0, scale, corner));
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try
+        {
+            var result = JsonSerializer.Deserialize<ScreenLayoutInfo>(json, JsonOpts);
+            return result is { Displays.Count: > 0, Seams.Count: > 0 } ? result : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
+    public void ScaleLayout(bool local, double scale, int corner, long revision)
+    {
+        if (_handle != IntPtr.Zero && revision >= 0)
+            dfw_scale_layout(_handle, local ? 1 : 0, scale, corner, (ulong)revision);
+    }
+
+    internal enum ProjectionKind { End = 0, Scale = 1, Move = 2, Linger = 3 }
+
+    internal void ProjectLayout(ProjectionKind kind, bool local, double x, double y, int corner, long revision)
+    {
+        if (_handle != IntPtr.Zero && revision >= 0)
+            dfw_project_layout(_handle, (int)kind, local ? 1 : 0, x, y, corner, (ulong)revision);
+    }
+
+    internal ulong ProjectionRevision => _handle == IntPtr.Zero ? 0 : dfw_layout_projection_revision(_handle);
+
+    internal LayoutProjection? ReadProjection()
+    {
+        if (_handle == IntPtr.Zero) return null;
+        var json = TakeString(dfw_layout_projection_json(_handle));
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try { return JsonSerializer.Deserialize<LayoutProjection>(json, JsonOpts); }
+        catch (JsonException) { return null; }
     }
 
     public void RequestWallpapers()
@@ -311,6 +414,8 @@ public sealed class NativeBridge : IDisposable
         return dfw_pump_remote_desktop(_handle) != 0;
     }
 
+    public void SetNewPairingPaused(bool paused) { if (_handle != IntPtr.Zero) dfw_set_new_pairing_paused(_handle, paused ? 1 : 0); }
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] private static extern void dfw_set_new_pairing_paused(IntPtr handle, int paused);
     public void SetFileShelfEnabled(bool enabled) { if (_handle != IntPtr.Zero) dfw_set_file_shelf_enabled(_handle, enabled ? 1 : 0); }
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)] private static extern void dfw_set_file_shelf_enabled(IntPtr handle, int enabled);
 
@@ -331,6 +436,11 @@ public sealed class NativeBridge : IDisposable
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_send_files_to(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string paths,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string peer);
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_send_explorer_files(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string paths,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string peer);
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dfw_take_download_reveal(IntPtr handle);
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_set_clipboard_files_enabled(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string peer, int enabled);
 
@@ -366,6 +476,30 @@ public sealed class NativeBridge : IDisposable
             dfw_send_files_to(_handle, JsonSerializer.Serialize(paths), expectedPeerKey);
     }
 
+    internal void SendExplorerFiles(string[] paths, string peer)
+    {
+        if (_handle != IntPtr.Zero && paths.Length > 0 && !string.IsNullOrEmpty(peer))
+            dfw_send_explorer_files(_handle, JsonSerializer.Serialize(paths), peer);
+    }
+
+    internal string[]? TakeDownloadReveal()
+    {
+        if (_handle == IntPtr.Zero) return null;
+        var json = TakeString(dfw_take_download_reveal(_handle));
+        if (json.Length == 0) return null;
+        try { return JsonSerializer.Deserialize<string[]>(json); }
+        catch (JsonException) { return null; }
+    }
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_set_clipboard_direction(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string peer, int sending, int receiving);
+
+    public void SetClipboardDirection(string peer, bool sending, bool receiving)
+    {
+        if (_handle != IntPtr.Zero && !string.IsNullOrEmpty(peer))
+            dfw_set_clipboard_direction(_handle, peer, sending ? 1 : 0, receiving ? 1 : 0);
+    }
+
     public void SetClipboardFilesEnabled(string peer, bool enabled)
     {
         if (_handle != IntPtr.Zero) dfw_set_clipboard_files_enabled(_handle, peer, enabled ? 1 : 0);
@@ -380,13 +514,13 @@ public sealed class NativeBridge : IDisposable
     public void AcceptFileToDownloads(string offerId)
     {
         if (_handle == IntPtr.Zero || string.IsNullOrEmpty(offerId)) return;
-        var current = GetState().Transfer;
-        if (current.Phase == "offered" && current.OfferId == offerId) dfw_accept_file_to_downloads(_handle);
+        dfw_respond_to_file_offer(_handle, offerId, 1);
     }
 
-    public void DeclineFile()
+    public void DeclineFile(string offerId)
     {
-        if (_handle != IntPtr.Zero) dfw_decline_file(_handle);
+        if (_handle == IntPtr.Zero || string.IsNullOrEmpty(offerId)) return;
+        dfw_respond_to_file_offer(_handle, offerId, 0);
     }
 
     public void CopyHistoryItem(string itemId)
@@ -589,6 +723,24 @@ public sealed class NativeBridge : IDisposable
     private static extern void dfw_disconnect_peer(IntPtr handle, IntPtr deviceKeyUtf8);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_set_share_trend(IntPtr handle, IntPtr key, int enabled);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_set_playback_volume(IntPtr handle, IntPtr key, int volume);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_set_system_audio(IntPtr handle, IntPtr key, int mode);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_set_screen_link(IntPtr handle, IntPtr key, int enabled);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_request_screen_action(IntPtr handle, IntPtr key, int requestLock);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_screen_session_changed(IntPtr handle, int locked);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_forget_peer(IntPtr handle, IntPtr deviceKeyUtf8);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
@@ -605,6 +757,18 @@ public sealed class NativeBridge : IDisposable
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_toggle_control_mac(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_set_local_input_sharing(IntPtr handle, int keyboard, int enabled);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_set_group_pause_enabled(IntPtr handle, int enabled);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_resume_input_locally(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_set_free_handoff(IntPtr handle, int enabled);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_enable_local_controller(IntPtr handle);
@@ -632,6 +796,21 @@ public sealed class NativeBridge : IDisposable
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_move_peer_layout(IntPtr handle, double dx, double dy);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dfw_preview_scale_layout(IntPtr handle, int local, double scale, int corner);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_scale_layout(IntPtr handle, int local, double scale, int corner, ulong revision);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_project_layout(IntPtr handle, int kind, int local, double x, double y, int corner, ulong revision);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern ulong dfw_layout_projection_revision(IntPtr handle);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dfw_layout_projection_json(IntPtr handle);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_request_wallpapers(IntPtr handle);
@@ -664,10 +843,7 @@ public sealed class NativeBridge : IDisposable
     private static extern void dfw_send_file(IntPtr handle, IntPtr sourcePathUtf8);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    private static extern void dfw_accept_file_to_downloads(IntPtr handle);
-
-    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-    private static extern void dfw_decline_file(IntPtr handle);
+    private static extern void dfw_respond_to_file_offer(IntPtr handle, [MarshalAs(UnmanagedType.LPUTF8Str)] string offerId, int accept);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_copy_history_item(IntPtr handle, IntPtr itemId);

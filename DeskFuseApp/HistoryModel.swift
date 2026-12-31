@@ -113,6 +113,7 @@ final class AppRuntime: ObservableObject {
     private var automationWarnings: [String] = []
     private(set) var manualWorkflowRunActive = false
     let fileShelf = FileShelfController()
+    private let finderMenu = FinderMenuController()
     lazy var lanWeb = LanWebSharingModel(runtime: self)
     lazy var aiIntegration = AIIntegrationModel(runtime: self)
     // Creating the model also creates a persistent key in the active directory.
@@ -220,6 +221,7 @@ final class AppRuntime: ObservableObject {
                 if !stopping { monitorOwnership(); startHistoryMaintenance(); scheduleAutomaticOCR() }
                 if !stopping, !ephemeral {
                     if loaded.fileShelfAvailable { fileShelf.start(runtime: self) }
+                    finderMenu.start(runtime: self)
                     devicesModel().mouseProfilesModel.setFeatureAllowsMapping(loaded.isFeatureEnabled(.mouse))
                     await devicesModel().start()
                 }
@@ -440,6 +442,9 @@ final class AppRuntime: ObservableObject {
     }
 
     private func applyFeatureTransitions(from previous: NativePreferences, to current: NativePreferences) {
+        if previous.newPairingPaused != current.newPairingPaused {
+            devices?.newPairingPreferenceChanged()
+        }
         if previous.automaticHistory != current.automaticHistory {
             DFLog.info("settings", "automatic history=\(current.automaticHistory)")
         }
@@ -458,8 +463,10 @@ final class AppRuntime: ObservableObject {
             scheduleAutomaticOCR()
         }
         if previous.isFeatureEnabled(.clipboard) != current.isFeatureEnabled(.clipboard)
-            || previous.clipboardPausedPeers != current.clipboardPausedPeers {
-            for session in devices?.sessions ?? [] where previous.allowsClipboardSync(for: session.id) != current.allowsClipboardSync(for: session.id) {
+            || previous.clipboardPausedPeers != current.clipboardPausedPeers
+            || previous.clipboardDirections != current.clipboardDirections {
+            for session in devices?.sessions ?? [] where previous.allowsClipboardSync(for: session.id) != current.allowsClipboardSync(for: session.id)
+                || previous.clipboardDirection(for: session.id) != current.clipboardDirection(for: session.id) {
                 session.refreshClipboardSyncPreference()
             }
             devices?.clipboardSyncStateChanged()
@@ -472,6 +479,9 @@ final class AppRuntime: ObservableObject {
             lanWeb.setEnabled(false, persist: false)
         } else if !previous.isFeatureEnabled(.files), current.isFeatureEnabled(.files), !ephemeral {
             lanWeb.restoreIfEnabled(current.lanWebEnabled)
+        }
+        if previous.isFeatureEnabled(.input) != current.isFeatureEnabled(.input) {
+            devices?.refreshPointerTrail()
         }
         if previous.isFeatureEnabled(.input), !current.isFeatureEnabled(.input) {
             devices?.setScreenCrossing(false)
@@ -1167,6 +1177,7 @@ final class AppRuntime: ObservableObject {
     }
     func close() async throws {
         stopping = true
+        finderMenu.stop()
         fileShelf.stop()
         // Restore hardware mouse button diversion first so an update timeout or
         // slow network/OCR teardown never leaves physical buttons diverted.
@@ -1218,6 +1229,7 @@ final class AppRuntime: ObservableObject {
         } catch {
             stopping = false
             remoteClipboardPaste.resumeAfterCancelledQuit()
+            if !ephemeral, isReady { finderMenu.start(runtime: self) }
             // Device resources have already closed. A cancelled quit may open
             // a fresh Devices model instead of reusing its terminal owner.
             devices = nil

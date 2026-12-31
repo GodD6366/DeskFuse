@@ -19,6 +19,8 @@ public enum NativeDiagnosticBundle {
         case export
         /// Manual export restricted to the selected window, without raw files or crash reports.
         case interval
+        /// Manual export containing only structured cross-screen drag records.
+        case fileDrag
     }
 
     public struct Request: Sendable {
@@ -86,9 +88,19 @@ public enum NativeDiagnosticBundle {
 
         let cutoff = now.addingTimeInterval(-DiagnosticLogLimits().retention)
         let since = max(cutoff, now.addingTimeInterval(-request.recentWindow))
-        let limited = request.kind == .interval
+        let limited = request.kind == .interval || request.kind == .fileDrag
         let recent = DiagnosticLogReader.entries(in: logDirectory, since: since, through: limited ? now : nil,
                                                  maxBytes: limited ? .max : request.maxRecentLogBytes)
+        // Keep this branch separate from the general diagnostic archive. No
+        // device summary, raw files, crash reports or unrelated events are copied.
+        if request.kind == .fileDrag {
+            let records = recent.entries.compactMap(DFLog.fileDragRecord)
+            let heading = "# DeskFuse 跨屏文件拖动（\(stamp(since)) 至 \(stamp(now))）\n" +
+                "# drag 为两端共享的拖动编号，attempt 为本次触边尝试，lease 为键鼠会话编号。权限和设备状态以导出时为准。\n"
+            let body = records.isEmpty ? "（该时间段内没有专项日志）" : records.joined(separator: "\n")
+            try Data((heading + body + "\n").utf8).write(to: staging.appendingPathComponent("file-drag.txt"))
+            return try archiveBundle(staging, at: destination, count: records.count, crashes: [])
+        }
         let minutes = Int(request.recentWindow / 60)
         let title = limited ? "诊断日志" : "最近 \(minutes) 分钟日志"
         var recentText = "# DeskFuse \(title)（\(Self.stamp(since)) 至 \(Self.stamp(now))）\n"
@@ -97,7 +109,7 @@ public enum NativeDiagnosticBundle {
             : DiagnosticLogReader.render(recent.entries, truncatedCount: recent.truncatedCount)
         try Data(recentText.utf8).write(to: staging.appendingPathComponent(recentLogsFileName))
 
-        let categories: Set<String> = ["peer", "devices", "network", "transport", "input"]
+        let categories: Set<String> = ["peer", "devices", "network", "transport", "input", "filedrag"]
         var events = limited ? recent.entries.filter { categories.contains($0.category) } : []
         if request.kind == .export {
             let raw = staging.appendingPathComponent("logs", isDirectory: true)
@@ -143,6 +155,11 @@ public enum NativeDiagnosticBundle {
         """
         try Data(summary.utf8).write(to: staging.appendingPathComponent(summaryFileName))
 
+        return try archiveBundle(staging, at: destination, count: recent.entries.count, crashes: crashes)
+    }
+
+    private static func archiveBundle(_ staging: URL, at destination: URL, count: Int, crashes: [URL]) throws -> Result {
+        let fileManager = FileManager.default
         try fileManager.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
         let archive = destination.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).zip")
         defer { try? fileManager.removeItem(at: archive) }
@@ -152,7 +169,7 @@ public enum NativeDiagnosticBundle {
         } else {
             try fileManager.moveItem(at: archive, to: destination)
         }
-        return Result(archive: destination, recentEntryCount: recent.entries.count,
+        return Result(archive: destination, recentEntryCount: count,
                       crashReports: crashes.map(\.lastPathComponent))
     }
 
