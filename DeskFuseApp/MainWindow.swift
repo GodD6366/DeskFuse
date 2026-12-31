@@ -550,10 +550,7 @@ struct MainShellView: View {
                                   openWorkflows: { state.page = .workflows })
             case .ai:
                 if let model = runtime.readyAIIntegration {
-                    AIIntegrationPageView(runtime: runtime, model: model) {
-                        state.page = .clipboard
-                        state.history.enterSelectionMode()
-                    }
+                    AIIntegrationPageView(runtime: runtime, model: model)
                 } else if let error = runtime.startupError {
                     DFEmptyState(icon: .alert, title: "本机数据未能打开", message: error,
                                  actionTitle: "重试", action: { runtime.start() },
