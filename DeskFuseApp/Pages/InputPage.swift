@@ -101,9 +101,9 @@ struct InputPageView: View {
             .disabled(!model.canChangeLocalInput)
             if model.showsInputLayout {
                 Divider()
-                Button("撤销屏幕移动") { Task { await model.restoreLayoutMove(redo: false) } }
+                Button("撤销屏幕调整") { Task { await model.restoreLayoutMove(redo: false) } }
                     .disabled(!model.hasLayoutHistory || model.layoutUndo.isEmpty)
-                Button("重做屏幕移动") { Task { await model.restoreLayoutMove(redo: true) } }
+                Button("重做屏幕调整") { Task { await model.restoreLayoutMove(redo: true) } }
                     .disabled(!model.hasLayoutHistory || model.layoutRedo.isEmpty)
             }
             if model.showsInputLayout, model.sharesLocalKeyboard, !model.sharesLocalMouse {
@@ -747,6 +747,12 @@ struct ScreenCanvasView: View {
         }
     }
 
+    private var hasVisiblePeer: Bool {
+        guard let layout = model.routingLayout else { return false }
+        let unavailable = model.unavailableLayoutDisplays(layout)
+        return layout.remoteDisplays.contains { !unavailable.contains($0.key) }
+    }
+
     private var screenCount: Int {
         if let layout = model.routingLayout {
             let unavailable = model.unavailableLayoutDisplays(layout)
@@ -769,7 +775,7 @@ struct ScreenCanvasView: View {
                         canvasOverlayHeader
                             .allowsHitTesting(false)
                         Spacer(minLength: 0)
-                        if session == nil || pendingScreen != nil {
+                        if !hasVisiblePeer && (session == nil || pendingScreen != nil) {
                             HStack {
                                 awaitingPeerBanner
                                     .frame(maxWidth: DFMetrics.mainColumnMinWidth, alignment: .leading)
@@ -781,6 +787,11 @@ struct ScreenCanvasView: View {
                 }
             }
             .frame(height: canvasHeight)
+            if hasVisiblePeer, pendingScreen != nil {
+                awaitingPeerBanner
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding([.horizontal, .bottom], DFSpace.m)
+            }
             DFGlassDivider()
             canvasFooter(session)
         }
@@ -841,7 +852,7 @@ struct ScreenCanvasView: View {
         HStack(spacing: DFSpace.m) {
             statusPill
             Spacer(minLength: DFSpace.s)
-            Text("pt 为 macOS 逻辑尺寸")
+            Text(hasVisiblePeer && model.canMoveInputScreens ? "点选屏幕，拖动四角缩放 · 亮线处可跨屏" : "pt 为屏幕逻辑尺寸")
                 .font(DFType.caption)
                 .dfSecondaryText()
                 .padding(.horizontal, DFSpace.m)
@@ -989,6 +1000,7 @@ private struct CanvasScreen: Identifiable {
     let offline: Bool
     let image: NSImage?
     let tint: Color
+    var nativeSize: CGSize? = nil
 }
 
 private struct CanvasViewport {
@@ -999,8 +1011,8 @@ private struct CanvasViewport {
         CGRect(
             x: frame.minX * scale + offset.width + delta.width,
             y: frame.minY * scale + offset.height + delta.height,
-            width: max(48, frame.width * scale),
-            height: max(34, frame.height * scale)
+            width: frame.width * scale,
+            height: frame.height * scale
         )
     }
 }
@@ -1015,6 +1027,17 @@ private struct ActiveDrag {
     var snap: ScreenLayoutSnapResult
 }
 
+private struct ActiveResize {
+    let device: String
+    let scene: InputSceneKey
+    let original: ScreenLayout
+    let unavailable: Set<ScreenLayoutDisplayKey>
+    let size: CGSize
+    let initialScale: Double
+    var preview: ScreenLayout? = nil
+    var scale: Double
+}
+
 private struct ScreenCanvasSurface: View {
     private static let coordinateSpaceName = "ScreenCanvasSurface"
     @ObservedObject var model: DevicesModel
@@ -1023,21 +1046,39 @@ private struct ScreenCanvasSurface: View {
     @Environment(\.colorScheme) private var scheme
     @State private var activeDrag: ActiveDrag?
     @State private var hoveredDisplayID: String?
+    @State private var selectedDevice: String?
+    @State private var resize: ActiveResize?
+    @GestureState private var resizing = false
+    @FocusState private var canvasFocused: Bool
 
     var body: some View {
-        let screens = activeDrag?.frozenScreens ?? currentScreens()
+        let screens = activeDrag?.frozenScreens ?? currentScreens(preview: resizePreview)
         let viewport = activeDrag?.frozenViewport ?? viewport(for: screens)
         let deviceCount = Set(screens.map(\.deviceFingerprint)).count
         let canDrag = model.canMoveInputScreens && deviceCount > 1 && model.routingLayout != nil
 
         ZStack(alignment: .top) {
             DFDotGrid()
-
-            // Highlight active cross-device seams when controlling or hovering.
-            seamHighlights(screens: screens, viewport: viewport)
+                .contentShape(Rectangle())
+                .onTapGesture { selectedDevice = nil }
 
             ForEach(screens) { screen in
                 screenTile(screen, viewport: viewport, canDrag: canDrag)
+            }
+            seamHighlights(viewport: viewport)
+                .zIndex(12)
+            if canDrag, activeDrag == nil, let selectedDevice,
+               let layout = model.routingLayout,
+               let display = layout.displays(of: selectedDevice).first,
+               screens.contains(where: { $0.deviceFingerprint == selectedDevice }) {
+                let group = screens.filter { $0.deviceFingerprint == selectedDevice }
+                let bounds = viewport.rect(for: unionRect(group.map(\.frame)))
+                resizeHandles(display: display, bounds: bounds, layout: layout)
+                    .zIndex(15)
+                scaleControls(display: display, layout: layout)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .padding(DFSpace.s)
+                    .zIndex(16)
             }
 
             if let drag = activeDrag {
@@ -1047,6 +1088,27 @@ private struct ScreenCanvasSurface: View {
             }
         }
         .coordinateSpace(name: Self.coordinateSpaceName)
+        .focusable(canDrag)
+        .focused($canvasFocused)
+        .focusEffectDisabled()
+        .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow], phases: .down) { key in
+            guard canvasFocused, canDrag, resize == nil, activeDrag == nil,
+                  key.modifiers.contains(.command), !key.modifiers.contains(.option),
+                  !key.modifiers.contains(.control), let selectedDevice, let layout = model.routingLayout,
+                  let display = layout.displays(of: selectedDevice).first else { return .ignored }
+            let delta = key.modifiers.contains(.shift) ? 0.01 : 0.10
+            let increase = key.key == .rightArrow || key.key == .upArrow
+            applyScale(display.layoutScale + (increase ? delta : -delta), device: selectedDevice, layout: layout)
+            return .handled
+        }
+        .onChange(of: screens.map(\.id), initial: true) { _, _ in
+            if !screens.contains(where: { $0.deviceFingerprint == selectedDevice }) {
+                selectedDevice = screens.first(where: { !$0.local })?.deviceFingerprint
+            }
+        }
+        .onChange(of: resizing) { _, active in
+            if !active { resize = nil }
+        }
         .overlay(alignment: .bottomTrailing) {
             if !wallpapers.captureAllowed {
                 Button("显示真实壁纸") {
@@ -1078,6 +1140,13 @@ private struct ScreenCanvasSurface: View {
         }
     }
 
+    // Keep the original gesture snapshot until release, even if a peer edit
+    // replaces the layout. Never restart from a new scene with old drag deltas.
+    private var resizePreview: ScreenLayout? {
+        guard let resize, resize.scene == model.currentInputSceneKey, resize.original == model.routingLayout else { return nil }
+        return resize.preview
+    }
+
     private var wallpaperRequestKey: String {
         model.sessions
             .filter(\.mainActive)
@@ -1097,8 +1166,8 @@ private struct ScreenCanvasSurface: View {
         await wallpapers.refresh()
     }
 
-    private func currentScreens() -> [CanvasScreen] {
-        if let layout = model.routingLayout {
+    private func currentScreens(preview: ScreenLayout? = nil) -> [CanvasScreen] {
+        if let layout = preview ?? model.routingLayout {
             let names = model.screenLayoutDeviceNames()
             let unavailable = model.unavailableLayoutDisplays(layout)
             let visibleDisplays = layout.displays.filter { !unavailable.contains($0.key) }
@@ -1133,7 +1202,8 @@ private struct ScreenCanvasSurface: View {
                         local: display.isLocal,
                         offline: false,
                         image: remoteImage,
-                        tint: display.isLocal ? DFPalette.accent : Self.identityColor(for: fingerprint)
+                        tint: display.isLocal ? DFPalette.accent : Self.identityColor(for: fingerprint),
+                        nativeSize: CGSize(width: display.nativeBounds.width, height: display.nativeBounds.height)
                     )
                 }
             }
@@ -1236,7 +1306,7 @@ private struct ScreenCanvasSurface: View {
     private func viewport(for screens: [CanvasScreen]) -> CanvasViewport {
         let bounds = unionRect(screens.map(\.frame))
         let topInset: CGFloat = 58
-        let bottomInset: CGFloat = model.primaryScreenSession == nil ? 64 : 28
+        let bottomInset: CGFloat = model.primaryScreenSession == nil ? 64 : 54
         let sideInset: CGFloat = 38
 
         let availW = max(120, size.width - sideInset * 2)
@@ -1245,7 +1315,7 @@ private struct ScreenCanvasSurface: View {
         let rawScale = min(availW / max(1, bounds.width), availH / max(1, bounds.height))
         // Keep a single display from blowing up edge-to-edge while preserving exact proportions.
         let maxSingleScale: CGFloat = screens.count == 1 ? 0.24 : 0.42
-        let scale = max(0.02, min(rawScale, maxSingleScale))
+        let scale = min(rawScale, maxSingleScale)
 
         let renderedW = bounds.width * scale
         let renderedH = bounds.height * scale
@@ -1267,6 +1337,8 @@ private struct ScreenCanvasSurface: View {
         let peerSession = model.sessions.first { $0.peer.deviceID.fingerprint == screen.deviceFingerprint }
         let controlling = !screen.local && peerSession != nil && model.controlSession === peerSession
         let hovered = hoveredDisplayID == screen.id
+        let selected = canDrag && selectedDevice == screen.deviceFingerprint
+        let native = screen.nativeSize ?? screen.frame.size
         let dimmed = (model.controlSession != nil && !controlling && screen.local) || screen.offline
         let displayTitle = screen.showDisplayName ? "\(screen.deviceLabel) · \(screen.displayName)" : screen.deviceLabel
         let tileShape = RoundedRectangle(cornerRadius: DFRadius.control, style: .continuous)
@@ -1296,7 +1368,7 @@ private struct ScreenCanvasSurface: View {
 
             // Bottom-left frosted pill matching the shipping DeskFuse layout card.
             HStack(spacing: 6) {
-                DFIcon(screen.local && !screen.showDisplayName ? .laptop : (screen.frame.width > 1800 ? .monitor : .laptop),
+                DFIcon(screen.local && !screen.showDisplayName ? .laptop : (native.width > 1800 ? .monitor : .laptop),
                        size: 11, lineWidth: 1.7)
                     .opacity(0.88)
                 Circle()
@@ -1306,7 +1378,7 @@ private struct ScreenCanvasSurface: View {
                     Text(displayTitle)
                         .font(DFType.caption.weight(.semibold))
                         .lineLimit(1)
-                    Text("\(String(Int(screen.frame.width.rounded()))) × \(String(Int(screen.frame.height.rounded()))) pt")
+                    Text("\(String(Int(native.width.rounded()))) × \(String(Int(native.height.rounded()))) pt")
                         .font(DFType.tiny.monospacedDigit())
                         .opacity(0.82)
                 }
@@ -1317,6 +1389,7 @@ private struct ScreenCanvasSurface: View {
             .background(.black.opacity(0.56), in: Capsule())
             .overlay { Capsule().strokeBorder(Color.white.opacity(0.22), lineWidth: DFMetrics.hairline) }
             .padding(7)
+            .opacity(rect.width >= 132 && rect.height >= 56 ? 1 : 0)
         }
         .frame(width: rect.width, height: rect.height)
         .clipShape(tileShape)
@@ -1328,10 +1401,10 @@ private struct ScreenCanvasSurface: View {
             } else {
                 tileShape
                     .strokeBorder(
-                        isDraggingDevice || controlling
+                        isDraggingDevice || controlling || selected
                             ? DFPalette.glassSelectionBorder(scheme)
                             : Color.white.opacity(hovered ? 0.56 : 0.34),
-                        lineWidth: (isDraggingDevice || controlling) ? 2 : 1
+                        lineWidth: (isDraggingDevice || controlling || selected) ? 2 : 1
                     )
             }
         }
@@ -1378,6 +1451,12 @@ private struct ScreenCanvasSurface: View {
         .onHover { over in
             hoveredDisplayID = over ? screen.id : (hoveredDisplayID == screen.id ? nil : hoveredDisplayID)
         }
+        .onTapGesture {
+            if canDrag {
+                selectedDevice = screen.deviceFingerprint
+                canvasFocused = true
+            }
+        }
         .highPriorityGesture(
             dragGesture(for: screen, viewport: viewport),
             including: canDrag ? .all : .none
@@ -1393,9 +1472,106 @@ private struct ScreenCanvasSurface: View {
         .zIndex(isDraggingDevice ? 10 : (hovered ? 2 : 1))
     }
 
+    private func applyScale(_ scale: Double, device: String, layout: ScreenLayout,
+                            handle: ScreenLayoutResizeHandle = .center) {
+        let scene = model.currentInputSceneKey
+        let limits = ScreenLayout.editableScales
+        let value = min(limits.upperBound, max(limits.lowerBound, scale))
+        Task {
+            guard model.currentInputSceneKey == scene, model.routingLayout == layout else { return }
+            await model.resizeDeviceInScreenLayout(device, scale: value, handle: handle)
+        }
+    }
+
+    private func scaleControls(display: ScreenLayoutDisplay, layout: ScreenLayout) -> some View {
+        let scale = resize?.scale ?? display.layoutScale
+        let percent = Int((scale * 100).rounded())
+        return HStack(spacing: DFSpace.s) {
+            Text(resize != nil && resizePreview == nil ? "无法缩放" : (display.isLocal ? "本机布局" : "对端布局"))
+                .font(DFType.caption.weight(.medium))
+            Menu {
+                ForEach([50, 75, 100, 125, 150, 200], id: \.self) { value in
+                    Button("\(value)%") {
+                        applyScale(Double(value) / 100, device: display.deviceFingerprint, layout: layout)
+                    }
+                }
+            } label: {
+                HStack(spacing: DFSpace.xs) {
+                    Text("\(percent)%").monospacedDigit()
+                    DFIcon(.chevronDown, size: 12)
+                }
+            }
+            .menuStyle(.button)
+            .menuIndicator(.hidden)
+            .buttonStyle(.dfGlassSecondary(compact: true))
+            .accessibilityLabel("屏幕布局比例 \(percent)%")
+            Button("还原") { applyScale(1, device: display.deviceFingerprint, layout: layout) }
+                .buttonStyle(.dfGlassSecondary(compact: true))
+                .disabled(percent == 100)
+        }
+        .disabled(resize != nil)
+        .fixedSize()
+        .padding(.leading, DFSpace.s)
+    }
+
+    private func resizeHandles(display: ScreenLayoutDisplay, bounds: CGRect, layout: ScreenLayout) -> some View {
+        ForEach(ScreenLayoutResizeHandle.allCases.filter { $0 != .center }, id: \.self) { handle in
+            let left = handle == .topLeft || handle == .bottomLeft
+            let top = handle == .topLeft || handle == .topRight
+            Circle()
+                .fill(DFPalette.accent)
+                .overlay { Circle().strokeBorder(.white, lineWidth: 2) }
+                .frame(width: 11, height: 11)
+                .shadow(color: .black.opacity(0.22), radius: 2, y: 1)
+                .frame(width: 26, height: 26)
+                .contentShape(Rectangle())
+                .gesture(resizeGesture(display: display, bounds: bounds, handle: handle, layout: layout))
+                .position(x: bounds.midX + (left ? -1 : 1) * max(15, bounds.width / 2),
+                          y: bounds.midY + (top ? -1 : 1) * max(15, bounds.height / 2))
+        }
+    }
+
+    private func resizeGesture(display: ScreenLayoutDisplay, bounds: CGRect,
+                               handle: ScreenLayoutResizeHandle, layout: ScreenLayout) -> some Gesture {
+        DragGesture(minimumDistance: 2, coordinateSpace: .named(Self.coordinateSpaceName))
+            .updating($resizing) { _, active, _ in active = true }
+            .onChanged { value in
+                guard activeDrag == nil else { return }
+                canvasFocused = true
+                var edit = resize ?? ActiveResize(
+                    device: display.deviceFingerprint, scene: model.currentInputSceneKey,
+                    original: layout, unavailable: model.unavailableLayoutDisplays(layout),
+                    size: bounds.size, initialScale: display.layoutScale, scale: display.layoutScale
+                )
+                guard edit.scene == model.currentInputSceneKey, edit.original == model.routingLayout else { return }
+                // Project onto the original diagonal. Auto-fitting the preview must
+                // never change the gesture's scale or amplify the following sample.
+                let w = Double(edit.size.width)
+                let h = Double(edit.size.height)
+                let dx = Double(value.translation.width) * (handle == .topLeft || handle == .bottomLeft ? -1 : 1)
+                let dy = Double(value.translation.height) * (handle == .topLeft || handle == .topRight ? -1 : 1)
+                let factor = 1 + (dx * w + dy * h) / max(1, w * w + h * h)
+                let limits = ScreenLayout.editableScales
+                let proposed = (edit.initialScale * factor * 100).rounded() / 100
+                edit.scale = min(limits.upperBound, max(limits.lowerBound, proposed))
+                edit.preview = try? edit.original.resizingDevice(edit.device, scale: edit.scale,
+                                                                handle: handle, ignoring: edit.unavailable)
+                resize = edit
+            }
+            .onEnded { _ in
+                defer { resize = nil }
+                guard let edit = resize, model.currentInputSceneKey == edit.scene,
+                      model.routingLayout == edit.original,
+                      model.unavailableLayoutDisplays(edit.original) == edit.unavailable else { return }
+                applyScale(edit.scale, device: edit.device, layout: edit.original, handle: handle)
+            }
+    }
+
     private func dragGesture(for screen: CanvasScreen, viewport: CanvasViewport) -> some Gesture {
         DragGesture(minimumDistance: 6, coordinateSpace: .named(Self.coordinateSpaceName))
             .onChanged { value in
+                selectedDevice = screen.deviceFingerprint
+                canvasFocused = true
                 let baseDrag: ActiveDrag
                 if let existing = activeDrag, existing.deviceFingerprint == screen.deviceFingerprint {
                     baseDrag = existing
@@ -1455,8 +1631,8 @@ private struct ScreenCanvasSurface: View {
     }
 
     @ViewBuilder
-    private func seamHighlights(screens: [CanvasScreen], viewport: CanvasViewport) -> some View {
-        if let layout = activeDrag?.frozenLayout ?? model.routingLayout, activeDrag == nil {
+    private func seamHighlights(viewport: CanvasViewport) -> some View {
+        if let layout = resizePreview ?? model.routingLayout, activeDrag == nil {
             let unavailable = model.unavailableLayoutDisplays(layout)
             Canvas { context, _ in
                 for seam in layout.allSeams() {
@@ -1464,39 +1640,21 @@ private struct ScreenCanvasSurface: View {
                           !unavailable.contains(seam.target),
                           seam.source.deviceFingerprint < seam.target.deviceFingerprint,
                           let source = layout.display(seam.source) else { continue }
-                    let active = model.inputControlling
-                    let color = DFPalette.accent.opacity(active ? 0.85 : 0.28)
-                    let width: CGFloat = active ? 2.5 : 1.5
+                    let active = model.inputControlling || seam.source.deviceFingerprint == selectedDevice ||
+                        seam.target.deviceFingerprint == selectedDevice
+                    let color = DFPalette.accent.opacity(active ? 1 : 0.55)
+                    let width: CGFloat = active ? 4 : 2
                     var path = Path()
-                    switch seam.sourceEdge {
-                    case .right:
-                        let x = CGFloat(source.frame.maxX) * viewport.scale + viewport.offset.width
-                        let lower = CGFloat(seam.overlap.lower) * viewport.scale + viewport.offset.height
-                        let upper = CGFloat(seam.overlap.upper) * viewport.scale + viewport.offset.height
-                        let cornerInset = min(DFRadius.control, max(0, (upper - lower) * 0.25))
-                        path.move(to: CGPoint(x: x, y: lower + cornerInset))
-                        path.addLine(to: CGPoint(x: x, y: upper - cornerInset))
-                    case .left:
-                        let x = CGFloat(source.frame.minX) * viewport.scale + viewport.offset.width
-                        let lower = CGFloat(seam.overlap.lower) * viewport.scale + viewport.offset.height
-                        let upper = CGFloat(seam.overlap.upper) * viewport.scale + viewport.offset.height
-                        let cornerInset = min(DFRadius.control, max(0, (upper - lower) * 0.25))
-                        path.move(to: CGPoint(x: x, y: lower + cornerInset))
-                        path.addLine(to: CGPoint(x: x, y: upper - cornerInset))
-                    case .below:
-                        let y = CGFloat(source.frame.maxY) * viewport.scale + viewport.offset.height
-                        let lower = CGFloat(seam.overlap.lower) * viewport.scale + viewport.offset.width
-                        let upper = CGFloat(seam.overlap.upper) * viewport.scale + viewport.offset.width
-                        let cornerInset = min(DFRadius.control, max(0, (upper - lower) * 0.25))
-                        path.move(to: CGPoint(x: lower + cornerInset, y: y))
-                        path.addLine(to: CGPoint(x: upper - cornerInset, y: y))
-                    case .above:
-                        let y = CGFloat(source.frame.minY) * viewport.scale + viewport.offset.height
-                        let lower = CGFloat(seam.overlap.lower) * viewport.scale + viewport.offset.width
-                        let upper = CGFloat(seam.overlap.upper) * viewport.scale + viewport.offset.width
-                        let cornerInset = min(DFRadius.control, max(0, (upper - lower) * 0.25))
-                        path.move(to: CGPoint(x: lower + cornerInset, y: y))
-                        path.addLine(to: CGPoint(x: upper - cornerInset, y: y))
+                    let frame = viewport.rect(for: CGRect(x: source.frame.x, y: source.frame.y,
+                                                         width: source.frame.width, height: source.frame.height))
+                    if seam.sourceEdge.isVertical {
+                        let x = seam.sourceEdge == .right ? frame.maxX : frame.minX
+                        path.move(to: CGPoint(x: x, y: CGFloat(seam.overlap.lower) * viewport.scale + viewport.offset.height))
+                        path.addLine(to: CGPoint(x: x, y: CGFloat(seam.overlap.upper) * viewport.scale + viewport.offset.height))
+                    } else {
+                        let y = seam.sourceEdge == .below ? frame.maxY : frame.minY
+                        path.move(to: CGPoint(x: CGFloat(seam.overlap.lower) * viewport.scale + viewport.offset.width, y: y))
+                        path.addLine(to: CGPoint(x: CGFloat(seam.overlap.upper) * viewport.scale + viewport.offset.width, y: y))
                     }
                     context.stroke(path, with: .color(color),
                                    style: StrokeStyle(lineWidth: width, lineCap: .round))

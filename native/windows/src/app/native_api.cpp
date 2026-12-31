@@ -760,6 +760,24 @@ DFW_API void dfw_move_peer_layout(DfwHandle* handle, double dx, double dy) {
     });
 }
 
+DFW_API char* dfw_preview_scale_layout(DfwHandle* handle, int is_local, double scale, int corner) {
+    if (!handle || !handle->engine) return dupString("{}");
+    try {
+        return dupString(handle->engine->previewScaleLayout({is_local != 0, scale, corner}).dump());
+    } catch (...) {
+        return dupString("{}");
+    }
+}
+
+DFW_API void dfw_scale_layout(DfwHandle* handle, int is_local, double scale, int corner, std::uint64_t revision) {
+    if (!handle || !handle->engine) return;
+    handle->engine->post(EngineCommand{
+        .kind = EngineCommand::Kind::scaleLayout,
+        .layoutScale = {is_local != 0, scale, corner},
+        .layoutRevision = revision,
+    });
+}
+
 DFW_API void dfw_request_wallpapers(DfwHandle* handle) {
     if (!handle || !handle->engine) return;
     handle->engine->post(EngineCommand{.kind = EngineCommand::Kind::requestWallpapers});

@@ -686,6 +686,13 @@ SnapResult Engine::previewMovePeer(double dx, double dy,
     return screenLayout_.previewMovePeer(dx, dy, snapDistance);
 }
 
+Json Engine::previewScaleLayout(const LayoutScaleEdit& edit) const {
+    std::lock_guard lock(layoutMutex_);
+    const auto preview = screenLayout_.scaled(edit);
+    if (!preview) return Json::Object{};
+    return preview->toJson({}, {}, true, {});
+}
+
 std::string Engine::historyJson() const {
     Json snapshot;
     {
@@ -1283,15 +1290,31 @@ void Engine::handleCommand(const EngineCommand& command) {
             syncEdgeMonitor();
             appendLog(command.enabled ? "已将对端屏幕加入排布" : "已将对端屏幕移出排布", "INFO", "input");
             break;
+        case EngineCommand::Kind::scaleLayout:
         case EngineCommand::Kind::movePeerLayout: {
             if (!config_.trusted || !config_.peerIncludedInLayout || controllerCapturing_ ||
                 controllerRequesting_ || fileDragActive()) break;
             std::optional<std::pair<double, double>> updated;
             {
                 std::lock_guard lock(layoutMutex_);
-                const auto before = screenLayout_.peerOffset();
-                updated = screenLayout_.commitMovePeer(command.dx, command.dy);
-                if (updated == before) break;
+                if (command.kind == EngineCommand::Kind::scaleLayout) {
+                    // A peer or scene can change while the handle is held.
+                    if (command.layoutRevision != layoutRevision_ || config_.inputEmergencyPaused ||
+                        (lease_ && (!mainLink_ || !mainLink_->receiverAllowsLayout(*this)))) break;
+                    auto scaled = screenLayout_.scaled(command.layoutScale);
+                    if (!scaled) break;
+                    // A resize can keep the same peer offset. Compare sizes instead.
+                    const auto& before = screenLayout_.displays();
+                    const auto& after = scaled->displays();
+                    if (std::equal(before.begin(), before.end(), after.begin(), after.end(),
+                                   [](const auto& a, const auto& b) { return a.frame == b.frame; })) break;
+                    screenLayout_ = std::move(*scaled);
+                    updated = screenLayout_.peerOffset();
+                } else {
+                    const auto before = screenLayout_.peerOffset();
+                    updated = screenLayout_.commitMovePeer(command.dx, command.dy);
+                    if (updated == before) break;
+                }
             }
             if (updated) {
                 if (layoutHistoryPeer_ != config_.peer) layoutUndo_.clear();
@@ -6501,8 +6524,8 @@ void Engine::restoreLayoutOffset(bool redo) {
 }
 
 void Engine::saveLayoutEdit() {
-    // Only deliberate moves, undo and redo advance the shared version. The
-    // UI's layoutRevision_ also changes on display polling and role changes.
+    // Only deliberate edits, undo and redo advance the shared version. The
+    // UI's layoutRevision_ also changes on display and role changes.
     if (auto* peer = trustStore_.findTrustedMutable(config_.peer)) {
         peer->layout.revision = std::max(epochMs(), peer->layout.revision + 1);
         std::lock_guard lock(layoutMutex_);
@@ -6855,13 +6878,15 @@ void Engine::refreshLocalDisplays() {
         const bool changed = (validScale && localDisplayScale_ != scale) ||
             !std::is_permutation(localDisplays_.begin(), localDisplays_.end(), displays.begin(), displays.end(),
             [](const DisplayDescriptor& a, const DisplayDescriptor& b) {
-                return a.id == b.id && a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height &&
+                return a.id == b.id && a.name == b.name && a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height &&
                        a.scale == b.scale;
             });
+        // Polling an unchanged desktop must not invalidate a live resize gesture.
+        if (!changed) return;
         localDisplays_ = std::move(displays);
         if (validScale) localDisplayScale_ = scale;
         rebuildScreenLayout();
-        if (changed && mainActive_ && mainLink_ && (mainCapabilities_ & capInput)) announceTargets(*mainLink_);
+        if (mainActive_ && mainLink_ && (mainCapabilities_ & capInput)) announceTargets(*mainLink_);
     } catch (...) {
     }
 }

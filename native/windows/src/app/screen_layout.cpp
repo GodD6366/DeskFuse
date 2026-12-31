@@ -307,6 +307,24 @@ bool ScreenLayoutEngine::applyLayoutSync(const Bytes& payload, bool savedLocally
     }
     if (!validLayoutDisplays(incoming)) return false;
 
+    // After a DPI or monitor change, only a saved local document may provide
+    // scale hints. Keep the freshly arranged frames and all current identities.
+    const auto restoreScales = [&] {
+        if (!savedLocally) return false;
+        bool restored = false;
+        for (const auto& device : {local, peer}) {
+            const auto match = std::find_if(incoming.begin(), incoming.end(), [&](const auto& item) {
+                return item.deviceFingerprint == device && findDisplay(device, item.displayId);
+            });
+            if (match == incoming.end() || match->layoutScale() == 1.0) continue;
+            if (auto resized = scaled({device == local, match->layoutScale(), 4})) {
+                *this = std::move(*resized);
+                restored = true;
+            }
+        }
+        return restored;
+    };
+
     // Retarget by identity, never by list order. Preserve the native pixels
     // used by the Windows injector and reject stale topology atomically.
     auto next = *this;
@@ -316,12 +334,12 @@ bool ScreenLayoutEngine::applyLayoutSync(const Bytes& payload, bool savedLocally
         const auto found = std::find_if(next.displays_.begin(), next.displays_.end(), [&](const auto& display) {
             return display.isLocal == item.isLocal && display.displayId == item.displayId;
         });
-        if (found == next.displays_.end() || found->advertisedBounds != item.advertisedBounds) return false;
+        if (found == next.displays_.end() || found->advertisedBounds != item.advertisedBounds) return restoreScales();
         found->frame = item.frame;
         (item.isLocal ? localRects : peerRects).push_back(item.frame);
     }
     if (localRects.empty() || peerRects.empty() || localRects.size() + peerRects.size() != displays_.size())
-        return false;
+        return restoreScales();
     const auto origin = unionRects(localRects);
     const auto remote = unionRects(peerRects);
     // A common translation preserves seams and offsets, including offsets
@@ -488,6 +506,75 @@ std::optional<std::pair<double, double>> ScreenLayoutEngine::commitMovePeer(doub
     }
     recomputeSeams();
     return peerOffset_;
+}
+
+std::optional<ScreenLayoutEngine> ScreenLayoutEngine::scaled(const LayoutScaleEdit& edit) const {
+    if (!peerOffset_ || !std::isfinite(edit.scale) || edit.scale < 0.5 || edit.scale > 2.0 ||
+        edit.corner < 0 || edit.corner > 4) return std::nullopt;
+
+    // Use the same seam for all monitors on the selected computer. Its normal
+    // coordinate stays fixed, so growing a display never opens a gap at the join.
+    const LayoutSeam* joint = nullptr;
+    for (const auto& seam : seams_) {
+        if (!seam.crossDevice || seam.sourceDevice != (edit.local ? localFp_ : peerFp_)) continue;
+        if (!joint || seam.overlapHigh - seam.overlapLow > joint->overlapHigh - joint->overlapLow)
+            joint = &seam;
+    }
+    if (!joint) return std::nullopt;
+    const auto* source = findDisplay(joint->sourceDevice, joint->sourceDisplayId);
+    const auto* target = findDisplay(joint->targetDevice, joint->targetDisplayId);
+    if (!source || !target || !validLayoutRect(source->advertisedBounds, true)) return std::nullopt;
+    const double scale = std::round(edit.scale * 100.0) / 100.0;
+    const double factorX = scale * source->advertisedBounds.width / source->frame.width;
+    const double factorY = scale * source->advertisedBounds.height / source->frame.height;
+    if (std::abs(factorX - 1.0) < 1e-9 && std::abs(factorY - 1.0) < 1e-9) return *this;
+
+    const bool vertical = isVerticalEdge(joint->sourceEdge);
+    const auto& a = source->frame;
+    const auto& b = target->frame;
+    const double start = vertical ? a.minY() : a.minX();
+    const double end = vertical ? a.maxY() : a.maxX();
+    const double middle = (start + end) * 0.5;
+    // Equal screens match all three alignments. Prefer centring in that case.
+    double along = middle;
+    if (std::abs(middle - (vertical ? b.midY() : b.midX())) > kContactTolerance) {
+        if (std::abs(start - (vertical ? b.minY() : b.minX())) <= kContactTolerance) along = start;
+        else if (std::abs(end - (vertical ? b.maxY() : b.maxX())) <= kContactTolerance) along = end;
+        else if (edit.corner == 4) along = (joint->overlapLow + joint->overlapHigh) * 0.5;
+        else along = (vertical ? edit.corner < 2 : edit.corner % 2 == 0) ? joint->overlapHigh : joint->overlapLow;
+    }
+    const double anchorX = vertical ? joint->seamCoord : along;
+    const double anchorY = vertical ? along : joint->seamCoord;
+
+    // Scale the already arranged desktop. On mixed-DPI Windows the advertised
+    // origins may overlap, while nativeBounds must stay in physical pixels.
+    auto next = *this;
+    std::vector<LayoutRect> local, remote;
+    for (auto& display : next.displays_) {
+        auto& f = display.frame;
+        if (display.isLocal == edit.local) {
+            f.x = anchorX + (f.x - anchorX) * factorX;
+            f.y = anchorY + (f.y - anchorY) * factorY;
+            f.width = display.advertisedBounds.width * scale;
+            f.height = display.advertisedBounds.height * scale;
+        }
+        (display.isLocal ? local : remote).push_back(f);
+    }
+    const auto origin = unionRects(local);
+    const auto peer = unionRects(remote);
+    for (auto& display : next.displays_) {
+        display.frame.x -= origin.x;
+        display.frame.y -= origin.y;
+    }
+    next.peerOffset_ = std::make_pair(peer.x - origin.x, peer.y - origin.y);
+    if (!validLayoutDisplays(next.displays_)) return std::nullopt;
+    next.recomputeSeams();
+    if (std::none_of(next.seams_.begin(), next.seams_.end(), [&](const auto& seam) {
+            return seam.sourceDevice == joint->sourceDevice && seam.sourceDisplayId == joint->sourceDisplayId &&
+                   seam.targetDevice == joint->targetDevice && seam.targetDisplayId == joint->targetDisplayId &&
+                   seam.sourceEdge == joint->sourceEdge;
+        })) return std::nullopt;
+    return next;
 }
 
 void ScreenLayoutEngine::recomputeSeams() {
@@ -702,6 +789,7 @@ Json ScreenLayoutEngine::toJson(const std::string& localDeviceName, const std::s
         obj["y"] = Json(d.frame.y);
         obj["width"] = Json(d.frame.width);
         obj["height"] = Json(d.frame.height);
+        obj["scale"] = Json(d.layoutScale());
         obj["nativeWidth"] = Json(d.nativeBounds.width);
         obj["nativeHeight"] = Json(d.nativeBounds.height);
         dispArr.emplace_back(std::move(obj));

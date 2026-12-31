@@ -88,6 +88,9 @@ DFW_API void dfw_return_to_local(DfwHandle* handle);
 DFW_API void dfw_set_peer_in_layout(DfwHandle* handle, int included);
 DFW_API char* dfw_preview_move_peer_json(DfwHandle* handle, double dx, double dy, double snap_distance);
 DFW_API void dfw_move_peer_layout(DfwHandle* handle, double dx, double dy);
+// Geometry-only preview. Commit must name the layout revision shown when the gesture began.
+DFW_API char* dfw_preview_scale_layout(DfwHandle* handle, int is_local, double scale, int corner);
+DFW_API void dfw_scale_layout(DfwHandle* handle, int is_local, double scale, int corner, std::uint64_t revision);
 DFW_API void dfw_request_wallpapers(DfwHandle* handle);
 
 // Must be called on the Windows UI thread that owns owner_hwnd.

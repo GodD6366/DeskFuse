@@ -162,7 +162,6 @@ final class DevicesModel: ObservableObject {
     var layoutHistoryRevision: UInt64?
     var savingLayoutMove = false
     var activeLayoutDisplay: ScreenLayoutDisplayKey?
-    var layoutCaptureScale = InputAnchor(x: 1, y: 1)
     var layoutController: ScreenLayoutWindowController?
     var layoutLoad: Task<Void, Never>?
     var inputCapture: MacInputCapture?

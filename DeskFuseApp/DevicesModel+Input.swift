@@ -877,13 +877,25 @@ extension DevicesModel {
 
     func restoreLayoutMove(redo: Bool) async {
         guard hasLayoutHistory, let previous = redo ? layoutRedo.last : layoutUndo.last else { return }
-        await moveDeviceInScreenLayout(deviceFingerprint: previous.localDevice, dx: 0, dy: 0, restoring: previous, redo: redo)
+        await editScreenLayout(historyRedo: redo) { _ in previous }
     }
 
-    /// Directly repositions all displays of a device in 2D layout space, attaches flush to
-    /// the nearest non-overlapping edge, and persists the updated arbitrary layout.
-    func moveDeviceInScreenLayout(deviceFingerprint: String, dx: Double, dy: Double,
-                                  restoring: ScreenLayout? = nil, redo: Bool = false) async {
+    func moveDeviceInScreenLayout(deviceFingerprint: String, dx: Double, dy: Double) async {
+        await editScreenLayout { current in
+            try current.movingDevice(deviceFingerprint: deviceFingerprint, dx: dx, dy: dy,
+                                     ignoring: unavailableLayoutDisplays(current))
+        }
+    }
+
+    func resizeDeviceInScreenLayout(_ device: String, scale: Double, handle: ScreenLayoutResizeHandle) async {
+        await editScreenLayout { current in
+            try current.resizingDevice(device, scale: scale, handle: handle,
+                                       ignoring: unavailableLayoutDisplays(current))
+        }
+    }
+
+    private func editScreenLayout(historyRedo: Bool? = nil,
+                                  edit: (ScreenLayout) throws -> ScreenLayout) async {
         guard canMoveInputScreens, let current = routingLayout, let identity else { return }
         let scene = currentInputSceneKey
         let targetStore = arbitraryLayoutStore(for: scene)
@@ -891,12 +903,7 @@ extension DevicesModel {
         savingLayoutMove = true
         defer { savingLayoutMove = false }
         do {
-            let moved = try restoring ?? current.movingDevice(
-                deviceFingerprint: deviceFingerprint,
-                dx: dx,
-                dy: dy,
-                ignoring: unavailableLayoutDisplays(current)
-            )
+            let moved = try edit(current)
             guard moved.displays != current.displays else { return }
             let nowMs = UInt64(max(1, Int64(Date().timeIntervalSince1970 * 1000)))
             let revision = max(nowMs, max(current.revision, moved.revision) &+ 1)
@@ -905,11 +912,11 @@ extension DevicesModel {
             guard currentInputSceneKey == scene, routingLayout?.displays == current.displays, !stopping,
                   showsInputLayout, !inputControlling, !inputEmergencyPaused else { return }
             if !keepHistory { layoutUndo.removeAll(); layoutRedo.removeAll() }
-            if restoring == nil {
+            if historyRedo == nil {
                 layoutRedo.removeAll()
                 layoutUndo.append(current)
                 if layoutUndo.count > 30 { layoutUndo.removeFirst() }
-            } else if redo {
+            } else if historyRedo == true {
                 _ = layoutRedo.popLast()
                 layoutUndo.append(current)
             } else {
@@ -1193,9 +1200,6 @@ extension DevicesModel {
             }
             activeBoundary = boundary; boundaryEnteredAt = NativePairingClock.milliseconds
             activeLayoutDisplay = crossing?.targetKey ?? (boundary == nil ? try? ScreenLayoutDisplayKey(device: session.id, displayID: display.id) : nil)
-            if let key = crossing?.source, let routed = routingLayout?.display(key) {
-                layoutCaptureScale = InputAnchor(x: routed.scaleX, y: routed.scaleY)
-            }
             inputStatus = "正在控制 \(session.peer.name) · 按 Control+Option+Command+Esc 返回本机"
             drainInputCapture()
             let now = NativePairingClock.milliseconds
@@ -1468,10 +1472,10 @@ extension DevicesModel {
                         try source.move(scrollX: totals.scrollX, scrollY: totals.scrollY)
                         continue
                     }
-                    let activeDisplay = activeLayoutDisplay.flatMap { routingLayout?.display($0) }
+                    // Scale affects seam positions only. Captured deltas stay in input units.
                     let gain = pointerControls.gain(for: activeLayoutDisplay)
-                    let dx = totals.dx * gain * (activeDisplay.map { layoutCaptureScale.x / $0.scaleX } ?? 1)
-                    let dy = totals.dy * gain * (activeDisplay.map { layoutCaptureScale.y / $0.scaleY } ?? 1)
+                    let dx = totals.dx * gain
+                    let dy = totals.dy * gain
                     let carrying = fileDragSource.isActive && !fileDragSource.hasReleased
                     if let layout = routingLayout, let active = activeLayoutDisplay,
                        carrying || !source.hasHeldControls, NativePairingClock.milliseconds - boundaryEnteredAt >= 300,

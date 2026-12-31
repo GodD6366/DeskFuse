@@ -30,6 +30,7 @@ public sealed class LayoutDisplayInfo
     [JsonPropertyName("height")] public double Height { get; set; }
     [JsonPropertyName("nativeWidth")] public double NativeWidth { get; set; }
     [JsonPropertyName("nativeHeight")] public double NativeHeight { get; set; }
+    [JsonPropertyName("scale")] public double Scale { get; set; } = 1;
 }
 
 public sealed class LayoutSeamInfo

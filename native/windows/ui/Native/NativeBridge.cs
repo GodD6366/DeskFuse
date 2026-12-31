@@ -328,6 +328,25 @@ public sealed class NativeBridge : IDisposable
         if (_handle != IntPtr.Zero) dfw_move_peer_layout(_handle, dx, dy);
     }
 
+    public ScreenLayoutInfo? PreviewScaleLayout(bool local, double scale, int corner)
+    {
+        if (_handle == IntPtr.Zero) return null;
+        var json = TakeString(dfw_preview_scale_layout(_handle, local ? 1 : 0, scale, corner));
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try
+        {
+            var result = JsonSerializer.Deserialize<ScreenLayoutInfo>(json, JsonOpts);
+            return result is { Displays.Count: > 0, Seams.Count: > 0 } ? result : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
+    public void ScaleLayout(bool local, double scale, int corner, long revision)
+    {
+        if (_handle != IntPtr.Zero && revision >= 0)
+            dfw_scale_layout(_handle, local ? 1 : 0, scale, corner, (ulong)revision);
+    }
+
     public void RequestWallpapers()
     {
         if (_handle != IntPtr.Zero) dfw_request_wallpapers(_handle);
@@ -738,6 +757,12 @@ public sealed class NativeBridge : IDisposable
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_move_peer_layout(IntPtr handle, double dx, double dy);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr dfw_preview_scale_layout(IntPtr handle, int local, double scale, int corner);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    private static extern void dfw_scale_layout(IntPtr handle, int local, double scale, int corner, ulong revision);
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     private static extern void dfw_request_wallpapers(IntPtr handle);

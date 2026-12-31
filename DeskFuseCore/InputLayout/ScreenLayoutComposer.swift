@@ -105,17 +105,28 @@ public enum ScreenLayoutComposer {
                 savedLocalByID[descriptor.id].map { (descriptor, $0) }
             }
             .first
-        let localOffsetX = localAnchorPair.map { $0.saved.frame.minX - $0.descriptor.bounds.x } ?? -localNativeMinX
-        let localOffsetY = localAnchorPair.map { $0.saved.frame.minY - $0.descriptor.bounds.y } ?? -localNativeMinY
+        // Keep the user's scale when this computer becomes the local side of a
+        // shared edit. Native origins and extents must use the same multiplier.
+        let scale = localAnchorPair?.saved.layoutScale ?? 1
+        let localOffsetX = localAnchorPair.map { $0.saved.frame.minX - $0.descriptor.bounds.x * scale } ?? -localNativeMinX
+        let localOffsetY = localAnchorPair.map { $0.saved.frame.minY - $0.descriptor.bounds.y * scale } ?? -localNativeMinY
 
+        let nativeChanged = localDisplays.contains { savedLocalByID[$0.id]?.nativeBounds != $0.bounds } ||
+            peers.contains { peer in
+                let group = base?.displays(of: peer.device.fingerprint) ?? []
+                return peer.displays.contains { descriptor in
+                    !group.contains { $0.key.displayID == descriptor.id && $0.nativeBounds == descriptor.bounds }
+                }
+            }
+        let oldContacts = nativeChanged ? base?.allSeams() ?? [] : []
         var placed: [ScreenLayoutDisplayKey: ScreenLayoutDisplay] = [:]
         for descriptor in localDisplays {
             let key = try ScreenLayoutDisplayKey(device: localDevice, displayID: descriptor.id)
             let frame = try ScreenLayoutRect(
-                x: descriptor.bounds.x + localOffsetX,
-                y: descriptor.bounds.y + localOffsetY,
-                width: descriptor.bounds.width,
-                height: descriptor.bounds.height
+                x: descriptor.bounds.x * scale + localOffsetX,
+                y: descriptor.bounds.y * scale + localOffsetY,
+                width: descriptor.bounds.width * scale,
+                height: descriptor.bounds.height * scale
             )
             placed[key] = try ScreenLayoutDisplay(
                 key: key,
@@ -141,10 +152,12 @@ public enum ScreenLayoutComposer {
             let matchesInventory = peerSavedByID.count == peer.displays.count && peer.displays.allSatisfy {
                 peerSavedByID[$0.id]?.nativeBounds == $0.bounds
             }
+            let peerScale = peer.displays.compactMap { peerSavedByID[$0.id]?.layoutScale }.first ?? 1
             let frames = try peer.displays.map { descriptor in
                 if matchesInventory, let saved = peerSavedByID[descriptor.id] { return saved.frame }
                 let bounds = descriptor.bounds
-                return try ScreenLayoutRect(x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height)
+                return try ScreenLayoutRect(x: bounds.x * peerScale, y: bounds.y * peerScale,
+                                            width: bounds.width * peerScale, height: bounds.height * peerScale)
             }
             let peerMinX = frames.map(\.minX).min() ?? 0
             let peerMinY = frames.map(\.minY).min() ?? 0
@@ -166,8 +179,27 @@ public enum ScreenLayoutComposer {
             let peerAnchor = relativeFrames.sorted { $0.0.id < $1.0.id }.first { peerSavedByID[$0.0.id] != nil }
             var placedFromSaved = false
             if let (descriptor, relative) = peerAnchor, let savedAnchor = peerSavedByID[descriptor.id] {
-                let dx = savedAnchor.frame.minX - relative.minX
-                let dy = savedAnchor.frame.minY - relative.minY
+                var dx = savedAnchor.frame.minX - relative.minX
+                var dy = savedAnchor.frame.minY - relative.minY
+                // A smaller desktop can leave a gap at an otherwise valid old origin.
+                // Rejoin a surviving contact at the same fractions of both edges.
+                let contacts = oldContacts.filter { seam in
+                    seam.source.deviceFingerprint == peer.device.fingerprint && placed[seam.target] != nil &&
+                        relativeFrames.contains { $0.0.id == seam.source.displayID }
+                }
+                if let seam = contacts.max(by: { $0.overlap.length < $1.overlap.length }),
+                   let source = relativeFrames.first(where: { $0.0.id == seam.source.displayID })?.1,
+                   let target = placed[seam.target]?.frame {
+                    let a = (seam.overlap.middle - seam.sourceSpan.lower) / seam.sourceSpan.length
+                    let b = (seam.overlap.middle - seam.targetSpan.lower) / seam.targetSpan.length
+                    if seam.sourceEdge.isVertical {
+                        dx = seam.sourceEdge == .left ? target.maxX - source.minX : target.minX - source.maxX
+                        dy = target.minY + b * target.height - source.minY - a * source.height
+                    } else {
+                        dx = target.minX + b * target.width - source.minX - a * source.width
+                        dy = seam.sourceEdge == .above ? target.maxY - source.minY : target.minY - source.maxY
+                    }
+                }
                 let candidateDisplays: [ScreenLayoutDisplay] = try relativeFrames.map { descriptor, relative in
                     let key = try ScreenLayoutDisplayKey(device: peer.device, displayID: descriptor.id)
                     let frame = try relative.translated(dx: dx, dy: dy)

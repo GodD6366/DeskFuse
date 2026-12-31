@@ -98,6 +98,21 @@ struct LayoutDisplay {
     LayoutRect frame;         // 2D logical layout space (pt)
     LayoutRect nativeBounds;  // OS coordinate space (Win32 px or Mac CG pt)
     LayoutRect advertisedBounds;  // InputLease targets, always in logical points
+
+    double layoutScale() const {
+        const double x = frame.width / advertisedBounds.width;
+        const double y = frame.height / advertisedBounds.height;
+        const double scale = std::round(x * 100.0) / 100.0;
+        // Ignore legacy non-uniform frames, matching the macOS editor.
+        return scale >= 0.5 && scale <= 2.0 && std::abs(x - scale) < 1e-8 &&
+               std::abs(y - scale) < 1e-8 ? scale : 1.0;
+    }
+};
+
+struct LayoutScaleEdit {
+    bool local = false;
+    double scale = 1.0;  // Absolute layout units per advertised logical point.
+    int corner = 4;      // Top left, top right, bottom left, bottom right, or centre.
 };
 
 struct LayoutSeam {
@@ -153,6 +168,7 @@ class ScreenLayoutEngine {
 
     SnapResult previewMovePeer(double dx, double dy, std::optional<double> snapDistance) const;
     std::optional<std::pair<double, double>> commitMovePeer(double dx, double dy);
+    std::optional<ScreenLayoutEngine> scaled(const LayoutScaleEdit& edit) const;
 
     // ScreenLayoutStore schema 1. Apply only to the current topology, keeping
     // native injection bounds and device identities under local ownership.

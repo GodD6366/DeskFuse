@@ -233,6 +233,7 @@ struct EngineCommand {
         returnToLocal,
         setPeerInLayout,
         movePeerLayout,
+        scaleLayout,
         requestWallpapers,
         edgeSample,
         refreshDiscovery,
@@ -274,6 +275,8 @@ struct EngineCommand {
     EdgeSample edgeSample;
     double dx = 0;
     double dy = 0;
+    LayoutScaleEdit layoutScale;
+    std::uint64_t layoutRevision = 0;
     Bytes data;
     std::filesystem::path path;
     Uuid offerId{};
@@ -335,6 +338,7 @@ class Engine {
         return snapshotRevision_.load(std::memory_order_acquire);
     }
     SnapResult previewMovePeer(double dx, double dy, std::optional<double> snapDistance) const;
+    Json previewScaleLayout(const LayoutScaleEdit& edit) const;
     std::string historyJson() const;
     std::string historyItemText(const std::string& itemId) const;
     std::deque<Bytes> takeRemoteData(std::uint64_t& disconnects);
