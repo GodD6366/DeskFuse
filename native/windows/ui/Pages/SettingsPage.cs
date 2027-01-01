@@ -29,19 +29,20 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
     private readonly HashSet<string> _searchDestinations = new();
     private const string PermissionsDestination = "permissions";
 
-    private readonly StackPanel _contentStack = new() { Spacing = 16, MaxWidth = 720 };
+    private static StackPanel FormColumn(double spacing, double bottomMargin) => new()
+    {
+        MaxWidth = 720, Spacing = spacing, Margin = new Thickness(20, 8, 20, bottomMargin),
+    };
+
+    private readonly StackPanel _contentStack = FormColumn(spacing: 16, bottomMargin: 28);
     private readonly ScrollViewer _scroll = new()
     {
         VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
         HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
         HorizontalScrollMode = ScrollMode.Disabled,
         HorizontalContentAlignment = HorizontalAlignment.Stretch,
-        Padding = new Thickness(20, 8, 20, 28),
     };
-    private readonly StackPanel _generalHeader = new()
-    {
-        MaxWidth = 720, Spacing = 8, Margin = new Thickness(20, 8, 20, 8),
-    };
+    private readonly StackPanel _generalHeader = FormColumn(spacing: 8, bottomMargin: 8);
     private readonly Grid _groups = new()
     {
         Padding = new Thickness(3), CornerRadius = new CornerRadius(12), ColumnSpacing = 2, RowSpacing = 2,
@@ -59,7 +60,8 @@ public sealed class SettingsPage : UserControl, IRefreshablePage
     {
         _shell = shell;
         _isAbout = isAbout;
-        _scroll.Content = _contentStack;
+        // Let a full-width Grid center the form just like the fixed header.
+        _scroll.Content = new Grid { Children = { _contentStack } };
         if (_isAbout)
         {
             Content = _scroll;
